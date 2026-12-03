@@ -1,0 +1,15 @@
+[Unit]
+Description=Rust Firewall A/B Update Boot Health-Check
+After=firewall-agent.service firewall-api.service
+Before=boot-complete.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/firewall-cli status
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=boot-complete.target

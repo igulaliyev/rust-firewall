@@ -1,0 +1,21 @@
+[Unit]
+Description=Rust Firewall Control Plane API & Web UI
+After=firewall-agent.service
+Requires=firewall-agent.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/bin/firewall-api
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/usr/share/firewall/gateway-ui/dist
+ReadWritePaths=/var/lib/firewall /run/firewall
+SystemCallFilter=@system-service @network-io
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

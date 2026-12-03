@@ -1,0 +1,21 @@
+[Unit]
+Description=Rust Firewall Policy Orchestrator
+After=firewall-privileged.service
+Requires=firewall-privileged.service
+
+[Service]
+Type=notify
+DynamicUser=yes
+ExecStart=/usr/bin/firewall-agent
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/firewall /run/firewall
+SystemCallFilter=@system-service
+WatchdogSec=30
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

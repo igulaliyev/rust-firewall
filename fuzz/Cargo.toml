@@ -8,4 +8,42 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+libfuzzer-sys = "0.4"
 packet-core = { path = "../crates/packet-core" }
+firewall-crypto = { path = "../crates/firewall-crypto" }
+firewall-config = { path = "../crates/firewall-config" }
+firewall-netlink = { path = "../crates/firewall-netlink" }
+firewall-cli = { path = "../crates/firewall-cli" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_packet_core"
+path = "fuzz_targets/fuzz_packet_core.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_yaml_guard"
+path = "fuzz_targets/fuzz_yaml_guard.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_jcs_hybrid_sig"
+path = "fuzz_targets/fuzz_jcs_hybrid_sig.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_netlink_decoder"
+path = "fuzz_targets/fuzz_netlink_decoder.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ssh_dispatch"
+path = "fuzz_targets/fuzz_ssh_dispatch.rs"
+test = false
+doc = false

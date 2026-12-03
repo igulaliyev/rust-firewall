@@ -35,11 +35,9 @@ policy-core = { version = "0.1.0", path = "crates/policy-core" }
 firewall-netlink = { version = "0.1.0", path = "crates/firewall-netlink" }
 firewall-privileged = { version = "0.1.0", path = "crates/firewall-privileged" }
 firewall-agent = { version = "0.1.0", path = "crates/firewall-agent" }
-# Milestone 3 crates будут раскомментированы при реализации Milestone 3:
-# firewall-telemetry = { version = "0.1.0", path = "crates/firewall-telemetry" }
-# firewall-diag = { version = "0.1.0", path = "crates/firewall-diag" }
-# firewall-api = { version = "0.1.0", path = "crates/firewall-api" }
-# firewall-update = { version = "0.1.0", path = "crates/firewall-update" }
+firewall-telemetry = { version = "0.1.0", path = "crates/firewall-telemetry" }
+firewall-diag = { version = "0.1.0", path = "crates/firewall-diag" }
+firewall-update = { version = "0.1.0", path = "crates/firewall-update" }
 
 aws-lc-rs = "1.19.0"
 age = "0.13.0"

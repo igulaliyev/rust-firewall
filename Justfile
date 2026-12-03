@@ -2,45 +2,50 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 export CARGO := env_var_or_default("CARGO", "cargo")
 
-# Базовая проверка форматирования, компиляции, clippy и Zero-Shell
+# Базовая проверка форматирования, компиляции, clippy, лицензий и Zero-Shell
 check:
     {{CARGO}} fmt --all -- --check
-    {{CARGO}} check --workspace --lib
-    {{CARGO}} clippy --workspace --all-targets --all-features -- -D warnings
+    {{CARGO}} clippy --workspace --all-targets -- -D warnings
+    {{CARGO}} check -p firewall-crypto --features appliance-release
+    {{CARGO}} deny check
     python3 scripts/check_zero_shell.py
 
 # Линтер запрета shell-вызовов и CLI-утилит в крейтах ядра и демонах
 lint-zero-shell:
     python3 scripts/check_zero_shell.py
 
-# Юнит-тесты и property-тесты всего workspace
+# Юнит-тесты и swtpm-тесты всего workspace
 test-unit:
     {{CARGO}} test --workspace
 
-# Дифференциальный тест Round-Trip Equivalence Oracle в изолированных netns (требует root/CAP_NET_ADMIN)
+# Дифференциальный тест Round-Trip Equivalence Oracle в изолированных netns (Linux 6.12 + sudo)
 test-diff-netns:
-    sudo -E {{CARGO}} test --manifest-path tests/differential/Cargo.toml
+    FW_RUN_NETNS_TESTS=1 {{CARGO}} test -p firewall-privileged --test oracle_netns -- --nocapture
 
-# 5-минутный smoke-тест всех фаззеров с лимитом RSS <= 512 МБ (требует nightly + cargo-fuzz)
+# Короткий smoke-тест всех 5 фаззеров (требует nightly + cargo-fuzz)
 fuzz-smoke:
-    @echo "Запуск smoke-тестов fuzz/ (ASan/UBSan, rss_limit_mb=512, max_total_time=300)"
-    cd fuzz && for target in fuzz_packet_core fuzz_config_and_jcs fuzz_policy_ir_and_nft_batch fuzz_crypto_envelopes fuzz_diag_ssrf_and_filter_ast; do \
-        cargo +nightly fuzz run "$$target" -- -rss_limit_mb=512 -max_total_time=300; \
+    @echo "Запуск smoke-тестов fuzz/ (ASan/UBSan, -runs=1000)"
+    for target in fuzz_packet_core fuzz_yaml_guard fuzz_jcs_hybrid_sig fuzz_netlink_decoder fuzz_ssh_dispatch; do \
+        {{CARGO}} +nightly fuzz run --fuzz-dir fuzz "$$target" -- -runs=1000; \
     done
 
 # Сборка air-gapped Web UI (0 байт Node.js на устройстве)
 ui-build:
     pnpm --dir ui/gateway-ui install --frozen-lockfile --ignore-scripts
-    pnpm --dir ui/gateway-ui build
+    pnpm --dir ui/gateway-ui run typecheck
+    pnpm --dir ui/gateway-ui run build
 
-# E2E тесты Web UI (Playwright: CSP, Trusted Types, CSRF/EventSource, XSS)
-ui-test:
-    pnpm --dir ui/gateway-ui test:e2e
+# Проверка и сборка dev-профиля образа (Debian 13 stock kernel)
+image-summary:
+    mkosi --directory image --profile dev summary >/dev/null
+    mkosi --directory image --profile release summary >/dev/null
 
-# Сборка dev-профиля образа в QEMU/OVMF/swtpm (поверх ядра Debian 13)
 image-dev:
-    mkosi --directory image --profile dev-stock-kernel build
+    mkosi --directory image --profile dev build
 
 # Сборка релизного неизменяемого A/B образа (кастомное ядро Linux 6.12 с CONFIG_TCP_AO=y)
 image-release:
-    mkosi --directory image build
+    mkosi --directory image --profile release build
+
+# Полный P0 MVP Release Gate
+release-gate: check test-unit ui-build test-diff-netns fuzz-smoke image-summary

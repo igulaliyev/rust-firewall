@@ -662,6 +662,26 @@ dependencies = [
 [[package]]
 name = "firewall-api"
 version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "firewall-agent",
+ "firewall-config",
+ "firewall-crypto",
+ "firewall-diag",
+ "firewall-netlink",
+ "firewall-telemetry",
+ "firewall-update",
+ "ipnet",
+ "packet-core",
+ "policy-core",
+ "policy-ir",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
 
 [[package]]
 name = "firewall-cli"
@@ -710,6 +730,10 @@ dependencies = [
 [[package]]
 name = "firewall-diag"
 version = "0.1.0"
+dependencies = [
+ "packet-core",
+ "serde_json",
+]
 
 [[package]]
 name = "firewall-netlink"
@@ -743,10 +767,24 @@ dependencies = [
 [[package]]
 name = "firewall-telemetry"
 version = "0.1.0"
+dependencies = [
+ "firewall-crypto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
 
 [[package]]
 name = "firewall-update"
 version = "0.1.0"
+dependencies = [
+ "firewall-config",
+ "firewall-crypto",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "fluent"
