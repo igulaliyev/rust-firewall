@@ -4,6 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Консольный интерфейс администратора и безопасный SSH ForceCommand диспетчер без /bin/sh"
+
+[dependencies]
+clap.workspace = true
+firewall-agent.workspace = true
+firewall-config.workspace = true
+firewall-crypto.workspace = true
+firewall-netlink.workspace = true
+firewall-privileged.workspace = true
+ipnet.workspace = true
+packet-core.workspace = true
+policy-core.workspace = true
+policy-ir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

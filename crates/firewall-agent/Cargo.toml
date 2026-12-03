@@ -4,6 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Оркестратор политики, Barrier-First Saga (commit-confirm, Dual-Bind), Secure Time Floor и OpenSSH конфиг"
+
+[dependencies]
+firewall-config.workspace = true
+firewall-crypto.workspace = true
+firewall-netlink.workspace = true
+firewall-privileged.workspace = true
+ipnet.workspace = true
+policy-core.workspace = true
+policy-ir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+firewall-crypto = { workspace = true, features = ["dev-mock-hsm"] }
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

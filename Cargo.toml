@@ -31,6 +31,15 @@ packet-core = { version = "0.1.0", path = "crates/packet-core" }
 firewall-crypto = { version = "0.1.0", path = "crates/firewall-crypto" }
 firewall-config = { version = "0.1.0", path = "crates/firewall-config" }
 policy-ir = { version = "0.1.0", path = "crates/policy-ir" }
+policy-core = { version = "0.1.0", path = "crates/policy-core" }
+firewall-netlink = { version = "0.1.0", path = "crates/firewall-netlink" }
+firewall-privileged = { version = "0.1.0", path = "crates/firewall-privileged" }
+firewall-agent = { version = "0.1.0", path = "crates/firewall-agent" }
+# Milestone 3 crates будут раскомментированы при реализации Milestone 3:
+# firewall-telemetry = { version = "0.1.0", path = "crates/firewall-telemetry" }
+# firewall-diag = { version = "0.1.0", path = "crates/firewall-diag" }
+# firewall-api = { version = "0.1.0", path = "crates/firewall-api" }
+# firewall-update = { version = "0.1.0", path = "crates/firewall-update" }
 
 aws-lc-rs = "1.19.0"
 age = "0.13.0"
@@ -42,6 +51,9 @@ serde_json = "1.0.154"
 zeroize = { version = "1.9.2", features = ["derive", "serde"] }
 ipnet = { version = "2.12.3", features = ["serde"] }
 base64 = "0.23.1"
+rustix = { version = "1.1.6", features = ["net", "fs", "process", "time", "param"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal", "fs"] }
+clap = { version = "4", features = ["derive"] }
 proptest = "1.12.0"
 
 [workspace.lints.rust]
