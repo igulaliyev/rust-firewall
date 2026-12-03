@@ -1,0 +1,10 @@
+[package]
+name = "packet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-panic разбор L2-L4 заголовков, расчёт Community ID v1 и структуры симулятора пакетов"
+
+[lints]
+workspace = true

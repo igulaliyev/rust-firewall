@@ -1,0 +1,26 @@
+[package]
+name = "firewall-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Криптоконтур: RFC 8785 JCS, гибридные подписи Ed25519+ML-DSA-65, Hash-Chain, C2SP age1pq1, Crypto-PAn и TPM 2.0 HSM"
+
+[features]
+default = ["tpm2"]
+tpm2 = ["dep:tss-esapi"]
+dev-mock-hsm = []
+appliance-release = ["tpm2"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+age.workspace = true
+base64.workspace = true
+ryu-js.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tss-esapi = { workspace = true, optional = true }
+zeroize.workspace = true
+
+[lints]
+workspace = true

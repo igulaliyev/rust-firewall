@@ -1,0 +1,814 @@
+//! Декларативная схема конфигурации с HA-ready разделением `cluster_shared` и `node_local`.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+
+/// Эталонный аппаратный профиль из раздела 12.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareProfile {
+    #[default]
+    Branch,
+    Enterprise,
+    Datacenter10g,
+}
+
+impl HardwareProfile {
+    /// Целевой ориентир таблицы SLO: минимальная полоса IMIX на P0 (`Мбит/с`).
+    #[must_use]
+    pub const fn slo_p0_imix_mbps(self) -> u32 {
+        match self {
+            Self::Branch => 1_500,
+            Self::Enterprise => 5_500,
+            Self::Datacenter10g => 12_000,
+        }
+    }
+
+    /// Целевой потолок `conntrack` (в рамках бюджета `<= 25%` RAM).
+    #[must_use]
+    pub const fn target_conntrack_max(self) -> u32 {
+        match self {
+            Self::Branch => 250_000,
+            Self::Enterprise => 1_000_000,
+            Self::Datacenter10g => 4_000_000,
+        }
+    }
+}
+
+/// Корневой документ декларативной конфигурации шлюза (версия 1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallConfig {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub profile: HardwareProfile,
+    pub node_local: NodeLocalConfig,
+    pub cluster_shared: ClusterSharedConfig,
+}
+
+const fn default_schema_version() -> u32 {
+    1
+}
+
+/// Узкоспециализированная конфигурация конкретного физического/виртуального узла (`node_local`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeLocalConfig {
+    pub node_id: String,
+    pub hostname: String,
+    #[serde(default)]
+    pub ha_enabled: bool,
+    #[serde(default)]
+    pub interfaces: Vec<InterfaceConfig>,
+    #[serde(default)]
+    pub static_routes: Vec<StaticRouteConfig>,
+}
+
+/// Кластерная политика, общая для Active и Passive узлов (`cluster_shared`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSharedConfig {
+    pub cluster_id: String,
+    #[serde(default)]
+    pub default_action: DefaultAction,
+    #[serde(default)]
+    pub zones: Vec<ZoneConfig>,
+    #[serde(default)]
+    pub objects: ObjectsCatalog,
+    #[serde(default)]
+    pub groups: Vec<ObjectGroupConfig>,
+    #[serde(default)]
+    pub routed_nat_pools: Vec<RoutedNatPoolConfig>,
+    #[serde(default)]
+    pub nat: NatConfig,
+    #[serde(default)]
+    pub rules: Vec<RuleConfig>,
+    #[serde(default)]
+    pub management_auth: ManagementAuthConfig,
+    #[serde(default)]
+    pub web_gui: WebGuiConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
+    #[serde(default)]
+    pub sysctl_tuning: SysctlClassCTuning,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultAction {
+    #[default]
+    Deny,
+}
+
+/// Тип сетевого интерфейса в `P0` (`Interface DAG`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceKind {
+    Physical,
+    Vlan8021q,
+    Loopback,
+    VrfMgmt,
+}
+
+/// Политика входящего L4-трафика к `floating_vip` на самом шлюзе.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VipInputPolicy {
+    #[default]
+    Drop,
+    AllowService,
+}
+
+/// Адрес, принадлежащий конкретному узлу (`node_addresses`), или кластерный плавающий VIP (`floating_vips`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FloatingVipConfig {
+    pub address: IpNet,
+    #[serde(default)]
+    pub input_policy: VipInputPolicy,
+}
+
+/// Описание интерфейса в декларативном `Interface DAG`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceConfig {
+    pub name: String,
+    pub kind: InterfaceKind,
+    /// Родительский интерфейс для `Vlan8021q` или VRF-master для `vrf-mgmt`.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Идентификатор VLAN (1..=4094) для `Vlan8021q`.
+    #[serde(default)]
+    pub vlan_id: Option<u16>,
+    /// Номер таблицы маршрутизации (для `VrfMgmt` строго `250`).
+    #[serde(default)]
+    pub vrf_table_id: Option<u32>,
+    /// Принадлежность одной зоне доверия (`None` обязательно для `untagged_trunk`).
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// Признак нетерминированного trunk-порта (запрещены IP, зона и link-local IPv6).
+    #[serde(default)]
+    pub untagged_trunk: bool,
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+    /// Стабильная PCI/MAC привязка для `Physical`.
+    #[serde(default)]
+    pub pci_or_mac_match: Option<String>,
+    /// Адреса самого узла (в HA запрещены для привязки NAT/VPN).
+    #[serde(default)]
+    pub node_addresses: Vec<IpNet>,
+    /// Плавающие кластерные VIP (`IFA_F_NODAD`).
+    #[serde(default)]
+    pub floating_vips: Vec<FloatingVipConfig>,
+    #[serde(default)]
+    pub dhcp4_client: bool,
+    #[serde(default)]
+    pub wan_slaac: bool,
+    #[serde(default)]
+    pub ipv6_ra_server: bool,
+    /// Для `VrfMgmt` slave-интерфейсов: привязка к master `"vrf-mgmt"`.
+    #[serde(default)]
+    pub master_vrf: Option<String>,
+}
+
+const fn default_mtu() -> u16 {
+    1500
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticRouteConfig {
+    pub destination: IpNet,
+    pub gateway: Option<IpAddr>,
+    pub interface: String,
+    #[serde(default)]
+    pub table_id: Option<u32>,
+    #[serde(default = "default_route_metric")]
+    pub metric: u32,
+}
+
+const fn default_route_metric() -> u32 {
+    100
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneRole {
+    External,
+    ExternalDedicated,
+    Internal,
+    Dmz,
+    Guest,
+    Mgmt,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BogonsFilterMode {
+    #[default]
+    None,
+    Strict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneConfig {
+    pub name: String,
+    pub role: ZoneRole,
+    #[serde(default = "default_true")]
+    pub default_intra_zone_deny: bool,
+    #[serde(default)]
+    pub bogons_filter: BogonsFilterMode,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// 6 типизированных классов объектов политики (`RULE-08`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind {
+    Address,
+    Service,
+    Domain,
+    Url,
+    Identity,
+    Schedule,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectsCatalog {
+    #[serde(default)]
+    pub addresses: Vec<AddressObjectConfig>,
+    #[serde(default)]
+    pub services: Vec<ServiceObjectConfig>,
+    #[serde(default)]
+    pub domains: Vec<DomainObjectConfig>,
+    #[serde(default)]
+    pub urls: Vec<UrlObjectConfig>,
+    #[serde(default)]
+    pub identities: Vec<IdentityObjectConfig>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleObjectConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressObjectConfig {
+    pub id: String,
+    #[serde(default)]
+    pub cidrs: Vec<IpNet>,
+    #[serde(default)]
+    pub ranges: Vec<(IpAddr, IpAddr)>,
+    #[serde(default)]
+    pub dynamic_empty_ok: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum L4Proto {
+    Tcp,
+    Udp,
+    Sctp,
+    Icmp,
+    Icmpv6,
+    Gre,
+    Esp,
+    Ah,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl PortRange {
+    #[must_use]
+    pub const fn single(port: u16) -> Self {
+        Self {
+            start: port,
+            end: port,
+        }
+    }
+
+    #[must_use]
+    pub const fn contains(&self, port: u16) -> bool {
+        port >= self.start && port <= self.end
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceObjectConfig {
+    pub id: String,
+    pub protocol: L4Proto,
+    #[serde(default)]
+    pub dst_ports: Vec<PortRange>,
+    #[serde(default)]
+    pub src_ports: Vec<PortRange>,
+    #[serde(default)]
+    pub icmp_types: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainObjectConfig {
+    pub id: String,
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrlObjectConfig {
+    pub id: String,
+    #[serde(default)]
+    pub patterns: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityObjectConfig {
+    pub id: String,
+    #[serde(default)]
+    pub subjects: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleObjectConfig {
+    pub id: String,
+    pub active: bool,
+    #[serde(default = "default_revoke_mode_immediate")]
+    pub on_expire: RevokeMode,
+}
+
+const fn default_revoke_mode_immediate() -> RevokeMode {
+    RevokeMode::Immediate
+}
+
+/// Однородная группа объектов (`Object DAG`, глубина `<= 4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectGroupConfig {
+    pub id: String,
+    pub kind: ObjectKind,
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+/// Маршрутизируемый NAT-пул на WAN (`routed_nat_pools` — не входит в `local`/`INPUT`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedNatPoolConfig {
+    pub id: String,
+    pub interface: String,
+    pub cidr: IpNet,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatConfig {
+    #[serde(default)]
+    pub dnat: Vec<DnatRuleConfig>,
+    #[serde(default)]
+    pub one_to_one: Vec<OneToOneNatConfig>,
+    #[serde(default)]
+    pub snat: Vec<SnatRuleConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressFamily {
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalDestSelector {
+    Cidr(IpNet),
+    InterfaceIp(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossVlanHairpinSnat {
+    #[default]
+    PreserveClientIp,
+    GatewayIp,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HairpinConfig {
+    #[serde(default)]
+    pub zones: Vec<String>,
+    #[serde(default)]
+    pub cross_vlan_snat: CrossVlanHairpinSnat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnatRuleConfig {
+    pub id: String,
+    pub ingress_zone: String,
+    #[serde(default)]
+    pub ingress_interface: Option<String>,
+    pub family: AddressFamily,
+    pub original_destination: ExternalDestSelector,
+    pub protocol: L4Proto,
+    pub original_port: u16,
+    pub translate_to: IpAddr,
+    pub translate_port: u16,
+    #[serde(default)]
+    pub hairpin: HairpinConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneToOneNatConfig {
+    pub id: String,
+    pub external_interface: String,
+    pub external_ip: IpAddr,
+    pub internal_ip: IpAddr,
+    #[serde(default)]
+    pub hairpin: HairpinConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnatMode {
+    None,
+    InterfaceIp,
+    StaticIp,
+    StaticPool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnatRuleConfig {
+    pub id: String,
+    #[serde(default)]
+    pub ingress_zones: Vec<String>,
+    pub egress_zone: String,
+    #[serde(default)]
+    pub egress_interface: Option<String>,
+    pub family: AddressFamily,
+    pub mode: SnatMode,
+    #[serde(default)]
+    pub static_source: Option<IpNet>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleChain {
+    #[default]
+    Forward,
+    Input,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NatMode {
+    #[default]
+    Routed,
+    Dnat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SynProtectionMode {
+    #[default]
+    ConntrackQuota,
+    Synproxy,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SynProtectionConfig {
+    #[serde(default)]
+    pub mode: SynProtectionMode,
+    #[serde(default)]
+    pub per_src_syn_rate: Option<String>,
+    #[serde(default)]
+    pub max_concurrent_conns: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    Allow,
+    Deny,
+    Drop,
+    Reject,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokeMode {
+    #[default]
+    Immediate,
+    Graceful,
+}
+
+/// Эндпоинт источника/назначения в правиле (либо `any`, либо ссылка на типизированный объект/группу, либо отрицание `!id`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointMatch {
+    #[default]
+    Any,
+    Cidr(IpNet),
+    ObjectRef(String),
+    NegatedObjectRef(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleConfig {
+    pub id: String,
+    /// Стабильный числовой UID правила для 128-бит `ct label`.
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default)]
+    pub chain: RuleChain,
+    pub family: AddressFamily,
+    pub ingress_zone: String,
+    #[serde(default)]
+    pub ingress_interface: Option<String>,
+    pub egress_zone: String,
+    #[serde(default)]
+    pub egress_interface: Option<String>,
+    #[serde(default)]
+    pub nat_mode: NatMode,
+    #[serde(default)]
+    pub dnat_ref: Option<String>,
+    #[serde(default)]
+    pub source: EndpointMatch,
+    #[serde(default)]
+    pub destination: EndpointMatch,
+    #[serde(default)]
+    pub destination_ipv6_suffix: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub prefix_from_interface: Option<String>,
+    #[serde(default)]
+    pub service_ref: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<L4Proto>,
+    #[serde(default)]
+    pub destination_ports: Vec<PortRange>,
+    #[serde(default)]
+    pub syn_protection: SynProtectionConfig,
+    pub action: RuleAction,
+    #[serde(default)]
+    pub ips_profile: Option<String>,
+    #[serde(default)]
+    pub schedule_ref: Option<String>,
+    #[serde(default)]
+    pub revoke_mode: RevokeMode,
+    #[serde(default)]
+    pub log_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebAuthProfile {
+    #[default]
+    StrictMtlsFido2,
+    StandardMfaRestrictedIp,
+    PasswordOnlyForbidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshMode {
+    Disabled,
+    #[default]
+    BreakGlassOnly,
+    CliEnabled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminRole {
+    Superadmin,
+    SecurityAdmin,
+    NetOps,
+    SecurityAuditor,
+    ReadOnly,
+    CiGitops,
+    BreakGlass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthChannel {
+    Web,
+    Api,
+    Ssh,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminUserConfig {
+    pub id: String,
+    pub role: AdminRole,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_channels: Vec<AuthChannel>,
+    #[serde(default)]
+    pub allowed_source_cidrs: Vec<IpNet>,
+    #[serde(default)]
+    pub ssh_public_keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPortalConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_web_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub allowed_cidrs: Vec<IpNet>,
+    #[serde(default)]
+    pub auth_profile: WebAuthProfile,
+}
+
+const fn default_web_port() -> u16 {
+    8443
+}
+
+impl Default for WebPortalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: default_web_port(),
+            allowed_cidrs: vec![],
+            auth_profile: WebAuthProfile::StrictMtlsFido2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshPortalConfig {
+    #[serde(default)]
+    pub mode: SshMode,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub allowed_cidrs: Vec<IpNet>,
+    #[serde(default = "default_true")]
+    pub per_source_penalties: bool,
+    #[serde(default)]
+    pub allow_classic_ed25519_pubkey: bool,
+}
+
+const fn default_ssh_port() -> u16 {
+    22
+}
+
+impl Default for SshPortalConfig {
+    fn default() -> Self {
+        Self {
+            mode: SshMode::BreakGlassOnly,
+            port: default_ssh_port(),
+            allowed_cidrs: vec![],
+            per_source_penalties: true,
+            allow_classic_ed25519_pubkey: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagementAuthConfig {
+    #[serde(default = "default_vrf_mgmt")]
+    pub listen_vrf: String,
+    #[serde(default = "default_true")]
+    pub dual_port_during_commit_confirm: bool,
+    #[serde(default = "default_true")]
+    pub zero_password_after_oobe: bool,
+    #[serde(default)]
+    pub web_portal: WebPortalConfig,
+    #[serde(default)]
+    pub ssh: SshPortalConfig,
+    #[serde(default)]
+    pub users: Vec<AdminUserConfig>,
+}
+
+fn default_vrf_mgmt() -> String {
+    "vrf-mgmt".to_owned()
+}
+
+impl Default for ManagementAuthConfig {
+    fn default() -> Self {
+        Self {
+            listen_vrf: default_vrf_mgmt(),
+            dual_port_during_commit_confirm: true,
+            zero_password_after_oobe: true,
+            web_portal: WebPortalConfig::default(),
+            ssh: SshPortalConfig::default(),
+            users: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebGuiConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub air_gapped_zero_external_requests: bool,
+    #[serde(default = "default_commit_confirm_ttl")]
+    pub commit_confirm_default_ttl_sec: u32,
+}
+
+const fn default_commit_confirm_ttl() -> u32 {
+    180
+}
+
+impl Default for WebGuiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            air_gapped_zero_external_requests: true,
+            commit_confirm_default_ttl_sec: default_commit_confirm_ttl(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupConfig {
+    #[serde(default = "default_true")]
+    pub pqc_recipients_only: bool,
+    #[serde(default)]
+    pub recipient_public_keys: Vec<String>,
+}
+
+/// Разрешённый к настройке профиль параметров `sysctl` Класса C (в пределах жёстких min/max).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SysctlClassCTuning {
+    /// None = авторасчёт `clamp(RAM_MB * 64, 65536, 4194304)` в пределах `<= 25%` ОЗУ.
+    #[serde(default)]
+    pub nf_conntrack_max_override: Option<u32>,
+    #[serde(default = "default_tcp_established_timeout")]
+    pub tcp_timeout_established_sec: u32,
+    #[serde(default = "default_tcp_syn_recv_timeout")]
+    pub tcp_timeout_syn_recv_sec: u32,
+    #[serde(default = "default_udp_timeout")]
+    pub udp_timeout_sec: u32,
+    #[serde(default)]
+    pub extra_safe_limits: BTreeMap<String, u32>,
+}
+
+const fn default_tcp_established_timeout() -> u32 {
+    3600
+}
+
+const fn default_tcp_syn_recv_timeout() -> u32 {
+    20
+}
+
+const fn default_udp_timeout() -> u32 {
+    60
+}
+
+impl Default for SysctlClassCTuning {
+    fn default() -> Self {
+        Self {
+            nf_conntrack_max_override: None,
+            tcp_timeout_established_sec: default_tcp_established_timeout(),
+            tcp_timeout_syn_recv_sec: default_tcp_syn_recv_timeout(),
+            udp_timeout_sec: default_udp_timeout(),
+            extra_safe_limits: BTreeMap::new(),
+        }
+    }
+}
+
+/// Вспомогательный конструктор минимальной корректной конфигурации IPv4+IPv6 для тестов.
+#[must_use]
+pub fn empty_test_config(node_id: &str, cluster_id: &str) -> FirewallConfig {
+    FirewallConfig {
+        version: 1,
+        profile: HardwareProfile::Branch,
+        node_local: NodeLocalConfig {
+            node_id: node_id.to_owned(),
+            hostname: format!("{node_id}.corp.internal"),
+            ha_enabled: false,
+            interfaces: Vec::new(),
+            static_routes: Vec::new(),
+        },
+        cluster_shared: ClusterSharedConfig {
+            cluster_id: cluster_id.to_owned(),
+            default_action: DefaultAction::Deny,
+            zones: Vec::new(),
+            objects: ObjectsCatalog::default(),
+            groups: Vec::new(),
+            routed_nat_pools: Vec::new(),
+            nat: NatConfig::default(),
+            rules: Vec::new(),
+            management_auth: ManagementAuthConfig::default(),
+            web_gui: WebGuiConfig::default(),
+            backup: BackupConfig::default(),
+            sysctl_tuning: SysctlClassCTuning::default(),
+        },
+    }
+}
+
+/// Константный адрес для проверки локального loopback IPv4 в валидаторах.
+#[must_use]
+pub const fn loopback_v4() -> Ipv4Addr {
+    Ipv4Addr::LOCALHOST
+}
+
+/// Константный адрес для проверки локального loopback IPv6 в валидаторах.
+#[must_use]
+pub const fn loopback_v6() -> Ipv6Addr {
+    Ipv6Addr::LOCALHOST
+}

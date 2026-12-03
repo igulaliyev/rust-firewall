@@ -1,0 +1,19 @@
+[package]
+name = "policy-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Типизированное промежуточное представление политики, Interface/Object DAG, кросс-валидация и 128-бит ct label"
+
+[dependencies]
+firewall-config.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

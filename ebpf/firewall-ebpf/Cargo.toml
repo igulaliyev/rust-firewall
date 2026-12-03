@@ -1,0 +1,9 @@
+[package]
+name = "firewall-ebpf"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Изолированный пакет P2 XDP/TC eBPF (исключён из корневого workspace)
+[lib]
+path = "src/lib.rs"

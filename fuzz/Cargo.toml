@@ -1,0 +1,11 @@
+[package]
+name = "firewall-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+packet-core = { path = "../crates/packet-core" }

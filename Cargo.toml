@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/packet-core",
+    "crates/firewall-crypto",
+    "crates/firewall-config",
+    "crates/policy-ir",
+    "crates/policy-core",
+    "crates/firewall-netlink",
+    "crates/firewall-privileged",
+    "crates/firewall-agent",
+    "crates/firewall-telemetry",
+    "crates/firewall-diag",
+    "crates/firewall-api",
+    "crates/firewall-update",
+    "crates/firewall-cli",
+]
+exclude = [
+    "fuzz",
+    "ebpf/firewall-ebpf",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+packet-core = { version = "0.1.0", path = "crates/packet-core" }
+firewall-crypto = { version = "0.1.0", path = "crates/firewall-crypto" }
+firewall-config = { version = "0.1.0", path = "crates/firewall-config" }
+policy-ir = { version = "0.1.0", path = "crates/policy-ir" }
+
+aws-lc-rs = "1.19.0"
+age = "0.13.0"
+tss-esapi = "7.7.0"
+ayaml = "1.0.0"
+ryu-js = "1.0.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+zeroize = { version = "1.9.2", features = ["derive", "serde"] }
+ipnet = { version = "2.12.3", features = ["serde"] }
+base64 = "0.23.1"
+proptest = "1.12.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
