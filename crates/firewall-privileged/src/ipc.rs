@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use firewall_netlink::{
     ConntrackEntrySummary, CtNetlinkClient, NftCompileEnv, NftNetlinkClient, NftraceFilter,
     RtNetlinkClient, WgDeviceNetlinkSpec, build_bootstrap_lockdown_table, compile_arp_table,
-    compile_policy_to_nft,
+    compile_bridge_table, compile_policy_to_nft,
 };
 use firewall_telemetry::sd_notify;
 use ipnet::IpNet;
@@ -26,6 +26,7 @@ use crate::p1_ops::{
     exec_apply_tc_and_rpdb, exec_configure_wireguard, exec_flush_conntrack_by_cidrs,
     exec_flush_conntrack_by_mark, exec_open_nfqueue_sockets, exec_promote_ha_node,
 };
+use crate::p2_ops::{XdpLoadedState, check_br_netfilter_disabled, exec_apply_p2_bridge_and_vrf};
 use crate::sysctl::{
     apply_sysctl_plan, plan_boot_lockdown, plan_policy_sysctls, read_total_ram_mb,
 };
@@ -115,6 +116,37 @@ pub enum PrivilegedRequest {
         #[serde(default)]
         floating_vips: Vec<(String, IpNet)>,
     },
+    /// P2: Согласует `VLAN-aware Bridge / SVI`, `table bridge` (`NFPROTO_BRIDGE`), `br_netfilter == 0`
+    /// и `Multi-Tenant VRF-Lite` (`RPDB pref 160/150` + меж-VRF маршруты).
+    ApplyP2BridgeAndVrf {
+        ir: Box<PolicyIr>,
+        #[serde(default = "default_table_name")]
+        table_name: String,
+        #[serde(default)]
+        ha_standby: bool,
+    },
+    /// P2: Фаза 1 переключения XDP — заполняет НЕАКТИВНОЕ поколение LPM без касания активного трафика.
+    StageXdpGeneration {
+        deny_cidrs: Vec<IpNet>,
+    },
+    /// P2: Фаза 2 переключения XDP — атомарно переключает `gen_map[0]` на целевое поколение (`0` или `1`).
+    FlipXdpGeneration {
+        target_gen: u32,
+    },
+    /// P2: Прикрепляет загруженный `XDP Early Filter` к интерфейсу (`IFLA_XDP`).
+    AttachXdpInterface {
+        ifindex: i32,
+        #[serde(default)]
+        driver_mode: bool,
+    },
+    /// P2 `DIAG-05`: Включает `raw_tracepoint "kfree_skb"` (`pwru`) с жёстким таймером `<= 30с`.
+    EnablePwruTrace {
+        ttl_secs: u64,
+        #[serde(default)]
+        reason_filter: u32,
+    },
+    /// P2 `DIAG-05`: Немедленно отключает `pwru`.
+    DisablePwruTrace,
 }
 
 fn default_table_name() -> String {
@@ -521,29 +553,62 @@ pub async fn process_request_for_peer(
                 }
             };
             let compiled_arp = compile_arp_table(&ir, &table_name);
+            let compiled_bridge = if ir.bridge_profiles.is_empty() {
+                None
+            } else {
+                Some(compile_bridge_table(&ir, &table_name))
+            };
 
             let nl_lock = Arc::clone(&st.netlink_lock);
             let ir_for_sys = ir.clone();
             let root_owned = proc_sys_root.to_path_buf();
             // Строгий порядок под удержанным dp_state lock:
-            // shadow_dry_run(inet + arp) -> apply_atomic(inet + arp) -> rt.reconcile -> sysctl
+            // shadow_dry_run(inet + arp + bridge) -> apply_atomic(inet + arp + bridge) -> rt.reconcile -> sysctl
             let dp_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let _guard = nl_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if compiled_bridge.is_some() {
+                    check_br_netfilter_disabled(&root_owned).map_err(|e| e.to_string())?;
+                }
                 let mut nft = NftNetlinkClient::open().map_err(|e| format!("nft open: {e}"))?;
                 nft.shadow_dry_run(&compiled_inet)
                     .map_err(|e| format!("nft inet shadow_dry_run: {e}"))?;
                 nft.shadow_dry_run(&compiled_arp)
                     .map_err(|e| format!("nft arp shadow_dry_run: {e}"))?;
+                if let Some(ref br_tbl) = compiled_bridge {
+                    nft.shadow_dry_run(br_tbl)
+                        .map_err(|e| format!("nft bridge shadow_dry_run: {e}"))?;
+                }
                 nft.apply_atomic(&compiled_inet)
                     .map_err(|e| format!("nft inet apply_atomic: {e}"))?;
                 nft.apply_atomic(&compiled_arp)
                     .map_err(|e| format!("nft arp apply_atomic: {e}"))?;
+                if let Some(ref br_tbl) = compiled_bridge {
+                    nft.apply_atomic(br_tbl)
+                        .map_err(|e| format!("nft bridge apply_atomic: {e}"))?;
+                }
                 if reconcile_routes {
                     let mut rt = RtNetlinkClient::open().map_err(|e| format!("rt open: {e}"))?;
                     rt.reconcile(&ir_for_sys.network)
                         .map_err(|e| format!("rt reconcile: {e}"))?;
+                    if !ir_for_sys.bridge_profiles.is_empty() {
+                        rt.reconcile_bridge_profiles(&ir_for_sys.bridge_profiles, false)
+                            .map_err(|e| format!("rt bridge reconcile: {e}"))?;
+                    }
+                    if !ir_for_sys.tenant_vrfs.is_empty() {
+                        rt.reconcile_p2_vrf_rpdb(
+                            &ir_for_sys.network,
+                            &ir_for_sys.routing,
+                            &ir_for_sys.tenant_vrfs,
+                        )
+                        .map_err(|e| format!("rt p2 vrf rpdb: {e}"))?;
+                        rt.apply_inter_vrf_leak_routes(
+                            &ir_for_sys.inter_vrf_leaks,
+                            &ir_for_sys.tenant_vrfs,
+                        )
+                        .map_err(|e| format!("rt inter-vrf leaks: {e}"))?;
+                    }
                 }
                 if apply_sysctls {
                     let sys_plan = plan_policy_sysctls(&ir_for_sys, read_total_ram_mb());
@@ -742,7 +807,19 @@ pub async fn process_request_for_peer(
             let nl_lock = Arc::clone(&st.netlink_lock);
             // Для handoff_socket NFQUEUE проверяем выделенный UID непривилегированного `_fwl7`,
             // не предоставляя `_fwl7` доступ к управляющему `privileged.sock`!
+            // В тестовой сборке (`not(appliance-release)`) допускаем также переданный `allowed_uids` (для netns-оракула).
+            #[cfg(feature = "appliance-release")]
             let l7_allowed = resolve_allowed_uids(&["root", "_fwl7"], &[0, 944]);
+            #[cfg(not(feature = "appliance-release"))]
+            let l7_allowed = {
+                let mut v = resolve_allowed_uids(&["root", "_fwl7"], &[0, 944]);
+                for &u in _allowed_uids {
+                    if !v.contains(&u) {
+                        v.push(u);
+                    }
+                }
+                v
+            };
             let res = tokio::task::spawn_blocking(move || -> Result<usize, PrivilegedError> {
                 let _guard = nl_lock
                     .lock()
@@ -920,6 +997,173 @@ pub async fn process_request_for_peer(
                 Err(e) => PrivilegedResponse::Error {
                     message: format!("spawn_blocking error: {e}"),
                 },
+            }
+        }
+        PrivilegedRequest::ApplyP2BridgeAndVrf {
+            ir,
+            table_name,
+            ha_standby,
+        } => {
+            let st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let root_owned = proc_sys_root.to_path_buf();
+            let res = tokio::task::spawn_blocking(move || {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                exec_apply_p2_bridge_and_vrf(&ir, &table_name, ha_standby, &root_owned)
+            })
+            .await;
+            match res {
+                Ok(Ok(detail)) => PrivilegedResponse::Ok {
+                    detail,
+                    ct_deleted: 0,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::StageXdpGeneration { deny_cidrs } => {
+            let st = dp_state.lock().await;
+            let xdp_arc = Arc::clone(&st.xdp_state);
+            let res = tokio::task::spawn_blocking(move || -> Result<u32, PrivilegedError> {
+                let mut guard = xdp_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.is_none() {
+                    *guard = Some(XdpLoadedState::load_into_kernel()?);
+                }
+                let Some(xdp) = guard.as_mut() else {
+                    return Err(PrivilegedError::InvalidRequest(
+                        "xdp state missing".to_owned(),
+                    ));
+                };
+                xdp.stage_inactive_generation(&deny_cidrs)
+            })
+            .await;
+            match res {
+                Ok(Ok(staged_gen)) => PrivilegedResponse::Ok {
+                    detail: format!("xdp_staged_gen={staged_gen}"),
+                    ct_deleted: 0,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::FlipXdpGeneration { target_gen } => {
+            let st = dp_state.lock().await;
+            let xdp_arc = Arc::clone(&st.xdp_state);
+            let res = tokio::task::spawn_blocking(move || -> Result<u32, PrivilegedError> {
+                let mut guard = xdp_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(xdp) = guard.as_mut() else {
+                    return Err(PrivilegedError::InvalidRequest(
+                        "XDP программа не загружена (сначала вызовите StageXdpGeneration)"
+                            .to_owned(),
+                    ));
+                };
+                xdp.flip_active_generation(target_gen)
+            })
+            .await;
+            match res {
+                Ok(Ok(active_gen)) => PrivilegedResponse::Ok {
+                    detail: format!("xdp_active_gen={active_gen}"),
+                    ct_deleted: 0,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::AttachXdpInterface {
+            ifindex,
+            driver_mode,
+        } => {
+            let st = dp_state.lock().await;
+            let xdp_arc = Arc::clone(&st.xdp_state);
+            let res = tokio::task::spawn_blocking(move || -> Result<(), PrivilegedError> {
+                let mut guard = xdp_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.is_none() {
+                    *guard = Some(XdpLoadedState::load_into_kernel()?);
+                }
+                let Some(xdp) = guard.as_ref() else {
+                    return Err(PrivilegedError::InvalidRequest(
+                        "xdp state missing".to_owned(),
+                    ));
+                };
+                xdp.attach_to_interface(ifindex, driver_mode)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => PrivilegedResponse::Ok {
+                    detail: format!("xdp attached to ifindex={ifindex} driver_mode={driver_mode}"),
+                    ct_deleted: 0,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::EnablePwruTrace {
+            ttl_secs,
+            reason_filter,
+        } => {
+            let mut wd = watchdog.lock().await;
+            match wd.enable_pwru(ttl_secs, reason_filter).await {
+                Ok(actual) => {
+                    let st = dp_state.lock().await;
+                    PrivilegedResponse::Ok {
+                        detail: format!("pwru kfree_skb enabled for {actual}s"),
+                        ct_deleted: 0,
+                        boot_lockdown: st.boot_lockdown_active,
+                        nftrace_active: st.nftrace_active,
+                        has_active_policy: st.last_ir.is_some(),
+                    }
+                }
+                Err(e) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        PrivilegedRequest::DisablePwruTrace => {
+            let mut wd = watchdog.lock().await;
+            wd.disable_pwru().await;
+            let st = dp_state.lock().await;
+            PrivilegedResponse::Ok {
+                detail: "pwru kfree_skb disabled".to_owned(),
+                ct_deleted: 0,
+                boot_lockdown: st.boot_lockdown_active,
+                nftrace_active: st.nftrace_active,
+                has_active_policy: st.last_ir.is_some(),
             }
         }
     }

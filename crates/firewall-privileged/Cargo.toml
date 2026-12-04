@@ -11,8 +11,10 @@ default = []
 appliance-release = ["firewall-config/appliance-release"]
 
 [dependencies]
+firewall-bpf-sys = { version = "0.1.0", path = "../../ebpf/firewall-bpf-sys" }
 firewall-config.workspace = true
 firewall-crypto = { workspace = true, default-features = false }
+firewall-ebpf = { version = "0.1.0", path = "../../ebpf/firewall-ebpf" }
 firewall-netlink.workspace = true
 firewall-telemetry.workspace = true
 ipnet.workspace = true

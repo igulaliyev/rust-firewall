@@ -2,12 +2,13 @@
 name = "firewall-ebpf"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 authors = ["Gulaliyev Ilkin Ilyar oglu <igulaliyev@outlook.com>"]
 # Изолированный ядерный eBPF-крейт использует двойную лицензию MIT OR GPL-2.0-only ("Dual MIT/GPL"),
 # чтобы проходить верификатор Linux eBPF для GPL-only хелперов (BPF_MAP_TYPE_RINGBUF, kfree_skb_reason),
 # не затрагивая лицензию userspace-компонентов (AGPL-3.0-only + коммерческая лицензия).
 license = "MIT OR GPL-2.0-only"
+description = "P2 no_std типизированный генератор eBPF ISA / ELF64 (XDP Early Filter, TC EDT, TC RTT, pwru kfree_skb)"
 
-# Изолированный пакет P2 XDP/TC eBPF (исключён из корневого workspace)
 [lib]
 path = "src/lib.rs"

@@ -3,6 +3,7 @@
 pub mod error;
 pub mod ipc;
 pub mod p1_ops;
+pub mod p2_ops;
 pub mod sysctl;
 pub mod trace_watchdog;
 
@@ -16,11 +17,16 @@ pub use p1_ops::{
     HaPromoteFilterReport, MAX_SCM_RIGHTS_FDS, SanitizedHaPromoteItem,
     filter_and_sanitize_ha_promote_entries, recv_scm_rights_fds, send_scm_rights_fds,
 };
+pub use p2_ops::{
+    XdpLoadedState, attach_tc_edt_and_rtt, check_br_netfilter_disabled,
+    exec_apply_p2_bridge_and_vrf, insns_to_le_bytes, load_and_attach_pwru_kfree_skb,
+    load_tc_egress_edt_prog, load_tc_ingress_policer_prog, load_tc_rtt_telemetry_prog,
+};
 pub use sysctl::{
     SysctlDrift, SysctlPlan, apply_sysctl_plan, detect_sysctl_drift, plan_boot_lockdown,
     plan_policy_sysctls, read_total_ram_mb,
 };
-pub use trace_watchdog::{MAX_TRACE_TTL_SECS, SharedDataplaneState, TraceWatchdog};
+pub use trace_watchdog::{MAX_TRACE_TTL_SECS, PwruHandles, SharedDataplaneState, TraceWatchdog};
 
 #[cfg(test)]
 mod tests {

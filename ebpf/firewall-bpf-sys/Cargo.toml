@@ -1,0 +1,11 @@
+[package]
+name = "firewall-bpf-sys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Gulaliyev Ilkin Ilyar oglu <igulaliyev@outlook.com>"]
+license = "MIT OR Apache-2.0"
+description = "Минимальная аудируемая обёртка SYS_bpf (OwnedFd) и mmap RingBuf для Linux 6.12 (вне crates/*)"
+
+[dependencies]
+libc = "0.2"

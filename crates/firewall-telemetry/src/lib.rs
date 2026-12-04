@@ -1,6 +1,7 @@
 //! Телеметрия, lock-free очереди `Zero-SQLite`, CRC32C, forward-secure аудит, `Crypto-PAn` и Prometheus.
 
 pub mod crc32c;
+pub mod ebpf_rtt;
 pub mod heavy_keeper;
 pub mod metrics;
 pub mod ocsf_push_exporter;
@@ -11,6 +12,10 @@ pub mod spsc_queue;
 pub mod system_health;
 
 pub use crc32c::crc32c;
+pub use ebpf_rtt::{
+    EbpfRttEvent, EbpfRttSample, EbpfRttTracker, MAX_PENDING_RTT_SYN_ENTRIES,
+    decode_ebpf_rtt_record,
+};
 pub use heavy_keeper::{HeavyKeeperTopK, MAX_HEAVY_KEEPER_RAM_BYTES, TopKItem};
 pub use metrics::TelemetryMetricsSnapshot;
 pub use ocsf_push_exporter::{

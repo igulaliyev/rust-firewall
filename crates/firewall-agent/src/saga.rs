@@ -46,6 +46,17 @@ pub trait DataplaneExecutor {
     fn crypto_shred_luks2(&mut self, _luks2_header_path: Option<&str>) -> Result<(), AgentError> {
         Ok(())
     }
+    /// P2 Section 9 (Фаза 1): подготавливает неактивное поколение XDP LPM ДО переключения `nftables`.
+    fn stage_xdp_generation(
+        &mut self,
+        _deny_cidrs: &[ipnet::IpNet],
+    ) -> Result<Option<u32>, AgentError> {
+        Ok(None)
+    }
+    /// P2 Section 9 (Фаза 3): атомарно переключает `gen_map[0]` ПОСЛЕ успешного `nftables` коммита.
+    fn flip_xdp_generation(&mut self, _target_gen: u32) -> Result<(), AgentError> {
+        Ok(())
+    }
 }
 
 /// Боевой непривилегированный исполнитель через Unix Domain Socket брокера `firewall-privileged` (`SO_PEERCRED`).
@@ -135,6 +146,32 @@ impl DataplaneExecutor for UdsBrokerExecutor {
         let req = PrivilegedRequest::CryptoShred {
             luks2_header_path: luks2_header_path.map(ToOwned::to_owned),
         };
+        match self.send_blocking(&req)? {
+            PrivilegedResponse::Ok { .. } => Ok(()),
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
+    fn stage_xdp_generation(
+        &mut self,
+        deny_cidrs: &[ipnet::IpNet],
+    ) -> Result<Option<u32>, AgentError> {
+        let req = PrivilegedRequest::StageXdpGeneration {
+            deny_cidrs: deny_cidrs.to_vec(),
+        };
+        match self.send_blocking(&req)? {
+            PrivilegedResponse::Ok { detail, .. } => {
+                let gen_id = detail
+                    .strip_prefix("xdp_staged_gen=")
+                    .and_then(|s| s.parse::<u32>().ok());
+                Ok(gen_id)
+            }
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
+    fn flip_xdp_generation(&mut self, target_gen: u32) -> Result<(), AgentError> {
+        let req = PrivilegedRequest::FlipXdpGeneration { target_gen };
         match self.send_blocking(&req)? {
             PrivilegedResponse::Ok { .. } => Ok(()),
             PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
@@ -620,10 +657,32 @@ impl PolicyOrchestrator {
             ..Default::default()
         };
 
-        // 2. Затем применяем в ядро; при сбое чистим барьер, не оставляя сиротского состояния
+        // 2. Двухфазное переключение XDP + nftables (Section 9) под барьером защитного пересечения:
+        //    Фаза 1: stage неактивного поколения XDP LPM -> Фаза 2: atomic nftables -> Фаза 3: atomic flip XDP!
+        let xdp_deny: Vec<ipnet::IpNet> = self
+            .revocation_overlay
+            .revoked_cidrs
+            .iter()
+            .map(|e| e.cidr)
+            .collect();
+        let staged_xdp_gen = if candidate_ir.ebpf.xdp_enabled {
+            match exec.stage_xdp_generation(&xdp_deny) {
+                Ok(g) => g,
+                Err(err) => {
+                    let _ = self.store.clear_pending_barrier();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         if let Err(err) = exec.apply_policy(&candidate_ir, &compile_env) {
             let _ = self.store.clear_pending_barrier();
             return Err(err);
+        }
+        if let Some(target_gen) = staged_xdp_gen {
+            exec.flip_xdp_generation(target_gen)?;
         }
         let ct_deleted = if rev_plan.revoked_labels.is_empty() {
             0
@@ -812,6 +871,17 @@ impl PolicyOrchestrator {
         // Сначала восстанавливаем предыдущую политику в data plane (или Boot Lockdown при OOBE без active_ir),
         // и ТОЛЬКО затем очищаем барьер `pending_commit.json` и `self.pending`!
         if let Some(prev_ir) = &self.active_ir {
+            let xdp_deny: Vec<ipnet::IpNet> = self
+                .revocation_overlay
+                .revoked_cidrs
+                .iter()
+                .map(|e| e.cidr)
+                .collect();
+            let staged_xdp_gen = if prev_ir.ebpf.xdp_enabled {
+                exec.stage_xdp_generation(&xdp_deny)?
+            } else {
+                None
+            };
             let env = NftCompileEnv {
                 revocation_overlay: self.revocation_overlay.clone(),
                 revoked_ct_labels: self.revoked_ct_labels.clone(),
@@ -819,6 +889,9 @@ impl PolicyOrchestrator {
                 ..Default::default()
             };
             exec.apply_policy(prev_ir, &env)?;
+            if let Some(target_gen) = staged_xdp_gen {
+                exec.flip_xdp_generation(target_gen)?;
+            }
             if let Some(prev_cfg) = &self.active_config {
                 self.sync_sshd_if_configured(prev_cfg, None)?;
             }

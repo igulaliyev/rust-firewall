@@ -8,7 +8,8 @@ use std::net::IpAddr;
 
 use firewall_config::{
     BondConfig, BondMode, BondXmitHashPolicy, BridgeMcastRouterMode, BridgePortSecurityConfig,
-    BridgeProfileConfig, InterfaceKind, LacpRate, MultiWanRoutingConfig, TenantVrfConfig,
+    BridgeProfileConfig, InterVrfLeakRouteConfig, InterfaceKind, LacpRate, MultiWanRoutingConfig,
+    TenantVrfConfig,
 };
 use ipnet::IpNet;
 use policy_ir::{CompiledInterface, CompiledNetwork, CompiledRoute, Ipv6AddrGenMode};
@@ -699,9 +700,48 @@ impl RtNetlinkClient {
         }
         // 2. Только после подтверждённой установки `pref 160 lookup local` удаляем `pref 0 lookup local`!
         for family in [AF_INET, AF_INET6] {
-            let _ = self.delete_rpdb_local_rule(family, 0);
+            match self.delete_rpdb_local_rule(family, 0) {
+                Ok(()) | Err(NetlinkError::KernelAck { code: -2, .. }) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.prune_stale_rpdb_rules(&rpdb)?;
+        Ok(())
+    }
+
+    /// Устанавливает контролируемые меж-VRF маршруты (`inter_vrf_leaks`, `ROUTE-05`):
+    /// в таблицу исходного `from_vrf` добавляется маршрут на `destination_cidr` через `dev <to_vrf>`.
+    pub fn apply_inter_vrf_leak_routes(
+        &mut self,
+        leaks: &[InterVrfLeakRouteConfig],
+        tenant_vrfs: &[TenantVrfConfig],
+    ) -> Result<(), NetlinkError> {
+        if leaks.is_empty() {
+            return Ok(());
+        }
+        let ifindexes = self.list_ifindexes()?;
+        for leak in leaks {
+            let Some(src_vrf) = tenant_vrfs.iter().find(|v| v.name == leak.from_vrf) else {
+                continue;
+            };
+            let Some(&dst_idx) = ifindexes.get(&leak.to_vrf) else {
+                return Err(NetlinkError::CompileError(format!(
+                    "целевой VRF '{}' для меж-VRF маршрута {} не найден",
+                    leak.to_vrf, leak.destination_cidr
+                )));
+            };
+            let oif = u32::try_from(dst_idx).ok();
+            let route = CompiledRoute {
+                destination: leak.destination_cidr,
+                gateway: None,
+                interface: Some(leak.to_vrf.clone()),
+                table_id: src_vrf.table_id,
+                metric: 100,
+                is_blackhole: false,
+                is_unreachable: false,
+            };
+            self.ensure_route(&route, oif)?;
+        }
         Ok(())
     }
 
@@ -721,7 +761,8 @@ impl RtNetlinkClient {
     fn delete_rpdb_local_rule(&mut self, family: u8, priority: u32) -> Result<(), NetlinkError> {
         let mut del = NlBuf::new();
         let seq = self.sock.next_seq();
-        let m = del.begin_nlmsg(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS, seq);
+        // На RTM_DEL* флаг 0x200 означает NLM_F_BULK (а не NLM_F_ACK_TLVS) -> передаём только REQUEST | ACK!
+        let m = del.begin_nlmsg(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, seq);
         del.push_fib_rule_hdr(
             family,
             u8::try_from(RT_TABLE_LOCAL).unwrap_or(255),
@@ -1187,7 +1228,7 @@ impl RtNetlinkClient {
     fn delete_address(&mut self, ifindex: u32, net: IpNet) -> Result<(), NetlinkError> {
         let mut buf = NlBuf::new();
         let seq = self.sock.next_seq();
-        let m = buf.begin_nlmsg(RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS, seq);
+        let m = buf.begin_nlmsg(RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK, seq);
         match net {
             IpNet::V4(v4) => {
                 buf.push_ifaddrmsg(AF_INET, v4.prefix_len(), 0, RT_SCOPE_UNIVERSE, ifindex);
@@ -1340,11 +1381,7 @@ impl RtNetlinkClient {
                 if !desired_keys.contains(&(rtm_family, table_id, dst_len, dst_bytes.clone())) {
                     let mut del = NlBuf::new();
                     let dseq = self.sock.next_seq();
-                    let dm = del.begin_nlmsg(
-                        RTM_DELROUTE,
-                        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
-                        dseq,
-                    );
+                    let dm = del.begin_nlmsg(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, dseq);
                     let tbl_hdr = u8::try_from(table_id).unwrap_or(0);
                     del.push_rtmsg(
                         rtm_family,
@@ -1478,11 +1515,7 @@ impl RtNetlinkClient {
                     };
                     let mut del = NlBuf::new();
                     let dseq = self.sock.next_seq();
-                    let dm = del.begin_nlmsg(
-                        RTM_DELRULE,
-                        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
-                        dseq,
-                    );
+                    let dm = del.begin_nlmsg(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, dseq);
                     let tbl_u8 = u8::try_from(del_spec.table_id).unwrap_or(0);
                     del.push_fib_rule_hdr(del_spec.family, tbl_u8, FR_ACT_TO_TBL, 0);
                     if del_spec.table_id >= 256 {

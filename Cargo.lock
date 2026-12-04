@@ -719,6 +719,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "firewall-bpf-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "firewall-cli"
 version = "0.1.0"
 dependencies = [
@@ -811,6 +818,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "firewall-ebpf"
+version = "0.1.0"
+
+[[package]]
 name = "firewall-ha"
 version = "0.1.0"
 dependencies = [
@@ -870,8 +881,10 @@ dependencies = [
 name = "firewall-privileged"
 version = "0.1.0"
 dependencies = [
+ "firewall-bpf-sys",
  "firewall-config",
  "firewall-crypto",
+ "firewall-ebpf",
  "firewall-netlink",
  "firewall-telemetry",
  "ipnet",

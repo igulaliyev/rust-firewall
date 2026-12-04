@@ -42,8 +42,9 @@
 | `crates/firewall-update` | Проверка манифестов и управление A/B слотами обновлений |
 | `ui/gateway-ui` | Статический air-gapped Web UI (TypeScript, `Safety Chrome`, `<canvas>` Live Monitor, 0 внешних URL, 0 Node.js на устройстве) |
 | `image/` | Образ Debian 13 (`mkosi`, `repart.d`, `ukify.conf`, hardened `systemd` юниты всех демонов и ядро Linux 6.12 `CONFIG_TCP_AO=y`) |
-| `fuzz/` | 9 `cargo-fuzz` целей (5 P0 + 4 P1: `TLS/QUIC/JA4`, `DNS/EDE/ECH`, `MMDB/TI`, `HA Sync`) |
-| `ebpf/firewall-ebpf` | Изолированный `#![no_std]` крейт-заглушка под будущий профиль ускорения P2 (XDP/TC eBPF на Aya) |
+| `fuzz/` | 12 `cargo-fuzz` целей (5 P0 + 4 P1 + 3 P2: `Bridge DHCP Snooping`, `DPoP/DBSC/CTAP 2.3`, `DNSSEC Recursor`) |
+| `ebpf/firewall-ebpf` | Изолированный `#![no_std]` (`MIT OR GPL-2.0-only`) типизированный генератор eBPF ISA/ELF64 (`XDP Early Filter`, `TC EDT`, `TC RTT`, `pwru kfree_skb`) |
+| `ebpf/firewall-bpf-sys` | Минимальная аудируемая обёртка (`MIT OR Apache-2.0`) `OwnedFd` над `SYS_bpf (321)` и `mmap RingBuf` (вне `crates/*`) |
 
 ---
 
@@ -59,18 +60,22 @@ just test-unit
 # Сборка air-gapped Web UI (ui/gateway-ui/dist)
 just ui-build
 
-# Linux 6.12 netns оракулы (P0 + P1 Enterprise)
+# Linux 6.12 netns оракулы (P0 + P1 Enterprise + P2 Extensions/eBPF)
 just test-diff-netns
 just test-diff-netns-p1
+just test-diff-netns-p2
 
-# Все 9 cargo-fuzz smoke-целей (ASan/UBSan)
+# Автономные тесты eBPF-крейтов
+just test-ebpf
+
+# Все 12 cargo-fuzz smoke-целей (ASan/UBSan)
 just fuzz-smoke
 
 # Проверка профилей образа mkosi (dev и release)
 just image-summary
 
-# Полный P1 Enterprise Release Gate
-just release-gate-p1
+# Полный P2 Extensions Release Gate
+just release-gate-p2
 ```
 
 ---

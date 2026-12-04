@@ -59,3 +59,60 @@ pub fn run_sysctl_self_check(
 
     SelfCheckReport { overall_ok, checks }
 }
+
+/// P2 `DIAG-05`: Декодированное событие трассировщика сброса пакетов `pwru` (`kfree_skb_reason`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PwruDropEvent {
+    pub tstamp_ns: u64,
+    pub location_hex: String,
+    pub drop_reason: u32,
+}
+
+/// Декодирует 24-байтную запись `PwruDropEventRaw` из eBPF `RingBuf` без `unsafe`.
+#[must_use]
+pub fn decode_pwru_ringbuf_record(raw: &[u8]) -> Option<PwruDropEvent> {
+    if raw.len() < 24 {
+        return None;
+    }
+    let tstamp_ns = u64::from_ne_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let location = u64::from_ne_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    let drop_reason = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    Some(PwruDropEvent {
+        tstamp_ns,
+        location_hex: format!("0x{location:016x}"),
+        drop_reason,
+    })
+}
+
+/// P2 `IFACE-05`: Проверка self-check, что `br_netfilter` отключён (`bridge-nf-call-* == 0`).
+#[must_use]
+pub fn check_bridge_netfilter_disabled(proc_sys_root: &Path) -> SelfCheckItem {
+    for rel in [
+        "net/bridge/bridge-nf-call-iptables",
+        "net/bridge/bridge-nf-call-ip6tables",
+        "net/bridge/bridge-nf-call-arptables",
+    ] {
+        let p = proc_sys_root.join(rel);
+        if let Ok(raw) = fs::read_to_string(&p)
+            && raw.trim() != "0"
+        {
+            return SelfCheckItem {
+                name: "bridge:br_netfilter_disabled".to_owned(),
+                passed: false,
+                detail: format!(
+                    "{rel} = '{}' (must be 0 for IFACE-05 isolation)",
+                    raw.trim()
+                ),
+            };
+        }
+    }
+    SelfCheckItem {
+        name: "bridge:br_netfilter_disabled".to_owned(),
+        passed: true,
+        detail: "ok (br_netfilter disabled or not loaded)".to_owned(),
+    }
+}

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Rust Firewall — Локальная консоль управления (P1 Enterprise)</title>
+  <title>Rust Firewall — Локальная консоль управления (P2 Extensions)</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -30,7 +30,7 @@
   </div>
 
   <header class="topbar">
-    <h1>Rust NGFW (NFT / L7 IPS — P1 Enterprise Appliance)</h1>
+    <h1>Rust NGFW (NFT / L7 IPS / eBPF XDP — P2 Appliance)</h1>
     <div class="topbar-actions">
       <div id="ha-role-badge" class="badge">HA: Active</div>
       <div id="auth-status" class="badge">Не авторизован</div>
@@ -71,6 +71,7 @@
         <button data-tab="security" type="button" class="tab">IPS, TI и DNS</button>
         <button data-tab="ha" type="button" class="tab">HA Кластер</button>
         <button data-tab="monitor" type="button" class="tab">Live Monitor</button>
+        <button data-tab="p2" type="button" class="tab">P2 Расширения</button>
         <button data-tab="simulator" type="button" class="tab">Симулятор</button>
         <button data-tab="diag" type="button" class="tab">Диагностика и Бэкап</button>
       </nav>
@@ -162,6 +163,24 @@
         <canvas id="topk-canvas" width="640" height="220"></canvas>
         <button id="btn-redraw-monitor" type="button" class="btn-secondary">Обновить график Top-K / SoftIRQ</button>
         <pre id="monitor-metrics-out"></pre>
+      </div>
+
+      <div id="tab-p2" class="card tab-content hidden">
+        <h2>P2 Extensions: Bridge/SVI, VRF-Lite, Auth P2, Rust DNSSEC и eBPF/XDP</h2>
+        <p class="muted">Все модули P2 работают без shell/C-библиотек: table bridge (br_netfilter=0), VRF-Lite (1001..2000, RPDB pref 160/150), W3C DBSC + RFC 9449 DPoP + CTAP 2.3 ML-DSA-65 (-49), встроенный DNSSEC-рекурсор на aws-lc-rs и 2-поколенческий XDP/TC EDT/RTT/pwru.</p>
+        <div class="inline-form">
+          <button id="btn-p2-refresh" type="button" class="btn-secondary">Обновить P2 статус</button>
+          <button id="btn-p2-dbsc-challenge" type="button" class="btn-primary">Запросить W3C DBSC Challenge</button>
+        </div>
+        <h3>1. VLAN-aware Bridge/SVI, DAI, DHCP Snooping и mstpd</h3>
+        <pre id="p2-bridge-summary"></pre>
+        <h3>2. Multi-Tenant VRF-Lite и BGP FlowSpec RX</h3>
+        <pre id="p2-vrf-summary"></pre>
+        <h3>3. Auth P2 (DBSC / DPoP / CTAP 2.3 ML-DSA-65) и Safe-Rust DNSSEC Recursor</h3>
+        <pre id="p2-auth-dns-summary"></pre>
+        <h3>4. eBPF / XDP Early Filter, TC EDT (sch_fq), TC RTT (pref 250) и pwru (&lt;= 30с)</h3>
+        <pre id="p2-ebpf-summary"></pre>
+        <pre id="p2-action-out"></pre>
       </div>
 
       <div id="tab-simulator" class="card tab-content hidden">

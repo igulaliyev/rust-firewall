@@ -23,6 +23,7 @@ members = [
 exclude = [
     "fuzz",
     "ebpf/firewall-ebpf",
+    "ebpf/firewall-bpf-sys",
 ]
 
 [workspace.package]

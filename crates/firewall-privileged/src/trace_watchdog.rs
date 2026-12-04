@@ -2,6 +2,7 @@
 //! гарантирует автоотключение отладочного `meta nftrace set 1` не позднее 30 с
 //! и запрещает глобальный trace без узкого `NftraceFilter`.
 
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,9 +14,13 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::error::PrivilegedError;
+use crate::p2_ops::{XdpLoadedState, load_and_attach_pwru_kfree_skb};
 
-/// Жёсткий потолок времени жизни `nftrace` в секундах (`DIAG-02`).
+/// Жёсткий потолок времени жизни `nftrace` и `pwru` в секундах (`DIAG-02`, `DIAG-05`).
 pub const MAX_TRACE_TTL_SECS: u64 = 30;
+
+/// Хендлы активного eBPF-трассировщика `pwru` (`raw_tracepoint kfree_skb`).
+pub type PwruHandles = (OwnedFd, OwnedFd, OwnedFd, OwnedFd);
 
 #[derive(Clone)]
 pub struct SharedDataplaneState {
@@ -23,6 +28,9 @@ pub struct SharedDataplaneState {
     pub last_env: Option<NftCompileEnv>,
     pub nftrace_active: bool,
     pub nftrace_filter: Option<NftraceFilter>,
+    pub pwru_active: bool,
+    pub pwru_handles: Arc<std::sync::Mutex<Option<PwruHandles>>>,
+    pub xdp_state: Arc<std::sync::Mutex<Option<XdpLoadedState>>>,
     pub boot_lockdown_active: bool,
     pub table_name: String,
     pub last_flush_at: Option<Instant>,
@@ -37,6 +45,9 @@ impl Default for SharedDataplaneState {
             last_env: None,
             nftrace_active: false,
             nftrace_filter: None,
+            pwru_active: false,
+            pwru_handles: Arc::new(std::sync::Mutex::new(None)),
+            xdp_state: Arc::new(std::sync::Mutex::new(None)),
             boot_lockdown_active: true,
             table_name: "firewall".to_owned(),
             last_flush_at: None,
@@ -45,10 +56,11 @@ impl Default for SharedDataplaneState {
     }
 }
 
-/// Управляет жизненным циклом `nftrace` с обязательным узким фильтром и принудительным автосбросом в ядре.
+/// Управляет жизненным циклом `nftrace` и P2 `pwru` с жёстким автосбросом в ядре (`<= 30с`).
 pub struct TraceWatchdog {
     state: Arc<Mutex<SharedDataplaneState>>,
     timer_handle: Option<JoinHandle<()>>,
+    pwru_timer_handle: Option<JoinHandle<()>>,
 }
 
 impl TraceWatchdog {
@@ -57,6 +69,7 @@ impl TraceWatchdog {
         Self {
             state,
             timer_handle: None,
+            pwru_timer_handle: None,
         }
     }
 
@@ -136,6 +149,67 @@ impl TraceWatchdog {
             apply_plan_blocking(plan, nl_lock).await?;
         }
         Ok(())
+    }
+
+    /// P2 `DIAG-05`: активирует eBPF-трассировщик `raw_tracepoint "kfree_skb"` (pwru)
+    /// строго на `<= 30` секунд с автоматическим закрытием `OwnedFd` и откреплением в ядре.
+    pub async fn enable_pwru(
+        &mut self,
+        requested_ttl_secs: u64,
+        reason_filter: u32,
+    ) -> Result<u64, PrivilegedError> {
+        let clamped_ttl = requested_ttl_secs.clamp(1, MAX_TRACE_TTL_SECS);
+        if let Some(prev) = self.pwru_timer_handle.take() {
+            prev.abort();
+        }
+        let handles = tokio::task::spawn_blocking(move || {
+            load_and_attach_pwru_kfree_skb(reason_filter, 64 * 1024)
+        })
+        .await
+        .map_err(|e| PrivilegedError::Io(std::io::Error::other(e.to_string())))??;
+
+        {
+            let mut st = self.state.lock().await;
+            {
+                let mut guard = st
+                    .pwru_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(handles);
+            }
+            st.pwru_active = true;
+        }
+
+        let state_clone = Arc::clone(&self.state);
+        self.pwru_timer_handle = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(clamped_ttl)).await;
+            let mut st = state_clone.lock().await;
+            {
+                let mut guard = st
+                    .pwru_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = None;
+            }
+            st.pwru_active = false;
+        }));
+        Ok(clamped_ttl)
+    }
+
+    /// Немедленно отключает `pwru` и освобождает `OwnedFd` tracepoint-ссылки.
+    pub async fn disable_pwru(&mut self) {
+        if let Some(prev) = self.pwru_timer_handle.take() {
+            prev.abort();
+        }
+        let mut st = self.state.lock().await;
+        {
+            let mut guard = st
+                .pwru_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
+        }
+        st.pwru_active = false;
     }
 }
 

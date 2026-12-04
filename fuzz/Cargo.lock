@@ -631,9 +631,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "firewall-api"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "firewall-agent",
+ "firewall-config",
+ "firewall-crypto",
+ "firewall-diag",
+ "firewall-ha",
+ "firewall-netlink",
+ "firewall-privileged",
+ "firewall-telemetry",
+ "firewall-update",
+ "hex",
+ "ipnet",
+ "packet-core",
+ "policy-core",
+ "policy-ir",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
+name = "firewall-bpf-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "firewall-cli"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64",
  "clap",
  "firewall-agent",
  "firewall-config",
@@ -704,6 +743,8 @@ name = "firewall-dns-proxy"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "aws-lc-rs",
+ "base64",
  "firewall-config",
  "firewall-ti-ingestor",
  "ipnet",
@@ -716,9 +757,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "firewall-ebpf"
+version = "0.1.0"
+
+[[package]]
 name = "firewall-fuzz"
 version = "0.0.0"
 dependencies = [
+ "firewall-api",
  "firewall-cli",
  "firewall-config",
  "firewall-crypto",
@@ -726,9 +772,12 @@ dependencies = [
  "firewall-ha",
  "firewall-l7-guard",
  "firewall-netlink",
+ "firewall-services",
  "firewall-ti-ingestor",
  "libfuzzer-sys",
  "packet-core",
+ "policy-ir",
+ "serde_json",
  "zeroize",
 ]
 
@@ -790,8 +839,10 @@ dependencies = [
 name = "firewall-privileged"
 version = "0.1.0"
 dependencies = [
+ "firewall-bpf-sys",
  "firewall-config",
  "firewall-crypto",
+ "firewall-ebpf",
  "firewall-netlink",
  "firewall-telemetry",
  "ipnet",

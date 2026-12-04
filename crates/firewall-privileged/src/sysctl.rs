@@ -129,14 +129,26 @@ pub fn plan_policy_sysctls(ir: &PolicyIr, total_ram_mb: u64) -> SysctlPlan {
     plan.push("net/netfilter/nf_conntrack_frag6_low_thresh", "196608");
     plan.push("net/netfilter/nf_conntrack_frag6_high_thresh", "262144");
 
+    // P2 IFACE-05: Гарантируем, что br_netfilter отключён (L2-кадры моста не проваливаются в table inet)
+    plan.push("net/bridge/bridge-nf-call-iptables", "0");
+    plan.push("net/bridge/bridge-nf-call-ip6tables", "0");
+    plan.push("net/bridge/bridge-nf-call-arptables", "0");
+
     // ---- Класс B: Per-Interface Sysctl (строго ПОСЛЕ all/default!) ----
     for iface in &ir.network.ordered_interfaces {
         if !is_safe_sysctl_ifname(&iface.name) {
             continue;
         }
+        let is_mgmt_or_tel_slave = iface
+            .master_vrf
+            .as_deref()
+            .is_some_and(|v| v == "vrf-mgmt" || v == "vrf-telemetry");
         let is_non_forwarding = iface.kind == InterfaceKind::VrfMgmt
+            || iface.kind == InterfaceKind::VrfTelemetry
             || iface.kind == InterfaceKind::Loopback
-            || iface.master_vrf.is_some()
+            || iface.kind == InterfaceKind::Bridge
+            || iface.master_bridge.is_some()
+            || is_mgmt_or_tel_slave
             || iface.untagged_trunk;
 
         let rp = if iface.dhcp4_client || is_non_forwarding {

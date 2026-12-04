@@ -67,6 +67,7 @@ async function registerWebAuthnKey(username) {
             rp: { id: chData.rp_id, name: "Rust NGFW Appliance" },
             user: { id: userIdBytes, name: username, displayName: username },
             pubKeyCredParams: [
+                { type: "public-key", alg: -49 },
                 { type: "public-key", alg: -7 },
                 { type: "public-key", alg: -8 },
             ],
@@ -321,6 +322,57 @@ async function refreshStatus() {
             conntrack_cache: "external_userspace_with_promote_filter",
         }, null, 2);
     }
+    const p2 = data.p2 ?? {};
+    const p2Bridge = byId("p2-bridge-summary");
+    if (p2Bridge) {
+        p2Bridge.textContent = JSON.stringify({
+            bridge_profiles: p2.bridge_profiles ?? 0,
+            nft_family: "bridge (NFPROTO_BRIDGE=7)",
+            br_netfilter_disabled: true,
+            ipv6_frag_drop_rule1: "ip6 nexthdr 44 drop (RFC 6980/7113)",
+            dai_sources: ["static_config", "kea_uds", "nflog_group_21_passive_dhcp"],
+            mstpd_control: "/var/run/mstpd.sock (Zero-Shell)",
+        }, null, 2);
+    }
+    const p2Vrf = byId("p2-vrf-summary");
+    if (p2Vrf) {
+        p2Vrf.textContent = JSON.stringify({
+            tenant_vrfs: p2.tenant_vrfs ?? 0,
+            tenant_table_range: "1001..2000",
+            rpdb_l3mdev_pref: 150,
+            rpdb_local_pref: 160,
+            inter_vrf_leaks: p2.inter_vrf_leaks ?? 0,
+            flowspec_rx_rules: p2.flowspec_rx_rules ?? 0,
+            ct_zone_map: "@vrf_iface_to_zone",
+            bird2_protocol_pipe: false,
+        }, null, 2);
+    }
+    const p2AuthDns = byId("p2-auth-dns-summary");
+    if (p2AuthDns) {
+        p2AuthDns.textContent = JSON.stringify({
+            dbsc_p2_mode: p2.dbsc_p2_mode ?? "disabled",
+            dpop_p2_mode: p2.dpop_p2_mode ?? "disabled",
+            ctap23_mldsa65_enabled: p2.ctap23_mldsa65_enabled ?? false,
+            session_dbsc_bound: p2.session_dbsc_bound ?? false,
+            session_dpop_bound: p2.session_dpop_bound ?? false,
+            dns_recursor_engine: p2.dns_recursor_engine ?? "unbound_loopback",
+            dnssec_crypto: "aws-lc-rs (alg 8/13/14/15, ZERO ring)",
+        }, null, 2);
+    }
+    const p2Ebpf = byId("p2-ebpf-summary");
+    if (p2Ebpf) {
+        p2Ebpf.textContent = JSON.stringify({
+            xdp_enabled: p2.ebpf_xdp_enabled ?? false,
+            xdp_syn_cookie: p2.ebpf_xdp_syn_cookie ?? false,
+            xdp_fragments_policy: "mandatory_xdp_pass (L3 nf_conntrack reassembly)",
+            xdp_generation_switch: "atomic_2gen_lpm_with_intersection_barrier",
+            tc_edt_qdisc: "sch_fq + bpf_skb_set_tstamp(DELIVERY_MONO)",
+            tc_rtt_enabled: p2.ebpf_rtt_enabled ?? false,
+            tc_rtt_priority: 250,
+            pwru_enabled: p2.ebpf_pwru_enabled ?? false,
+            pwru_max_ttl_secs: 30,
+        }, null, 2);
+    }
     const banner = byId("commit-confirm-banner");
     const pid = byId("pending-id");
     const pttl = byId("pending-ttl");
@@ -467,6 +519,13 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     });
     byId("btn-refresh")?.addEventListener("click", () => void refreshStatus());
+    byId("btn-p2-refresh")?.addEventListener("click", () => void refreshStatus());
+    byId("btn-p2-dbsc-challenge")?.addEventListener("click", async () => {
+        const out = byId("p2-action-out");
+        const res = await apiFetch("/api/v1/auth/dbsc/challenge", "POST", {});
+        if (out)
+            out.textContent = await res.text();
+    });
     byId("btn-drafts-refresh")?.addEventListener("click", () => void refreshDrafts());
     byId("btn-redraw-monitor")?.addEventListener("click", () => void refreshMetricsAndMonitor());
     byId("btn-confirm")?.addEventListener("click", async () => {

@@ -619,9 +619,9 @@ pub const NFT_SET_MAP: u32 = 0x8;
 pub const NFTA_SET_DATA_TYPE: u16 = 6;
 pub const NFTA_SET_DATA_LEN: u16 = 7;
 pub const NFTA_SET_ELEM_DATA: u16 = 2;
-pub const NFT_TYPE_INTEGER: u32 = 1;
+pub const NFT_TYPE_INTEGER: u32 = 4;
 pub const NFT_TYPE_ETHERADDR: u32 = 9;
-pub const NFT_TYPE_IFNAME: u32 = 20;
+pub const NFT_TYPE_IFNAME: u32 = 41;
 
 pub const NFT_META_PROTOCOL: u32 = 1;
 pub const NFT_CT_ZONE: u32 = 17;

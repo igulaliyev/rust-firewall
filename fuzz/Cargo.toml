@@ -20,6 +20,14 @@ firewall-l7-guard = { path = "../crates/firewall-l7-guard" }
 firewall-dns-proxy = { path = "../crates/firewall-dns-proxy" }
 firewall-ti-ingestor = { path = "../crates/firewall-ti-ingestor" }
 firewall-ha = { path = "../crates/firewall-ha" }
+firewall-services = { path = "../crates/firewall-services" }
+firewall-api = { path = "../crates/firewall-api" }
+policy-ir = { path = "../crates/policy-ir" }
+serde_json = "1.0.154"
+
+[profile.release]
+opt-level = 1
+lto = false
 
 [workspace]
 members = ["."]
@@ -75,5 +83,23 @@ doc = false
 [[bin]]
 name = "fuzz_ha_sync_frame"
 path = "fuzz_targets/fuzz_ha_sync_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bridge_dhcp_snoop"
+path = "fuzz_targets/fuzz_bridge_dhcp_snoop.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_dpop_dbsc_ctap23"
+path = "fuzz_targets/fuzz_dpop_dbsc_ctap23.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_dns_recursor_dnssec"
+path = "fuzz_targets/fuzz_dns_recursor_dnssec.rs"
 test = false
 doc = false

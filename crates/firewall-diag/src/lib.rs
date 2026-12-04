@@ -20,7 +20,10 @@ pub use probe::{ProbeResult, icmp_ping_unprivileged, tcping_pinned};
 pub use redactor::{
     redact_diagnostic_value, redact_text_secrets, sanitize_ansi_and_control, sanitize_report_text,
 };
-pub use self_check::{SelfCheckItem, SelfCheckReport, run_sysctl_self_check};
+pub use self_check::{
+    PwruDropEvent, SelfCheckItem, SelfCheckReport, check_bridge_netfilter_disabled,
+    decode_pwru_ringbuf_record, run_sysctl_self_check,
+};
 pub use support_bundle::{
     SanitizedSupportBundle, SupportBundleFile, SupportBundleManifest, SupportBundleManifestEntry,
     build_sanitized_support_bundle,
