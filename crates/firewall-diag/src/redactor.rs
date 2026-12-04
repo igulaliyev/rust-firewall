@@ -89,6 +89,7 @@ pub fn redact_text_secrets(input: &str) -> String {
             || lower.contains("token=")
             || lower.contains("api_key=")
             || lower.contains("apikey=")
+            || contains_colon_secret_kv(&lower)
             || starts_with_sensitive_header(&lower)
             || contains_jwt_like_token(line)
         {
@@ -179,6 +180,38 @@ fn is_pem_begin_marker(upper_line: &str) -> bool {
         || tail.contains("OPENSSH PRIVATE")
         || tail.contains("SECRET")
         || tail.contains("ENCRYPTED")
+}
+
+fn contains_colon_secret_kv(lower_line: &str) -> bool {
+    const COLON_KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "private_key",
+        "passphrase",
+        "psk",
+    ];
+    for key in COLON_KEYS {
+        let yaml_pat = format!("{key}:");
+        let json_pat = format!("\"{key}\":");
+        let json_sp_pat = format!("\"{key}\" :");
+        if let Some(pos) = lower_line
+            .find(&json_pat)
+            .or_else(|| lower_line.find(&json_sp_pat))
+            .or_else(|| lower_line.find(&yaml_pat))
+        {
+            let rest = lower_line[pos..]
+                .split_once(':')
+                .map_or("", |(_, r)| r.trim());
+            if !rest.is_empty() && rest != "\"\"" && rest != "null" && rest != "[redacted]" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn starts_with_sensitive_header(lower_line: &str) -> bool {

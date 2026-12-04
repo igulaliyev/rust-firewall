@@ -158,9 +158,15 @@ fn extract_stix_pattern(
     cidrs: &mut Vec<IpNet>,
     domains: &mut Vec<DomainEntry>,
 ) {
-    // Разбираем простейшие STIX выражения вида `[ipv4-addr:value = '203.0.113.10']`,
-    // `[ipv6-addr:value = '2001:db8::1']`, `[domain-name:value = 'c2.evil.test']`
-    for segment in pattern.split("OR") {
+    // Разбираем STIX-выражения вида `[ipv4-addr:value = '203.0.113.10'] OR [domain-name:value = 'CORP.BAD.COM']`
+    // Разделяем строго по ` OR ` / ` AND ` с пробелами (или `]`), чтобы НЕ разрывать домены с подстрокой "OR"!
+    let normalized = pattern
+        .replace("] ", "]\n")
+        .replace(" OR ", "\n")
+        .replace(" or ", "\n")
+        .replace(" AND ", "\n")
+        .replace(" and ", "\n");
+    for segment in normalized.lines() {
         let seg = segment.trim().trim_matches(['[', ']', '(', ')']);
         let Some((lhs, rhs)) = seg.split_once('=') else {
             continue;
@@ -241,11 +247,23 @@ pub fn parse_domain_feed(
             continue;
         }
 
-        // RPZ: `evil.com CNAME .` или `*.evil.com IN CNAME .`
+        // RPZ: `evil.com CNAME .` или `*.evil.com IN CNAME .` (строго пропускаем `rpz-passthru.`!)
         if parts.len() >= 3
             && (parts[1].eq_ignore_ascii_case("CNAME")
                 || (parts.len() >= 4 && parts[2].eq_ignore_ascii_case("CNAME")))
         {
+            let target_idx = if parts[1].eq_ignore_ascii_case("CNAME") {
+                2
+            } else {
+                3
+            };
+            let target = parts.get(target_idx).copied().unwrap_or("");
+            if target.eq_ignore_ascii_case("rpz-passthru.")
+                || target.eq_ignore_ascii_case("rpz-passthru")
+                || target.to_ascii_lowercase().ends_with(".rpz-passthru.")
+            {
+                continue;
+            }
             // Пропускаем rpz-ip триггеры (они обрабатываются как IP-правила отдельно)
             if parts[0].contains(".rpz-ip") {
                 continue;
@@ -315,7 +333,8 @@ impl MmdbReader {
             .rposition(|w| w == MMDB_METADATA_MARKER)
             .ok_or_else(|| TiError::Parse("MMDB metadata marker не найден".to_owned()))?;
         let meta_start = scan_start + marker_rel + MMDB_METADATA_MARKER.len();
-        let (meta_val, _) = decode_data_value(bytes, meta_start, meta_start, 0)?;
+        let mut meta_budget = MAX_MMDB_DECODE_STEPS;
+        let (meta_val, _) = decode_data_value(bytes, meta_start, meta_start, 0, &mut meta_budget)?;
         let MmdbValue::Map(map) = meta_val else {
             return Err(TiError::Parse("MMDB metadata обязана быть Map".to_owned()));
         };
@@ -404,8 +423,14 @@ impl MmdbReader {
                 }
                 if node > node_count {
                     let offset = self.resolve_data_offset(node)?;
-                    let (val, _) =
-                        decode_data_value(&self.buf, self.data_section_start, offset, 0)?;
+                    let mut budget = MAX_MMDB_DECODE_STEPS;
+                    let (val, _) = decode_data_value(
+                        &self.buf,
+                        self.data_section_start,
+                        offset,
+                        0,
+                        &mut budget,
+                    )?;
                     return Ok(Some(val));
                 }
             }
@@ -437,6 +462,8 @@ impl MmdbReader {
             32
         };
         let mut stack: Vec<(u32, u128, u8)> = vec![(0, 0, 0)];
+        let mut leaf_iso_memo: std::collections::HashMap<usize, Option<String>> =
+            std::collections::HashMap::with_capacity(256);
         let mut visited_guard = 0usize;
         let max_visits = usize::try_from(self.metadata.node_count)
             .unwrap_or(100_000)
@@ -453,10 +480,27 @@ impl MmdbReader {
             }
             if node > self.metadata.node_count {
                 let offset = self.resolve_data_offset(node)?;
-                if let Ok((val, _)) =
-                    decode_data_value(&self.buf, self.data_section_start, offset, 0)
-                    && let Some(iso) = extract_iso_from_value(&val)
-                    && target_isos.contains(&iso.to_ascii_uppercase())
+                let iso_opt = if let Some(cached) = leaf_iso_memo.get(&offset) {
+                    cached.clone()
+                } else {
+                    let mut budget = MAX_MMDB_DECODE_STEPS;
+                    let decoded_iso = decode_data_value(
+                        &self.buf,
+                        self.data_section_start,
+                        offset,
+                        0,
+                        &mut budget,
+                    )
+                    .ok()
+                    .and_then(|(val, _)| extract_iso_from_value(&val))
+                    .map(|s| s.to_ascii_uppercase());
+                    if leaf_iso_memo.len() < 65_536 {
+                        leaf_iso_memo.insert(offset, decoded_iso.clone());
+                    }
+                    decoded_iso
+                };
+                if let Some(iso) = iso_opt
+                    && target_isos.contains(&iso)
                     && let Some(net) = prefix_to_ipnet(self.metadata.ip_version, prefix_val, depth)
                 {
                     out.push(net);
@@ -572,12 +616,22 @@ fn prefix_to_ipnet(ip_version: u16, prefix_val: u128, depth: u8) -> Option<IpNet
     }
 }
 
+/// Жёсткий бюджет шагов декодирования одного MMDB-значения (защита от экспоненциальных DAG-бомб по указателям).
+const MAX_MMDB_DECODE_STEPS: usize = 16_384;
+
 fn decode_data_value(
     buf: &[u8],
     data_start: usize,
     offset: usize,
     depth: usize,
+    steps_remaining: &mut usize,
 ) -> Result<(MmdbValue, usize), TiError> {
+    if *steps_remaining == 0 {
+        return Err(TiError::Parse(
+            "превышен бюджет шагов декодирования MMDB (защита от DAG-бомбы)".to_owned(),
+        ));
+    }
+    *steps_remaining -= 1;
     if depth > MAX_MMDB_DECODE_DEPTH || offset >= buf.len() {
         return Err(TiError::Parse(
             "превышена глубина или границы декодера MMDB".to_owned(),
@@ -637,19 +691,19 @@ fn decode_data_value(
         let target = data_start
             .checked_add(rel_ptr)
             .ok_or_else(|| TiError::Parse("MMDB ptr overflow".to_owned()))?;
-        let (v, _) = decode_data_value(buf, data_start, target, depth + 1)?;
+        let (v, _) = decode_data_value(buf, data_start, target, depth + 1, steps_remaining)?;
         return Ok((v, pos));
     }
 
-    let data_type = if raw_type == 0 {
+    let data_type: u16 = if raw_type == 0 {
         if pos >= buf.len() {
             return Err(TiError::Parse("усечённый extended type MMDB".to_owned()));
         }
-        let ext = buf[pos] + 7;
+        let ext = u16::from(buf[pos]) + 7;
         pos += 1;
         ext
     } else {
-        raw_type
+        u16::from(raw_type)
     };
 
     let size: usize = match size_bits {
@@ -719,13 +773,15 @@ fn decode_data_value(
             }
             let mut map = BTreeMap::new();
             for _ in 0..size {
-                let (k, next_p) = decode_data_value(buf, data_start, pos, depth + 1)?;
+                let (k, next_p) =
+                    decode_data_value(buf, data_start, pos, depth + 1, steps_remaining)?;
                 let MmdbValue::Utf8(ks) = k else {
                     return Err(TiError::Parse(
                         "ключ MMDB Map обязан быть строкой".to_owned(),
                     ));
                 };
-                let (v, next_p2) = decode_data_value(buf, data_start, next_p, depth + 1)?;
+                let (v, next_p2) =
+                    decode_data_value(buf, data_start, next_p, depth + 1, steps_remaining)?;
                 map.insert(ks, v);
                 pos = next_p2;
             }
@@ -738,7 +794,8 @@ fn decode_data_value(
             }
             let mut arr = Vec::with_capacity(size);
             for _ in 0..size {
-                let (v, next_p) = decode_data_value(buf, data_start, pos, depth + 1)?;
+                let (v, next_p) =
+                    decode_data_value(buf, data_start, pos, depth + 1, steps_remaining)?;
                 arr.push(v);
                 pos = next_p;
             }

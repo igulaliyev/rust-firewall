@@ -30,8 +30,8 @@ pub use split_path_tap::{
 };
 pub use spsc_queue::BoundedTelemetryQueue;
 pub use system_health::{
-    CoreSoftirqStat, SystemHealthSnapshot, collect_system_health, parse_proc_meminfo,
-    parse_proc_stat_per_core, parse_psi_some_avg10_x100,
+    CoreSoftirqStat, SystemHealthSnapshot, collect_system_health, compute_softirq_percent_delta,
+    parse_proc_meminfo, parse_proc_stat_per_core, parse_psi_some_avg10_x100,
 };
 
 #[cfg(test)]

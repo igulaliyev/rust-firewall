@@ -15,6 +15,7 @@ firewall-crypto.workspace = true
 firewall-netlink.workspace = true
 firewall-privileged.workspace = true
 firewall-services.workspace = true
+firewall-telemetry.workspace = true
 ipnet.workspace = true
 policy-ir.workspace = true
 rustls.workspace = true

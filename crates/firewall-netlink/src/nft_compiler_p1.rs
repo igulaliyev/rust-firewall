@@ -8,13 +8,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use firewall_config::{AddressFamily, InterfaceKind, IpsEngine, L4Proto};
+use firewall_config::{AddressFamily, InterfaceKind, L4Proto};
 use ipnet::IpNet;
 use packet_core::{PROTO_ICMP, PROTO_ICMPV6, PROTO_SCTP, PROTO_TCP, PROTO_UDP};
 use policy_ir::PolicyIr;
 
 use crate::nft_compiler::{
     NftChainHook, NftChainSpec, NftCompileEnv, NftFlowtableSpec, NftRuleSpec, NftSetSpec,
+    build_v4_interval_elements, build_v6_interval_elements,
 };
 use crate::nft_expr::{
     CmpOp, CtLoadKey, MetaKey, NftExpr, PayloadBase, VerdictCode, ifname_padded, push_snat_v4,
@@ -25,7 +26,8 @@ use crate::uapi::{
     MARK_IPS_MASK, MARK_IPS_NO_FASTPATH, MARK_STRICT_OVERRIDE, MARK_WAN_BLACKHOLE,
     META_IPS_VERDICT_PENDING, NF_ACCEPT, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_PRE_ROUTING,
     NF_IP_PRI_IPS_FORWARD, NF_IP_PRI_IPS_MARK_COMMIT, NF_IP_PRI_MANGLE, NFPROTO_IPV4, NFPROTO_IPV6,
-    NFT_CT_STATE_ESTABLISHED, NFT_CT_STATE_RELATED, NFT_REG_1, NFT_REG_2,
+    NFT_CT_STATE_ESTABLISHED, NFT_CT_STATE_RELATED, NFT_REG_1, NFT_REG_2, NFT_SET_INTERVAL,
+    NFT_TYPE_IP6ADDR, NFT_TYPE_IPADDR,
 };
 
 pub const SPLIT_PATH_NFLOG_GROUP: u16 = 20;
@@ -36,11 +38,17 @@ pub fn append_p1_chains_and_rules(
     ir: &PolicyIr,
     env: &NftCompileEnv,
     ifaces_by_zone: &BTreeMap<String, Vec<String>>,
-    _sets: &mut Vec<NftSetSpec>,
+    sets: &mut Vec<NftSetSpec>,
     flowtables: &mut Vec<NftFlowtableSpec>,
     chains: &mut Vec<NftChainSpec>,
     rules: &mut Vec<NftRuleSpec>,
 ) {
+    // Правила `filter_forward`, которые ОБЯЗАНЫ выполняться ДО `fwd-ct-estab-accept` и пользовательских Allow:
+    // 1) `@posture_quarantine` (remediation_allowlist accept + drop IPv4/IPv6 интервальных сетов);
+    // 2) `Split-Path` nflog tap (`<= 12` пакетов / `<= 12288` Б);
+    // 3) `nf_flowtable @fastpath` offload (`ct state established` && `ct bytes > 12288`).
+    let mut pre_estab_forward_rules: Vec<NftRuleSpec> = Vec::new();
+
     // 1. Multi-WAN PBR: `mangle_prerouting` и `mangle_output` (`type route`)
     if !ir.routing.gateways.is_empty() || !ir.routing.pbr_rules.is_empty() {
         chains.push(NftChainSpec {
@@ -119,14 +127,14 @@ pub fn append_p1_chains_and_rules(
                 prefix: "fw-l7-tap".to_owned(),
             },
         ];
-        rules.push(NftRuleSpec {
+        pre_estab_forward_rules.push(NftRuleSpec {
             chain: "filter_forward".to_owned(),
             comment: "p1-split-path-l7-tap".to_owned(),
             exprs,
         });
     }
 
-    // 4. `nf_flowtable @fastpath` строго ПОСЛЕ окна `12 КБ` / `12` пакетов и при отсутствии `IPS_NO_FASTPATH`
+    // 4. `nf_flowtable @fastpath` строго ПОСЛЕ окна `12 КБ` / `12` пакетов и ДО `fwd-ct-estab-accept`!
     if ir.flowtable.enabled && !ir.flowtable.devices.is_empty() {
         flowtables.push(NftFlowtableSpec {
             name: "fastpath".to_owned(),
@@ -198,7 +206,7 @@ pub fn append_p1_chains_and_rules(
                 flowtable: "fastpath".to_owned(),
             },
         ];
-        rules.push(NftRuleSpec {
+        pre_estab_forward_rules.push(NftRuleSpec {
             chain: "filter_forward".to_owned(),
             comment: "p1-flowtable-offload-fastpath".to_owned(),
             exprs,
@@ -307,7 +315,20 @@ pub fn append_p1_chains_and_rules(
     emit_bird2_control_plane_rules(ir, rules);
 
     // 8. `@posture_quarantine` (Continuous Device Posture Gate) с сохранением `Remediation Allowlist`
-    emit_posture_quarantine_rules(ir, env, rules);
+    // + Split-Path tap + `@fastpath` вставляются в `filter_forward` СТРОГО ДО `fwd-ct-estab-accept`!
+    let mut quarantine_rules = Vec::new();
+    emit_posture_quarantine_rules(ir, env, sets, &mut quarantine_rules);
+    quarantine_rules.extend(pre_estab_forward_rules);
+    if !quarantine_rules.is_empty() {
+        if let Some(pos) = rules
+            .iter()
+            .position(|r| r.chain == "filter_forward" && r.comment == "fwd-ct-estab-accept")
+        {
+            rules.splice(pos..pos, quarantine_rules);
+        } else {
+            rules.extend(quarantine_rules);
+        }
+    }
 }
 
 fn emit_mangle_prerouting(
@@ -718,22 +739,9 @@ fn emit_ips_chains(ir: &PolicyIr, rules: &mut Vec<NftRuleSpec>) {
         ],
     });
 
-    // Проставляем биты профиля IPS в `filter_forward` для правил с `ips_profile`
-    for r in &ir.rules {
-        if let Some(ref prof_id) = r.ips_profile
-            && let Some(prof) = ir.ips.profiles.iter().find(|p| &p.id == prof_id)
-        {
-            let mut bits = match prof.engine {
-                IpsEngine::L7Guard => MARK_IPS_L7_GUARD_REQ,
-                IpsEngine::SuricataDeep => MARK_IPS_DEEP_DPI_REQ,
-            };
-            if prof.force_no_fastpath {
-                bits |= MARK_IPS_NO_FASTPATH;
-            }
-            // Примечание: в продакшене биты ставятся на конкретное правило; добавляем маркер в `ips_forward`
-            let _ = bits;
-        }
-    }
+    // Проставление IPS-битов `MARK_IPS_L7_GUARD_REQ`/`MARK_IPS_DEEP_DPI_REQ`/`MARK_IPS_NO_FASTPATH`
+    // выполняется непосредственно в `compile_policy_rule` на каждом разрешающем правиле с `ips_profile`,
+    // после чего пакет попадает в `ips_forward` (prio 5) и `ips_mark_commit` (prio 10).
 }
 
 fn emit_bird2_control_plane_rules(ir: &PolicyIr, rules: &mut Vec<NftRuleSpec>) {
@@ -744,9 +752,9 @@ fn emit_bird2_control_plane_rules(ir: &PolicyIr, rules: &mut Vec<NftRuleSpec>) {
 
     if dyn_cfg.bgp.enabled {
         for n in &dyn_cfg.bgp.neighbors {
-            let nfproto = match n.peer_ip {
-                IpAddr::V4(_) => NFPROTO_IPV4,
-                IpAddr::V6(_) => NFPROTO_IPV6,
+            let (nfproto, saddr_offset, saddr_bytes): (u8, u32, Vec<u8>) = match n.peer_ip {
+                IpAddr::V4(v4) => (NFPROTO_IPV4, 12, v4.octets().to_vec()),
+                IpAddr::V6(v6) => (NFPROTO_IPV6, 8, v6.octets().to_vec()),
             };
             let mut exprs = vec![
                 NftExpr::MetaLoad {
@@ -766,6 +774,18 @@ fn emit_bird2_control_plane_rules(ir: &PolicyIr, rules: &mut Vec<NftRuleSpec>) {
                     sreg: NFT_REG_1,
                     op: CmpOp::Eq,
                     data: vec![nfproto],
+                },
+                // Строгая привязка BGP TCP/179 к IP соседа (исключает открытие 179 для 0.0.0.0/0!)
+                NftExpr::PayloadLoad {
+                    base: PayloadBase::Network,
+                    offset: saddr_offset,
+                    len: u32::try_from(saddr_bytes.len()).unwrap_or(4),
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Eq,
+                    data: saddr_bytes,
                 },
                 NftExpr::MetaLoad {
                     key: MetaKey::L4Proto,
@@ -845,13 +865,110 @@ fn emit_bird2_control_plane_rules(ir: &PolicyIr, rules: &mut Vec<NftRuleSpec>) {
     }
 }
 
-fn emit_posture_quarantine_rules(ir: &PolicyIr, env: &NftCompileEnv, rules: &mut Vec<NftRuleSpec>) {
+fn emit_posture_quarantine_rules(
+    ir: &PolicyIr,
+    env: &NftCompileEnv,
+    sets: &mut Vec<NftSetSpec>,
+    rules: &mut Vec<NftRuleSpec>,
+) {
     if env.posture_quarantine.is_empty() {
         return;
     }
-    for qnet in &env.posture_quarantine {
-        if let IpNet::V4(v4) = qnet {
-            let mut exprs = vec![
+    let q_v4: Vec<ipnet::Ipv4Net> = env
+        .posture_quarantine
+        .iter()
+        .filter_map(|n| match n {
+            IpNet::V4(v4) => Some(*v4),
+            IpNet::V6(_) => None,
+        })
+        .collect();
+    let q_v6: Vec<ipnet::Ipv6Net> = env
+        .posture_quarantine
+        .iter()
+        .filter_map(|n| match n {
+            IpNet::V6(v6) => Some(*v6),
+            IpNet::V4(_) => None,
+        })
+        .collect();
+    let rem_v4: Vec<ipnet::Ipv4Net> = ir
+        .xdr_posture
+        .remediation_allowlist
+        .iter()
+        .filter_map(|n| match n {
+            IpNet::V4(v4) => Some(*v4),
+            IpNet::V6(_) => None,
+        })
+        .collect();
+    let rem_v6: Vec<ipnet::Ipv6Net> = ir
+        .xdr_posture
+        .remediation_allowlist
+        .iter()
+        .filter_map(|n| match n {
+            IpNet::V6(v6) => Some(*v6),
+            IpNet::V4(_) => None,
+        })
+        .collect();
+
+    if !q_v4.is_empty() {
+        sets.push(NftSetSpec {
+            name: "posture_quarantine_v4".to_owned(),
+            flags: NFT_SET_INTERVAL,
+            key_type: NFT_TYPE_IPADDR,
+            key_len: 4,
+            elements: build_v4_interval_elements(&q_v4),
+        });
+        if !rem_v4.is_empty() {
+            sets.push(NftSetSpec {
+                name: "posture_remediation_v4".to_owned(),
+                flags: NFT_SET_INTERVAL,
+                key_type: NFT_TYPE_IPADDR,
+                key_len: 4,
+                elements: build_v4_interval_elements(&rem_v4),
+            });
+            rules.push(NftRuleSpec {
+                chain: "filter_forward".to_owned(),
+                comment: "p1-posture-remediation-allow-v4".to_owned(),
+                exprs: vec![
+                    NftExpr::MetaLoad {
+                        key: MetaKey::NfProto,
+                        dreg: NFT_REG_1,
+                    },
+                    NftExpr::Cmp {
+                        sreg: NFT_REG_1,
+                        op: CmpOp::Eq,
+                        data: vec![NFPROTO_IPV4],
+                    },
+                    NftExpr::PayloadLoad {
+                        base: PayloadBase::Network,
+                        offset: 12,
+                        len: 4,
+                        dreg: NFT_REG_1,
+                    },
+                    NftExpr::Lookup {
+                        set_name: "posture_quarantine_v4".to_owned(),
+                        sreg: NFT_REG_1,
+                        invert: false,
+                    },
+                    NftExpr::PayloadLoad {
+                        base: PayloadBase::Network,
+                        offset: 16,
+                        len: 4,
+                        dreg: NFT_REG_1,
+                    },
+                    NftExpr::Lookup {
+                        set_name: "posture_remediation_v4".to_owned(),
+                        sreg: NFT_REG_1,
+                        invert: false,
+                    },
+                    NftExpr::Counter,
+                    NftExpr::ImmediateVerdict(VerdictCode::Accept),
+                ],
+            });
+        }
+        rules.push(NftRuleSpec {
+            chain: "filter_forward".to_owned(),
+            comment: "p1-posture-quarantine-drop-v4".to_owned(),
+            exprs: vec![
                 NftExpr::MetaLoad {
                     key: MetaKey::NfProto,
                     dreg: NFT_REG_1,
@@ -867,21 +984,101 @@ fn emit_posture_quarantine_rules(ir: &PolicyIr, env: &NftCompileEnv, rules: &mut
                     len: 4,
                     dreg: NFT_REG_1,
                 },
-                NftExpr::Cmp {
+                NftExpr::Lookup {
+                    set_name: "posture_quarantine_v4".to_owned(),
                     sreg: NFT_REG_1,
-                    op: CmpOp::Eq,
-                    data: v4.addr().octets().to_vec(),
+                    invert: false,
                 },
                 NftExpr::Counter,
                 NftExpr::ImmediateVerdict(VerdictCode::Drop),
-            ];
-            let _ = &ir.xdr_posture.remediation_allowlist;
+            ],
+        });
+    }
+
+    if !q_v6.is_empty() {
+        sets.push(NftSetSpec {
+            name: "posture_quarantine_v6".to_owned(),
+            flags: NFT_SET_INTERVAL,
+            key_type: NFT_TYPE_IP6ADDR,
+            key_len: 16,
+            elements: build_v6_interval_elements(&q_v6),
+        });
+        if !rem_v6.is_empty() {
+            sets.push(NftSetSpec {
+                name: "posture_remediation_v6".to_owned(),
+                flags: NFT_SET_INTERVAL,
+                key_type: NFT_TYPE_IP6ADDR,
+                key_len: 16,
+                elements: build_v6_interval_elements(&rem_v6),
+            });
             rules.push(NftRuleSpec {
                 chain: "filter_forward".to_owned(),
-                comment: format!("p1-posture-quarantine-drop-{}", v4.addr()),
-                exprs: std::mem::take(&mut exprs),
+                comment: "p1-posture-remediation-allow-v6".to_owned(),
+                exprs: vec![
+                    NftExpr::MetaLoad {
+                        key: MetaKey::NfProto,
+                        dreg: NFT_REG_1,
+                    },
+                    NftExpr::Cmp {
+                        sreg: NFT_REG_1,
+                        op: CmpOp::Eq,
+                        data: vec![NFPROTO_IPV6],
+                    },
+                    NftExpr::PayloadLoad {
+                        base: PayloadBase::Network,
+                        offset: 8,
+                        len: 16,
+                        dreg: NFT_REG_1,
+                    },
+                    NftExpr::Lookup {
+                        set_name: "posture_quarantine_v6".to_owned(),
+                        sreg: NFT_REG_1,
+                        invert: false,
+                    },
+                    NftExpr::PayloadLoad {
+                        base: PayloadBase::Network,
+                        offset: 24,
+                        len: 16,
+                        dreg: NFT_REG_1,
+                    },
+                    NftExpr::Lookup {
+                        set_name: "posture_remediation_v6".to_owned(),
+                        sreg: NFT_REG_1,
+                        invert: false,
+                    },
+                    NftExpr::Counter,
+                    NftExpr::ImmediateVerdict(VerdictCode::Accept),
+                ],
             });
         }
+        rules.push(NftRuleSpec {
+            chain: "filter_forward".to_owned(),
+            comment: "p1-posture-quarantine-drop-v6".to_owned(),
+            exprs: vec![
+                NftExpr::MetaLoad {
+                    key: MetaKey::NfProto,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Eq,
+                    data: vec![NFPROTO_IPV6],
+                },
+                NftExpr::PayloadLoad {
+                    base: PayloadBase::Network,
+                    offset: 8,
+                    len: 16,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::Lookup {
+                    set_name: "posture_quarantine_v6".to_owned(),
+                    sreg: NFT_REG_1,
+                    invert: false,
+                },
+                NftExpr::Counter,
+                NftExpr::ImmediateVerdict(VerdictCode::Drop),
+            ],
+        });
     }
 }
 

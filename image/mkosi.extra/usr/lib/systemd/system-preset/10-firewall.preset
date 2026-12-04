@@ -4,3 +4,7 @@ enable firewall-agent.service
 enable firewall-api.service
 enable firewall-telemetry.service
 enable firewall-update-health.service
+enable firewall-l7-guard.service
+enable firewall-dns-proxy.service
+enable firewall-ti-ingestor.service
+enable firewall-ha.service

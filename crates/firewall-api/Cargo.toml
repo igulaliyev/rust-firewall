@@ -25,6 +25,7 @@ firewall-agent.workspace = true
 firewall-config.workspace = true
 firewall-crypto.workspace = true
 firewall-diag.workspace = true
+firewall-ha.workspace = true
 firewall-netlink.workspace = true
 firewall-privileged.workspace = true
 firewall-telemetry.workspace = true
@@ -35,10 +36,12 @@ packet-core.workspace = true
 policy-core.workspace = true
 policy-ir.workspace = true
 rustix.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

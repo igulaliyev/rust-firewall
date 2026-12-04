@@ -18,10 +18,12 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::dns_wire::{
     DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN, DnsAnswerData, EDE_BLOCKED, EDE_FILTERED,
-    build_nxdomain_with_ede, extract_ips_with_ttl, extract_response_answers, parse_dns_query,
-    rewrite_dns_txid, strip_svcb_https_ech_params,
+    build_nxdomain_with_ede, extract_ips_with_ttl, extract_response_answers, parse_dns_header,
+    parse_dns_query, rewrite_dns_txid, rewrite_dns_txid_and_qname_case,
+    strip_svcb_https_ech_params,
 };
 use crate::l1_cache::{DnsCacheKey, RawDnsL1Cache, SingleflightDns};
+use tokio::sync::Semaphore;
 
 /// Политика DNS для конкретного клиента/VLAN/ZTNA-сегмента.
 #[derive(Clone, Debug, Default)]
@@ -154,12 +156,18 @@ impl ProtectiveDnsEngine {
             self.singleflight
                 .do_or_join(cache_key, move || async move {
                     let resp = query_upstream_udp(upstream_addr, &q_owned).await?;
-                    let min_ttl = extract_response_answers(&resp)
-                        .iter()
-                        .map(|r| r.ttl)
-                        .min()
-                        .unwrap_or(60);
-                    cache_clone.insert(key_clone, resp.clone(), min_ttl).await;
+                    // Кэшируем ТОЛЬКО успешные ответы (NOERROR / NXDOMAIN), никогда не кэшируя SERVFAIL / REFUSED!
+                    if let Some(rh) = parse_dns_header(&resp) {
+                        let rcode = rh.flags & 0x000F;
+                        if rcode == DNS_RCODE_NOERROR || rcode == DNS_RCODE_NXDOMAIN {
+                            let min_ttl = extract_response_answers(&resp)
+                                .iter()
+                                .map(|r| r.ttl)
+                                .min()
+                                .unwrap_or(60);
+                            cache_clone.insert(key_clone, resp.clone(), min_ttl).await;
+                        }
+                    }
                     Ok(resp)
                 })
                 .await?
@@ -225,8 +233,8 @@ impl ProtectiveDnsEngine {
             }
         }
 
-        // 3c. Подмена TXID и опциональное удаление ECH (`AD=0` + удаление `RRSIG`)
-        let mut client_resp = rewrite_dns_txid(&raw_upstream, hdr.id);
+        // 3c. Подмена TXID + сохранение 0x20-регистра клиента и опциональное удаление ECH (`AD=0` + `RRSIG`)
+        let mut client_resp = rewrite_dns_txid_and_qname_case(&raw_upstream, query_wire, hdr.id);
         let mut stripped_ech = false;
         if policy.strip_ech {
             let (mutated_resp, did_strip) = strip_svcb_https_ech_params(&client_resp);
@@ -234,9 +242,13 @@ impl ProtectiveDnsEngine {
             stripped_ech = did_strip;
         }
 
-        // 3d. Синхронный `dns_snoop_ip` ДО возврата DNS-ответа клиенту!
+        // 3d. Синхронный `dns_snoop_ip` ДО возврата DNS-ответа клиенту (отбрасываем bogon/loopback/RFC1918 IP!)
         let mut snoop_update = None;
-        if !ips_with_ttl.is_empty()
+        let safe_snoop_ips: Vec<(IpAddr, u32)> = ips_with_ttl
+            .into_iter()
+            .filter(|(ip, _)| is_safe_dns_snoop_ip(*ip))
+            .collect();
+        if !safe_snoop_ips.is_empty()
             && policy
                 .snoop_domains
                 .iter()
@@ -244,13 +256,16 @@ impl ProtectiveDnsEngine {
         {
             let upd = DnsSnoopUpdate {
                 domain: q.qname.clone(),
-                ips_with_ttl,
+                ips_with_ttl: safe_snoop_ips,
             };
             if let Some(sink) = &self.snoop_sink {
                 sink(upd.clone());
             }
             snoop_update = Some(upd);
         }
+
+        let resp_rcode =
+            parse_dns_header(&client_resp).map_or(DNS_RCODE_NOERROR, |h| h.flags & 0x000F);
 
         Ok(DnsProxyOutcome {
             response_wire: client_resp,
@@ -261,7 +276,7 @@ impl ProtectiveDnsEngine {
                 profile_id: policy.profile_id.clone(),
                 qname: q.qname,
                 qtype: q.qtype,
-                rcode: DNS_RCODE_NOERROR,
+                rcode: resp_rcode,
                 ede_code: None,
                 action: "allowed".to_owned(),
                 reason: "ok".to_owned(),
@@ -269,6 +284,40 @@ impl ProtectiveDnsEngine {
             },
         })
     }
+}
+
+fn is_safe_dns_snoop_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_private()
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (segs[0] & 0xFFC0) != 0xFE80
+                && (v6.octets()[0] & 0xFE) != 0xFC
+                && v6.to_ipv4_mapped().is_none()
+        }
+    }
+}
+
+fn generate_random_txid() -> u16 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64),
+    );
+    (h.finish() as u16).max(1)
 }
 
 async fn query_upstream_udp(upstream: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
@@ -280,66 +329,128 @@ async fn query_upstream_udp(upstream: SocketAddr, query: &[u8]) -> Result<Vec<u8
     let sock = UdpSocket::bind(bind_addr)
         .await
         .map_err(|e| format!("udp bind: {e}"))?;
-    sock.send_to(query, upstream)
+    // Явный connect() фильтрует пакеты в ядре строго по (upstream IP, upstream port)
+    sock.connect(upstream)
+        .await
+        .map_err(|e| format!("udp connect: {e}"))?;
+
+    let expected_txid = generate_random_txid();
+    let outbound = rewrite_dns_txid(query, expected_txid);
+    let expected_q = parse_dns_query(&outbound);
+
+    sock.send(&outbound)
         .await
         .map_err(|e| format!("udp send: {e}"))?;
     let mut buf = vec![0u8; 4096];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
-        .await
-        .map_err(|_| "таймаут ответа от loopback Unbound".to_owned())?
-        .map_err(|e| format!("udp recv: {e}"))?;
-    buf.truncate(n);
-    Ok(buf)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("таймаут ответа от loopback Unbound".to_owned());
+        }
+        let n = tokio::time::timeout(rem, sock.recv(&mut buf))
+            .await
+            .map_err(|_| "таймаут ответа от loopback Unbound".to_owned())?
+            .map_err(|e| format!("udp recv: {e}"))?;
+        let resp = &buf[..n];
+        let Some(rh) = parse_dns_header(resp) else {
+            continue;
+        };
+        // Строго проверяем TXID, флаг QR=1 и совпадение секции Question
+        if rh.id != expected_txid || (rh.flags & 0x8000) == 0 {
+            continue;
+        }
+        if let (Some((_, eq)), Some((_, rq))) = (&expected_q, parse_dns_query(resp))
+            && (!eq.qname.eq_ignore_ascii_case(&rq.qname)
+                || eq.qtype != rq.qtype
+                || eq.qclass != rq.qclass)
+        {
+            continue;
+        }
+        // При усечении UDP-ответа (TC=1) автоматически переключаемся на TCP fallback (RFC 1035)
+        if (rh.flags & 0x0200) != 0
+            && let Ok(Ok(tcp_resp)) =
+                tokio::time::timeout(Duration::from_secs(3), query_tcp_dns(upstream, &outbound))
+                    .await
+        {
+            return Ok(tcp_resp);
+        }
+        return Ok(resp.to_vec());
+    }
 }
 
-/// Слушатель `UDP/53` (RFC 1035).
+/// Конкурентный слушатель `UDP/53` (RFC 1035): каждый пакет обрабатывается в отдельной задаче
+/// с ограниченным семафором (устраняет последовательную блокировку 0.33 QPS при таймауте апстрима!).
 pub async fn serve_udp_dns(
     sock: UdpSocket,
     engine: Arc<ProtectiveDnsEngine>,
     default_policy: DnsClientPolicy,
 ) -> std::io::Result<()> {
+    let sock = Arc::new(sock);
+    let sem = Arc::new(Semaphore::new(512));
     let mut buf = vec![0u8; 4096];
     loop {
         let (n, peer) = sock.recv_from(&mut buf).await?;
-        if let Ok(out) = engine
-            .handle_query(&buf[..n], peer.ip(), &default_policy)
-            .await
-        {
-            let _ = sock.send_to(&out.response_wire, peer).await;
-        }
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            continue;
+        };
+        let packet = buf[..n].to_vec();
+        let sock_c = Arc::clone(&sock);
+        let eng_c = Arc::clone(&engine);
+        let pol_c = default_policy.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Ok(out) = eng_c.handle_query(&packet, peer.ip(), &pol_c).await {
+                let _ = sock_c.send_to(&out.response_wire, peer).await;
+            }
+        });
     }
 }
 
-/// Слушатель `TCP/53` (RFC 1035: 2-байтный big-endian префикс длины).
+/// Слушатель `TCP/53` (RFC 1035/7766: 2-байтный big-endian префикс, лимит 256 соединений, таймауты, keep-alive).
 pub async fn serve_tcp_dns(
     listener: TcpListener,
     engine: Arc<ProtectiveDnsEngine>,
     default_policy: DnsClientPolicy,
 ) -> std::io::Result<()> {
+    let sem = Arc::new(Semaphore::new(256));
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let eng = Arc::clone(&engine);
         let pol = default_policy.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_dns_stream(stream, peer.ip(), &eng, &pol).await;
         });
     }
 }
 
-/// Слушатель `DoT` (`TCP/853` поверх `tokio-rustls` TLS 1.3 `aws_lc_rs`).
+/// Слушатель `DoT` (`TCP/853` поверх `tokio-rustls` TLS 1.3 `aws_lc_rs`) с лимитом соединений и таймаутами.
 pub async fn serve_dot_tls13(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     engine: Arc<ProtectiveDnsEngine>,
     default_policy: DnsClientPolicy,
 ) -> std::io::Result<()> {
+    let sem = Arc::new(Semaphore::new(256));
     loop {
         let (tcp, peer) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
         let acc = acceptor.clone();
         let eng = Arc::clone(&engine);
         let pol = default_policy.clone();
         tokio::spawn(async move {
-            if let Ok(tls) = acc.accept(tcp).await {
+            let _permit = permit;
+            if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(5), acc.accept(tcp)).await
+            {
                 let _ = handle_dns_stream(tls, peer.ip(), &eng, &pol).await;
             }
         });
@@ -355,19 +466,37 @@ async fn handle_dns_stream<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let msg_len = usize::from(u16::from_be_bytes(len_buf));
-    if msg_len == 0 || msg_len > 4096 {
-        return Ok(());
-    }
-    let mut query = vec![0u8; msg_len];
-    stream.read_exact(&mut query).await?;
-    if let Ok(out) = engine.handle_query(&query, peer_ip, policy).await {
-        let resp_len = u16::try_from(out.response_wire.len()).unwrap_or(0);
-        stream.write_all(&resp_len.to_be_bytes()).await?;
-        stream.write_all(&out.response_wire).await?;
-        stream.flush().await?;
+    let io_timeout = Duration::from_secs(5);
+    for _ in 0..64u32 {
+        let mut len_buf = [0u8; 2];
+        match tokio::time::timeout(io_timeout, stream.read_exact(&mut len_buf)).await {
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+        let msg_len = usize::from(u16::from_be_bytes(len_buf));
+        if msg_len == 0 || msg_len > 4096 {
+            break;
+        }
+        let mut query = vec![0u8; msg_len];
+        if tokio::time::timeout(io_timeout, stream.read_exact(&mut query))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
+            break;
+        }
+        if let Ok(out) = engine.handle_query(&query, peer_ip, policy).await {
+            let resp_len = u16::try_from(out.response_wire.len()).unwrap_or(0);
+            let write_ok = tokio::time::timeout(io_timeout, async {
+                stream.write_all(&resp_len.to_be_bytes()).await?;
+                stream.write_all(&out.response_wire).await?;
+                stream.flush().await
+            })
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if !write_ok {
+                break;
+            }
+        }
     }
     Ok(())
 }

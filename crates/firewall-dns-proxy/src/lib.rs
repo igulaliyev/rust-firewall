@@ -11,12 +11,13 @@ pub mod proxy_engine;
 
 pub use dns_wire::{
     DNS_CLASS_IN, DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_CNAME,
-    DNS_TYPE_HTTPS, DNS_TYPE_OPT, DNS_TYPE_RRSIG, DNS_TYPE_SVCB, DnsAnswerData, DnsAnswerRecord,
-    DnsHeader, DnsQuestion, EDE_BLOCKED, EDE_FILTERED, EDNS_OPT_EXTENDED_DNS_ERROR,
-    ParsedEdeOption, SVCB_PARAM_ECH, build_nxdomain_with_ede, build_test_dns_query,
-    build_test_https_ech_response, decode_dns_name, encode_dns_name, extract_ede_option,
-    extract_ips_with_ttl, extract_response_answers, parse_dns_header, parse_dns_query,
-    rewrite_dns_txid, strip_svcb_https_ech_params,
+    DNS_TYPE_HTTPS, DNS_TYPE_MX, DNS_TYPE_NS, DNS_TYPE_OPT, DNS_TYPE_PTR, DNS_TYPE_RRSIG,
+    DNS_TYPE_SOA, DNS_TYPE_SRV, DNS_TYPE_SVCB, DnsAnswerData, DnsAnswerRecord, DnsHeader,
+    DnsQuestion, EDE_BLOCKED, EDE_FILTERED, EDNS_OPT_EXTENDED_DNS_ERROR, ParsedEdeOption,
+    SVCB_PARAM_ECH, build_nxdomain_with_ede, build_test_dns_query, build_test_https_ech_response,
+    decode_dns_name, encode_dns_name, extract_ede_option, extract_ips_with_ttl,
+    extract_response_answers, parse_dns_header, parse_dns_query, rewrite_dns_txid,
+    rewrite_dns_txid_and_qname_case, strip_svcb_https_ech_params,
 };
 pub use l1_cache::{
     DnsCacheKey, MAX_L1_CACHE_ENTRIES, MAX_L1_TTL_SECS, MIN_L1_TTL_SECS, RawDnsL1Cache,

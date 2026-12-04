@@ -17,9 +17,10 @@ pub use ethernet::{
     ETHERTYPE_SLOW_PROTOCOLS, ETHERTYPE_VLAN_8021AD, ETHERTYPE_VLAN_8021Q, EthernetHeader, MacAddr,
     VlanTag, parse_ethernet,
 };
-pub use ipv4::{IPV4_MIN_HEADER_LEN, Ipv4Header, parse_ipv4};
+pub use ipv4::{IPV4_MIN_HEADER_LEN, Ipv4Header, parse_ipv4, parse_ipv4_nfq_slice};
 pub use ipv6::{
     IPV6_BASE_HEADER_LEN, Ipv6Header, MAX_EXT_HEADERS, is_v6_loopback_or_v4_mapped, parse_ipv6,
+    parse_ipv6_nfq_slice,
 };
 pub use l4::{
     IPV4_MIN_SAFE_MTU, IPV6_MIN_SAFE_MTU, Icmpv4Header, Icmpv6Header, PROTO_ICMP, PROTO_ICMPV6,

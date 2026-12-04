@@ -100,7 +100,9 @@ impl HeavyKeeperTopK {
         }
 
         if let Some(existing) = self.top_k.get_mut(key) {
-            *existing = (*existing).max(max_est);
+            if max_est > 0 {
+                *existing = max_est;
+            }
             return;
         }
         if self.top_k.len() < self.k {
@@ -146,8 +148,14 @@ impl HeavyKeeperTopK {
 }
 
 fn row_hash(row: u32, key: &[u8]) -> u32 {
-    let mut buf = Vec::with_capacity(4 + key.len());
-    buf.extend_from_slice(&row.to_le_bytes());
-    buf.extend_from_slice(key);
-    crc32c(&buf)
+    // Без кучных аллокаций: независимый per-row хеш FNV-1a + Murmur3 avalanche
+    let mut h: u32 = 0x811C_9DC5u32 ^ row.wrapping_mul(0x9E37_79B9);
+    for &b in key {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h ^ (h >> 16)
 }

@@ -29,7 +29,7 @@ use policy_core::{RuntimeEvaluationEnv, evaluate_packet};
 use policy_ir::{CompileContext, CtRuleLabel, compile_policy, compute_semantic_diff};
 use zeroize::Zeroizing;
 
-use crate::ssh_dispatch::parse_ssh_dispatch_args;
+use crate::ssh_dispatch::{parse_ssh_dispatch_args, tokenize_no_shell};
 
 /// Максимальный размер считываемого ключа / бэкапа в CLI (16 МиБ).
 const MAX_CLI_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -38,12 +38,20 @@ const MAX_CLI_FILE_BYTES: u64 = 16 * 1024 * 1024;
 #[command(
     name = "firewall-cli",
     version,
-    about = "Консольное управление Rust XDP/NFT Firewall"
+    about = "Консольное управление Rust NGFW (NFT / L7 IPS)"
 )]
 pub struct Cli {
-    /// Диспетчер принудительного выполнения для OpenSSH ForceCommand (`_fwcli`), без /bin/sh.
+    /// Диспетчер принудительного выполнения для OpenSSH (`_fwcli`), без /bin/sh.
     #[arg(long = "ssh-dispatch")]
     pub ssh_dispatch: bool,
+
+    /// Идентификатор администратора, передаваемый через `authorized_keys` (`command="... --admin-id <id>"`).
+    #[arg(long = "admin-id")]
+    pub admin_id: Option<String>,
+
+    /// Обёртка `-c "<forced-command>"`, передаваемая OpenSSH при login shell `_fwcli` (`/usr/bin/firewall-cli`).
+    #[arg(short = 'c', hide = true)]
+    pub login_shell_cmd: Option<String>,
 
     /// Явный break-glass/lab режим прямого обращения к `firewall-privileged` (запрещён в `--ssh-dispatch`!).
     #[arg(long = "direct-broker", default_value_t = false)]
@@ -243,12 +251,37 @@ pub fn load_config_from_file(path: &Path) -> Result<FirewallConfig, String> {
 }
 
 pub async fn execute_cli(cli: Cli) -> Result<String, String> {
+    // OpenSSH при login shell `_fwcli` (`/usr/bin/firewall-cli`) вызывает:
+    // `/usr/bin/firewall-cli -c "/usr/bin/firewall-cli --ssh-dispatch --admin-id <id>"`
+    if let Some(raw_forced) = cli.login_shell_cmd {
+        let mut tokens = tokenize_no_shell(&raw_forced).map_err(|e| e.to_string())?;
+        if tokens
+            .first()
+            .is_some_and(|t| t == "/usr/bin/firewall-cli" || t == "firewall-cli")
+        {
+            tokens[0] = "firewall-cli".to_owned();
+        } else {
+            return Err(
+                "login-shell обёртка `-c` разрешает запуск строго /usr/bin/firewall-cli --ssh-dispatch"
+                    .to_owned(),
+            );
+        }
+        let inner = Cli::try_parse_from(tokens).map_err(|e| e.to_string())?;
+        if !inner.ssh_dispatch {
+            return Err("login-shell обёртка `-c` требует флага --ssh-dispatch".to_owned());
+        }
+        return Box::pin(execute_cli(inner)).await;
+    }
     if cli.ssh_dispatch {
-        let admin_id = std::env::var("FW_ADMIN_ID").map_err(|_| {
-            "SSH ForceCommand требует установленной переменной FW_ADMIN_ID".to_owned()
-        })?;
+        let admin_id = cli
+            .admin_id
+            .or_else(|| std::env::var("FW_ADMIN_ID").ok())
+            .ok_or_else(|| {
+                "SSH dispatch требует --admin-id <id> (из authorized_keys) или FW_ADMIN_ID"
+                    .to_owned()
+            })?;
         if admin_id.trim().is_empty() {
-            return Err("пустой FW_ADMIN_ID".to_owned());
+            return Err("пустой admin_id в --ssh-dispatch".to_owned());
         }
         let orig = std::env::var("SSH_ORIGINAL_COMMAND")
             .map_err(|_| "SSH_ORIGINAL_COMMAND не задана".to_owned())?;
@@ -260,6 +293,8 @@ pub async fn execute_cli(cli: Cli) -> Result<String, String> {
         parsed.broker_sock = cli.broker_sock;
         parsed.agent_sock = cli.agent_sock;
         parsed.ssh_dispatch = true;
+        parsed.admin_id = Some(admin_id.clone());
+        parsed.login_shell_cmd = None;
         parsed.direct_broker = false;
 
         let ssh_conn = std::env::var("SSH_CONNECTION").map_err(|_| {
@@ -329,15 +364,8 @@ pub fn enforce_ssh_dispatch_policy(
         Commands::Confirm { .. } => ("confirm", false),
         Commands::Rollback => ("rollback", false),
         Commands::Revoke { .. } => ("revoke", true),
-        Commands::CryptoShred { luks2_header_path } => {
-            if luks2_header_path.is_some() {
-                return Err(
-                    "переопределение --luks2-header запрещено в режиме --ssh-dispatch".to_owned(),
-                );
-            }
-            ("crypto-shred", false)
-        }
-        Commands::Apply { .. }
+        Commands::CryptoShred { .. }
+        | Commands::Apply { .. }
         | Commands::Backup { .. }
         | Commands::UpdateHealthCheck { .. }
         | Commands::Ha {
@@ -525,9 +553,11 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                 send_agent_rpc_blocking(&cli.agent_sock, &AgentRequest::HealthCheck),
                 Ok(AgentResponse::Ok { .. })
             );
-            // Различаем настроенный узел (есть revisions/index.json -> политика обязана быть активна без Boot Lockdown)
+            // Различаем настроенный узел (есть revisions/slot-{a,b}/index.json -> политика обязана быть активна без Boot Lockdown)
             // и первичный OOBE-запуск (политик нет -> брокер обязан держать Boot Lockdown активным).
-            let has_configured_revisions = state_dir.join("revisions/index.json").exists();
+            let has_configured_revisions = state_dir.join("revisions/slot-a/index.json").exists()
+                || state_dir.join("revisions/slot-b/index.json").exists()
+                || state_dir.join("revisions/index.json").exists();
             let broker_ok =
                 match send_broker_rpc(&cli.broker_sock, &PrivilegedRequest::GetStatus).await {
                     Ok(PrivilegedResponse::Ok {
@@ -702,12 +732,11 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
             }
         },
         Commands::Draft { action } => match action {
-            DraftCommands::List => Ok(serde_json::json!({
-                "max_drafts": firewall_agent::MAX_NAMED_DRAFTS,
-                "async_four_eyes_ttl_secs": firewall_agent::ASYNC_FOUR_EYES_TTL_SECS,
-                "hint": "Используйте REST /api/v1/drafts для управления именованными черновиками",
-            })
-            .to_string()),
+            DraftCommands::List => {
+                let resp = send_agent_rpc_blocking(&cli.agent_sock, &AgentRequest::ListDrafts)
+                    .map_err(|e| e.to_string())?;
+                format_agent_response(resp)
+            }
             DraftCommands::Check { file, base_rev } => {
                 let cfg = load_config_from_file(&file)?;
                 let ir = compile_policy(&cfg, &CompileContext::default())
@@ -724,13 +753,24 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
             }
         },
         Commands::Ha { action } => match action {
-            HaCommands::Status => Ok(serde_json::json!({
-                "mode": "active_passive_native",
-                "preempt": false,
-                "vrrp_keepalived": false,
-                "sync_frame_max_bytes": 1360,
-            })
-            .to_string()),
+            HaCommands::Status => {
+                let status_path = std::env::var_os("FIREWALL_HA_STATUS")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/run/firewall/ha-status.json"));
+                if let Ok(raw) = fs::read_to_string(&status_path) {
+                    Ok(raw)
+                } else {
+                    Ok(serde_json::json!({
+                        "mode": "active_passive_native",
+                        "preempt": false,
+                        "vrrp_keepalived": false,
+                        "sync_frame_max_bytes": 1360,
+                        "runtime_status_file": status_path.display().to_string(),
+                        "state": "not_running",
+                    })
+                    .to_string())
+                }
+            }
             HaCommands::ForcePromote {
                 reason,
                 fido2_verified,
@@ -744,11 +784,17 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                 if reason.trim().len() < 4 {
                     return Err("укажите непустую причину инцидента (--reason)".to_owned());
                 }
-                Ok(serde_json::json!({
-                    "action": "ha_force_promote_authorized",
-                    "reason": reason,
-                })
-                .to_string())
+                let req = PrivilegedRequest::PromoteHaNode {
+                    entries: Vec::new(),
+                    revoked_cidrs: Vec::new(),
+                    quarantine_cidrs: Vec::new(),
+                    revoked_labels: Vec::new(),
+                    floating_vips: Vec::new(),
+                };
+                let resp = send_broker_rpc(&cli.broker_sock, &req)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                format_broker_response(resp)
             }
         },
         Commands::Diag { action } => match action {
@@ -759,28 +805,51 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                 "full_payload_requires_fido2_and_reason": true,
             })
             .to_string()),
-            DiagCommands::LookingGlass { bird_sock } => Ok(serde_json::json!({
-                "looking_glass": "bird2_readonly",
-                "socket": bird_sock.display().to_string(),
-                "command": "show protocols all",
-            })
-            .to_string()),
+            DiagCommands::LookingGlass { bird_sock } => {
+                let client = firewall_services::Bird2ControlClient::new(&bird_sock);
+                let reply = client
+                    .show_protocols_all()
+                    .map_err(|e| format!("BIRD 2 looking glass ({}): {e}", bird_sock.display()))?;
+                serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
+            }
         },
-        Commands::Ti { action } => Ok(serde_json::json!({
-            "subsystem": "firewall-ti-ingestor",
-            "action": action,
-            "max_https_redirects": 3,
-            "domain_index": "SuffixRadixSnapshot+ArcSwap",
-        })
-        .to_string()),
-        Commands::Telemetry { action } => Ok(serde_json::json!({
-            "subsystem": "firewall-telemetry",
-            "action": action,
-            "diode_expected_status": 204,
-            "zero_disk_write": true,
-            "heavy_keeper_max_mb": 48,
-        })
-        .to_string()),
+        Commands::Ti { action } => {
+            let status_path = std::env::var_os("FIREWALL_TI_STATUS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/run/firewall-ti/status.json"));
+            if action == "status"
+                && let Ok(raw) = fs::read_to_string(&status_path)
+            {
+                return Ok(raw);
+            }
+            Ok(serde_json::json!({
+                "subsystem": "firewall-ti-ingestor",
+                "action": action,
+                "max_https_redirects": 3,
+                "domain_index": "SuffixRadixSnapshot+ArcSwap",
+                "status_file": status_path.display().to_string(),
+            })
+            .to_string())
+        }
+        Commands::Telemetry { action } => {
+            let metrics_path = std::env::var_os("FW_TELEMETRY_METRICS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/run/firewall-telemetry/metrics.json"));
+            if action == "status"
+                && let Ok(raw) = fs::read_to_string(&metrics_path)
+            {
+                return Ok(raw);
+            }
+            Ok(serde_json::json!({
+                "subsystem": "firewall-telemetry",
+                "action": action,
+                "diode_expected_status": 204,
+                "zero_disk_write": true,
+                "heavy_keeper_max_mb": 48,
+                "metrics_file": metrics_path.display().to_string(),
+            })
+            .to_string())
+        }
     }
 }
 
@@ -882,9 +951,17 @@ mod tests {
         );
         assert_eq!(
             parse_ssh_dispatch_args("crypto-shred --luks2-header=/dev/sda"),
-            Err(SshDispatchError::ForbiddenArgument(
-                "--luks2-header=/dev/sda".to_owned()
+            Err(SshDispatchError::SubcommandNotAllowed(
+                "crypto-shred".to_owned()
             ))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("status --admin-id root"),
+            Err(SshDispatchError::ForbiddenArgument("--admin-id".to_owned()))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("-c \"status\""),
+            Ok(vec!["status".to_owned()])
         );
         assert_eq!(
             parse_ssh_dispatch_args("confirm --agent-sock=/tmp/evil.sock"),
@@ -975,6 +1052,8 @@ mod tests {
 
         let enc_res = execute_cli(Cli {
             ssh_dispatch: false,
+            admin_id: None,
+            login_shell_cmd: None,
             direct_broker: false,
             broker_sock: PathBuf::from("/nonexistent/broker.sock"),
             agent_sock: PathBuf::from("/nonexistent/agent.sock"),
@@ -994,6 +1073,8 @@ mod tests {
 
         let dec_res = execute_cli(Cli {
             ssh_dispatch: false,
+            admin_id: None,
+            login_shell_cmd: None,
             direct_broker: false,
             broker_sock: PathBuf::from("/nonexistent/broker.sock"),
             agent_sock: PathBuf::from("/nonexistent/agent.sock"),

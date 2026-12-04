@@ -17,7 +17,8 @@ pub mod uapi;
 pub mod xfrm_netlink;
 
 pub use ct_client::{
-    ConntrackEntrySummary, CtNetlinkClient, build_ha_promote_ct_new_msg, parse_conntrack_entry,
+    ConntrackEntrySummary, CtNetlinkClient, build_ha_promote_ct_new_msg, extract_tuple_ips,
+    parse_conntrack_entry,
 };
 pub use error::NetlinkError;
 pub use genl_wireguard_ethtool::{

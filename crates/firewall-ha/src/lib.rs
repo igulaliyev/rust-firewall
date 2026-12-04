@@ -71,6 +71,7 @@ mod tests {
                 bond_name: "bond0".to_owned(),
                 active_slaves: 1,
                 min_links: 1,
+                total_slaves: 2,
             }],
             critical_dataplane_ifaces_up: true,
         };
@@ -87,6 +88,7 @@ mod tests {
                 bond_name: "bond0".to_owned(),
                 active_slaves: 0,
                 min_links: 1,
+                total_slaves: 2,
             }],
             ..degraded_in.clone()
         };
@@ -96,6 +98,27 @@ mod tests {
         ));
         assert_eq!(active.state, HaNodeState::Standby);
         assert!(active.is_read_only());
+
+        // 2б. Active-Active защита: активный узел без witness lease уступает активному peer
+        let mut active_sb = HaStateMachine::new("node-a", true, 2);
+        let split_in = HaHealthInputs {
+            peer_reachable: true,
+            peer_claims_active: true,
+            witness_reachable: true,
+            witness_grants_lease: false,
+            bonds: vec![BondHealthReport {
+                bond_name: "bond0".to_owned(),
+                active_slaves: 2,
+                min_links: 1,
+                total_slaves: 2,
+            }],
+            critical_dataplane_ifaces_up: true,
+        };
+        assert!(matches!(
+            active_sb.evaluate_tick(&split_in),
+            HaTransitionAction::DemoteToStandby { fenced: false, .. }
+        ));
+        assert_eq!(active_sb.state, HaNodeState::Standby);
 
         // 3. Standby при потере peer И witness -> FencedStandby (ZERO split-brain!)
         let mut standby = HaStateMachine::new("node-b", false, 2);
@@ -208,6 +231,8 @@ mod tests {
                 l4_proto: Some(6),
                 src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 5))),
                 dst_ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+                reply_src_ip: None,
+                reply_dst_ip: None,
                 src_port: Some(50000),
                 dst_port: Some(443),
                 tcp_state: Some(TCP_CONNTRACK_ESTABLISHED),

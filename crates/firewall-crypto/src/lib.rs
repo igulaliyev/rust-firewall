@@ -53,5 +53,5 @@ pub use jcs::{
 };
 pub use pki::{
     DeviceKeyStore, IssuedClientCert, ManagementClientCa, SealedClientCa, VerifiedClientCert,
-    compute_rfc8705_x5t_s256,
+    compute_rfc8705_x5t_s256, generate_self_signed_tls_server_cert,
 };

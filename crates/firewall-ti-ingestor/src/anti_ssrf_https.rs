@@ -50,11 +50,11 @@ pub enum HttpsFetchOutcome {
     },
 }
 
-/// Строгий разбор `https://` URL (запрещает `http://`, `@` userinfo, CR/LF и пустой хост).
+/// Строгий разбор `https://` URL (запрещает `http://`, `@` userinfo, пробелы/табы/управляющие байты и пустой хост).
 pub fn parse_https_url(raw: &str) -> Result<ParsedHttpsUrl, TiError> {
-    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'#') {
         return Err(TiError::InvalidUrl(
-            "URL содержит недопустимые управляющие символы".to_owned(),
+            "URL содержит недопустимые пробельные, управляющие символы или фрагмент".to_owned(),
         ));
     }
     let Some(rest) = raw.strip_prefix("https://") else {
@@ -115,7 +115,7 @@ pub fn resolve_redirect_url(current: &ParsedHttpsUrl, location: &str) -> Result<
     if loc.starts_with("https://") {
         let _ = parse_https_url(loc)?;
         Ok(loc.to_owned())
-    } else if loc.starts_with('/') {
+    } else if loc.starts_with('/') && !loc.starts_with("//") {
         let host_part = if current.host.contains(':') {
             format!("[{}]", current.host)
         } else {

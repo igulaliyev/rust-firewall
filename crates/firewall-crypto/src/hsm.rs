@@ -42,39 +42,56 @@ pub struct SealedBlob {
 
 /// Криптографически уничтожает область первичного/вторичного заголовка и keyslot-ов LUKS2
 /// (`<= 16 МиБ`) без вызова внешних бинарников (`Zero-Shell`, `< 2 с` с `fsync`).
+/// Использует атомарный `openat(O_WRONLY | O_NOFOLLOW | O_CLOEXEC)` + `fstat(fd)` без symlink TOCTOU.
 pub fn wipe_luks2_header_area(path: &std::path::Path) -> Result<(), CryptoError> {
-    use std::fs::{self, OpenOptions};
+    use std::fs::File;
     use std::io::{Seek as _, SeekFrom, Write as _};
-    use std::os::unix::fs::FileTypeExt as _;
 
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        CryptoError::HsmError(format!("LUKS2 symlink_metadata {}: {e}", path.display()))
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        CryptoError::HsmError(format!(
+            "openat(O_NOFOLLOW) LUKS2 target {}: {}",
+            path.display(),
+            std::io::Error::from(e)
+        ))
     })?;
-    let ftype = meta.file_type();
-    if ftype.is_symlink() || (!ftype.is_file() && !ftype.is_block_device()) {
-        return Err(CryptoError::HsmError(format!(
-            "запрещён симлинк или неподдерживаемый тип файла для LUKS2 Crypto-Shred: {}",
-            path.display()
-        )));
-    }
 
-    let total_to_wipe: u64 = if ftype.is_file() {
-        let len = meta.len();
-        if len == 0 {
+    let st = fstat(&fd).map_err(|e| {
+        CryptoError::HsmError(format!(
+            "fstat LUKS2 target {}: {}",
+            path.display(),
+            std::io::Error::from(e)
+        ))
+    })?;
+    let ftype = FileType::from_raw_mode(st.st_mode);
+    let total_to_wipe: u64 = match ftype {
+        FileType::RegularFile => {
+            let len = u64::try_from(st.st_size).unwrap_or(0);
+            if len == 0 {
+                return Err(CryptoError::HsmError(format!(
+                    "пустой целевой файл для LUKS2 Crypto-Shred: {}",
+                    path.display()
+                )));
+            }
+            len.min(LUKS2_HEADER_WIPE_BYTES)
+        }
+        FileType::BlockDevice => LUKS2_HEADER_WIPE_BYTES,
+        _ => {
             return Err(CryptoError::HsmError(format!(
-                "пустой целевой файл для LUKS2 Crypto-Shred: {}",
+                "неподдерживаемый тип файла для LUKS2 Crypto-Shred: {}",
                 path.display()
             )));
         }
-        len.min(LUKS2_HEADER_WIPE_BYTES)
-    } else {
-        LUKS2_HEADER_WIPE_BYTES
     };
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| CryptoError::HsmError(format!("open LUKS2 target {}: {e}", path.display())))?;
+    let mut file = File::from(fd);
 
     let mut chunk = zeroize::Zeroizing::new(vec![0u8; 64 * 1024]);
     let mut written = 0u64;
@@ -218,17 +235,32 @@ pub mod tpm2_backend {
             let _ = ctx.startup(StartupType::Clear);
 
             // 1. Проверка Endorsement Key (защита от подмены TPM / interposer на шине)
-            let ek_pub_sha256 = read_and_hash_ek(&mut ctx)?;
+            let (ek_handle, ek_pub_sha256) = read_and_hash_ek(&mut ctx)?;
             if let Some(expected) = expected_ek_sha256
                 && !bool::from(ek_pub_sha256.ct_eq(&expected))
             {
+                let _ =
+                    ctx.execute_without_session(|c| c.flush_context(ObjectHandle::from(ek_handle)));
                 return Err(CryptoError::HsmError(
                     "несоответствие закреплённого отпечатка TPM Endorsement Key (EK pin mismatch)"
                         .to_owned(),
                 ));
             }
 
-            // 2. Первичный SRK в Owner-иерархии для солёных шифрованных сессий
+            // 2. Солёная parameter-encrypted сессия (AES-128 CFB), засоленная проверенным EK!
+            let ek_session_res = ctx.execute_without_session(|c| {
+                c.start_auth_session(
+                    Some(ek_handle),
+                    None,
+                    None,
+                    SessionType::Hmac,
+                    SymmetricDefinition::AES_128_CFB,
+                    HashingAlgorithm::Sha256,
+                )
+            });
+            let _ = ctx.execute_without_session(|c| c.flush_context(ObjectHandle::from(ek_handle)));
+
+            // 3. Первичный SRK в Owner-иерархии для дочерних ключей
             let srk_pub = build_storage_key_public(true)?;
             let srk_res = ctx
                 .execute_with_nullauth_session(|c| {
@@ -237,20 +269,24 @@ pub mod tpm2_backend {
                 .map_err(|e| CryptoError::HsmError(format!("TPM2_CreatePrimary SRK: {e}")))?;
             let srk_handle = srk_res.key_handle;
 
-            // 3. Солёная parameter-encrypted сессия (AES-128 CFB)
-            let bus_session = ctx
-                .execute_without_session(|c| {
-                    c.start_auth_session(
-                        Some(srk_handle),
-                        None,
-                        None,
-                        SessionType::Hmac,
-                        SymmetricDefinition::AES_128_CFB,
-                        HashingAlgorithm::Sha256,
-                    )
-                })
-                .map_err(|e| CryptoError::HsmError(format!("TPM2_StartAuthSession: {e}")))?
-                .ok_or_else(|| CryptoError::HsmError("TPM вернул пустую AuthSession".to_owned()))?;
+            let bus_session = match ek_session_res {
+                Ok(Some(sess)) => sess,
+                _ => ctx
+                    .execute_without_session(|c| {
+                        c.start_auth_session(
+                            Some(srk_handle),
+                            None,
+                            None,
+                            SessionType::Hmac,
+                            SymmetricDefinition::AES_128_CFB,
+                            HashingAlgorithm::Sha256,
+                        )
+                    })
+                    .map_err(|e| CryptoError::HsmError(format!("TPM2_StartAuthSession: {e}")))?
+                    .ok_or_else(|| {
+                        CryptoError::HsmError("TPM вернул пустую AuthSession".to_owned())
+                    })?,
+            };
 
             set_session_attrs(&mut ctx, bus_session, true, true, true)?;
 
@@ -318,7 +354,25 @@ pub mod tpm2_backend {
             })?;
 
             if let Ok(obj) = self.ctx.tr_from_tpm_public(TpmHandle::NvIndex(tpm_handle)) {
-                return Ok(NvIndexHandle::from(obj));
+                let existing = NvIndexHandle::from(obj);
+                let (nv_pub, _) = self
+                    .ctx
+                    .execute_without_session(|c| c.nv_read_public(existing))
+                    .map_err(|e| {
+                        CryptoError::HsmError(format!(
+                            "TPM2_NV_ReadPublic для существующего индекса {nv_index:#x}: {e}"
+                        ))
+                    })?;
+                if nv_pub.attributes().index_type() != Ok(NvIndexType::Counter)
+                    || nv_pub.data_size() != 8
+                {
+                    return Err(CryptoError::HsmError(format!(
+                        "подмена типа TPM NV индекса {nv_index:#x}: ожидался Counter(8B), получен {:?}({}B)",
+                        nv_pub.attributes().index_type(),
+                        nv_pub.data_size()
+                    )));
+                }
+                return Ok(existing);
             }
 
             let nv_attrs = NvIndexAttributesBuilder::new()
@@ -867,19 +921,30 @@ pub mod tpm2_backend {
         out
     }
 
-    fn read_and_hash_ek(ctx: &mut Context) -> Result<[u8; 32], CryptoError> {
+    fn read_and_hash_ek(ctx: &mut Context) -> Result<(KeyHandle, [u8; 32]), CryptoError> {
         let ek_handle = create_ek_object(ctx, AsymmetricAlgorithm::Ecc, None)
             .map_err(|e| CryptoError::HsmError(format!("TPM EK create: {e}")))?;
         let pub_res = ctx.execute_without_session(|c| c.read_public(ek_handle));
-        let _ = ctx.execute_without_session(|c| c.flush_context(ObjectHandle::from(ek_handle)));
-        let (ek_pub, _, _) =
-            pub_res.map_err(|e| CryptoError::HsmError(format!("TPM EK read_public: {e}")))?;
-        let marshalled = tss_esapi::traits::Marshall::marshall(&ek_pub)
-            .map_err(|e| CryptoError::HsmError(format!("TPM EK marshall: {e}")))?;
+        let (ek_pub, _, _) = match pub_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ =
+                    ctx.execute_without_session(|c| c.flush_context(ObjectHandle::from(ek_handle)));
+                return Err(CryptoError::HsmError(format!("TPM EK read_public: {e}")));
+            }
+        };
+        let marshalled = match tss_esapi::traits::Marshall::marshall(&ek_pub) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ =
+                    ctx.execute_without_session(|c| c.flush_context(ObjectHandle::from(ek_handle)));
+                return Err(CryptoError::HsmError(format!("TPM EK marshall: {e}")));
+            }
+        };
         let d = digest::digest(&digest::SHA256, &marshalled);
         let mut out = [0u8; 32];
         out.copy_from_slice(d.as_ref());
-        Ok(out)
+        Ok((ek_handle, out))
     }
 
     fn ensure_persistent_child_key(
@@ -893,7 +958,21 @@ pub mod tpm2_backend {
             CryptoError::HsmError(format!("PersistentTpmHandle {persistent_addr:#x}: {e}"))
         })?;
         if let Ok(existing) = ctx.tr_from_tpm_public(TpmHandle::Persistent(ptpm)) {
-            return Ok(KeyHandle::from(existing));
+            let key_handle = KeyHandle::from(existing);
+            let (pub_area, _, _) = ctx
+                .execute_without_session(|c| c.read_public(key_handle))
+                .map_err(|e| {
+                    CryptoError::HsmError(format!(
+                        "TPM2_ReadPublic persistent {persistent_addr:#x}: {e}"
+                    ))
+                })?;
+            let attrs = pub_area.object_attributes();
+            if !attrs.fixed_tpm() || !attrs.fixed_parent() {
+                return Err(CryptoError::HsmError(format!(
+                    "постоянный ключ TPM {persistent_addr:#x} не имеет атрибутов fixedTPM/fixedParent"
+                )));
+            }
+            return Ok(key_handle);
         }
 
         set_session_attrs(ctx, bus_session, true, true, true)?;

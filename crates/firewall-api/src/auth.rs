@@ -39,6 +39,8 @@ pub const CHALLENGE_TTL_SECS: u64 = 120;
 /// P1: Асинхронный `Four-Eyes` (`2-of-N`) может быть заморожен до 24 часов без запуска `commit-confirm`.
 pub const FOUR_EYES_PROPOSAL_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MAX_AUTH_MAP_ENTRIES: usize = 16_384;
+pub const MAX_CHALLENGES_PER_USER: usize = 8;
+pub const MAX_WEBAUTHN_CREDS_PER_USER: usize = 16;
 
 /// Алгоритм открытого ключа WebAuthn/CTAP 2.1 (COSE alg -7 ES256 или -8 EdDSA).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +377,142 @@ impl AuthManager {
         Ok(false)
     }
 
+    /// Синхронизирует роли и статус включения пользователей из активной конфигурации `FirewallConfig`
+    /// и отзывает сессии отключённых администраторов.
+    pub fn sync_from_firewall_config(&mut self, cfg: &FirewallConfig) {
+        let mut to_revoke = Vec::new();
+        for u in &cfg.cluster_shared.management_auth.users {
+            if let Some(acc) = self.accounts.get_mut(&u.id) {
+                acc.role = u.role;
+            }
+            if !u.enabled {
+                to_revoke.push(u.id.clone());
+            }
+        }
+        for uname in to_revoke {
+            let _ = self.revoke_user_sessions(&uname);
+        }
+    }
+
+    /// Проверяет предвычисленный токен bootstrap (для выноса PBKDF2 в `spawn_blocking` без удержания lock).
+    pub fn verify_bootstrap_token_only(&self, provided_token: &str) -> Result<(), String> {
+        let Some(expected) = &self.bootstrap_token else {
+            return Err("bootstrap-токен уже использован и аннулирован".to_owned());
+        };
+        if verify_slices_are_equal(provided_token.as_bytes(), expected.as_bytes()).is_err() {
+            return Err("неверный bootstrap-токен".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Вычисляет соль и PBKDF2-HMAC-SHA256 хэш пароля (безопасно выполнять внутри `spawn_blocking`).
+    pub fn derive_password_hash(new_password: &str) -> Result<([u8; 16], [u8; 32]), String> {
+        if new_password.len() < 12 {
+            return Err("минимальная длина пароля администратора — 12 символов".to_owned());
+        }
+        let mut salt = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut salt)
+            .map_err(|_| "RNG salt error".to_owned())?;
+        let mut hash = [0u8; 32];
+        let iters = NonZeroU32::new(PBKDF2_ITERATIONS).ok_or("bad iterations")?;
+        pbkdf2::derive(
+            PBKDF2_HMAC_SHA256,
+            iters,
+            &salt,
+            new_password.as_bytes(),
+            &mut hash,
+        );
+        Ok((salt, hash))
+    }
+
+    /// Завершает OOBE bootstrap с уже вычисленной парой `(salt, hash)` без блокировки async-runtime.
+    pub fn complete_bootstrap_prehashed(
+        &mut self,
+        provided_token: &str,
+        salt: [u8; 16],
+        hash: [u8; 32],
+        token_file: Option<&Path>,
+    ) -> Result<String, String> {
+        self.verify_bootstrap_token_only(provided_token)?;
+        let mut totp_raw = Zeroizing::new(vec![0u8; 20]);
+        SystemRandom::new()
+            .fill(&mut totp_raw)
+            .map_err(|_| "RNG totp error".to_owned())?;
+        let b32 = base32_encode(&totp_raw);
+        self.accounts.insert(
+            "admin".to_owned(),
+            AdminAccount {
+                username: "admin".to_owned(),
+                role: AdminRole::Superadmin,
+                password_salt: salt,
+                password_hash: hash,
+                totp_secret: totp_raw,
+                last_totp_step: None,
+                must_rotate_password: false,
+                webauthn_credentials: Vec::new(),
+            },
+        );
+        self.bootstrap_token = None;
+        if let Some(path) = token_file {
+            let _ = fs::remove_file(path);
+        }
+        Ok(b32)
+    }
+
+    /// Извлекает параметры `(salt, hash, account_exists)` для проверки PBKDF2 вне lock (`spawn_blocking`),
+    /// всегда возвращая реальные или dummy параметры для защиты от user-enumeration по времени.
+    #[must_use]
+    pub fn prepare_pbkdf2_verify(&self, username: &str) -> ([u8; 16], [u8; 32], bool) {
+        if let Some(acc) = self.accounts.get(username) {
+            (acc.password_salt, acc.password_hash, true)
+        } else {
+            (self.dummy_salt, self.dummy_hash, false)
+        }
+    }
+
+    /// Выполняет проверку PBKDF2-HMAC-SHA256 вне `Mutex` (вызывается внутри `spawn_blocking`).
+    #[must_use]
+    pub fn verify_pbkdf2_raw(salt: &[u8; 16], expected_hash: &[u8; 32], password: &str) -> bool {
+        let Some(iters) = NonZeroU32::new(PBKDF2_ITERATIONS) else {
+            return false;
+        };
+        pbkdf2::verify(
+            PBKDF2_HMAC_SHA256,
+            iters,
+            salt,
+            password.as_bytes(),
+            expected_hash,
+        )
+        .is_ok()
+    }
+
+    /// Завершает MFA-вход после предварительно проведённой PBKDF2-проверки.
+    pub fn finish_login_mfa_preverified(
+        &mut self,
+        username: &str,
+        password_ok: bool,
+        totp_code: &str,
+        bound_x5t_s256: Option<String>,
+        now_unix: u64,
+    ) -> Result<ActiveSession, String> {
+        if !password_ok {
+            return Err("authentication failed".to_owned());
+        }
+        let Some(acc) = self.accounts.get_mut(username) else {
+            return Err("authentication failed".to_owned());
+        };
+        let Some(matched_step) = verify_totp_step(&acc.totp_secret, totp_code, now_unix) else {
+            return Err("authentication failed".to_owned());
+        };
+        if acc.last_totp_step.is_some_and(|prev| matched_step <= prev) {
+            return Err("authentication failed".to_owned());
+        }
+        acc.last_totp_step = Some(matched_step);
+        let role = acc.role;
+        self.create_session(username, role, AuthChannel::Web, bound_x5t_s256, now_unix)
+    }
+
     /// Одноразовая активация OOBE (`AUTH-01/02`): проверяет токен, создаёт `admin` (`Superadmin`)
     /// со 2-м фактором TOTP и немедленно сжигает bootstrap-токен.
     pub fn complete_bootstrap(
@@ -480,12 +618,40 @@ impl AuthManager {
         self.create_session(username, role, AuthChannel::Web, bound_x5t_s256, now_unix)
     }
 
-    /// Регистрирует аппаратный ключ WebAuthn/CTAP 2.1 для пользователя.
+    /// Регистрирует аппаратный ключ WebAuthn/CTAP 2.1 для пользователя со строгой проверкой формата открытого ключа.
     pub fn register_webauthn_credential(
         &mut self,
         username: &str,
         cred: WebAuthnCredential,
     ) -> Result<(), String> {
+        if cred.credential_id_b64.trim().is_empty() || cred.credential_id_b64.len() > 512 {
+            return Err("некорректный credential_id_b64 WebAuthn".to_owned());
+        }
+        match cred.algorithm {
+            WebAuthnAlgorithm::Es256 => {
+                // Несжатая SEC1-точка P-256: строго 65 байт, префикс 0x04 и ненулевые координаты X/Y
+                if cred.public_key_bytes.len() != 65
+                    || cred.public_key_bytes[0] != 0x04
+                    || cred.public_key_bytes[1..33].iter().all(|&b| b == 0)
+                    || cred.public_key_bytes[33..65].iter().all(|&b| b == 0)
+                {
+                    return Err(
+                        "невалидный открытый ключ ES256: ожидается 65-байтная SEC1-точка 0x04||X||Y"
+                            .to_owned(),
+                    );
+                }
+            }
+            WebAuthnAlgorithm::EdDsa => {
+                if cred.public_key_bytes.len() != 32
+                    || cred.public_key_bytes.iter().all(|&b| b == 0)
+                {
+                    return Err(
+                        "невалидный открытый ключ EdDSA: ожидается 32 ненулевых байта Ed25519"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         if !self.webauthn_policy.allowed_aaguids.is_empty()
             && !self.webauthn_policy.allowed_aaguids.contains(&cred.aaguid)
         {
@@ -495,11 +661,24 @@ impl AuthManager {
             .accounts
             .get_mut(username)
             .ok_or_else(|| "пользователь не найден".to_owned())?;
+        if acc
+            .webauthn_credentials
+            .iter()
+            .any(|c| c.credential_id_b64 == cred.credential_id_b64)
+        {
+            return Err("credential_id уже зарегистрирован для этого пользователя".to_owned());
+        }
+        if acc.webauthn_credentials.len() >= MAX_WEBAUTHN_CREDS_PER_USER {
+            return Err(format!(
+                "превышен лимит ключей WebAuthn на пользователя ({MAX_WEBAUTHN_CREDS_PER_USER})"
+            ));
+        }
         acc.webauthn_credentials.push(cred);
         Ok(())
     }
 
-    /// Выпускает одноразовый WebAuthn challenge (32 байта, TTL 120 с), опционально привязанный к `action_digest_hex`.
+    /// Выпускает одноразовый WebAuthn challenge (32 байта, TTL 120 с), опционально привязанный к `action_digest_hex`,
+    /// с жёстким лимитом `<= 8` активных challenge на одного пользователя.
     pub fn issue_webauthn_challenge(
         &mut self,
         username: &str,
@@ -507,6 +686,19 @@ impl AuthManager {
         now_unix: u64,
     ) -> Result<String, String> {
         self.evict_expired_challenges(now_unix);
+        let mut user_challenges: Vec<(String, u64)> = self
+            .webauthn_challenges
+            .iter()
+            .filter(|(_, c)| c.username == username)
+            .map(|(k, c)| (k.clone(), c.expires_at_unix))
+            .collect();
+        if user_challenges.len() >= MAX_CHALLENGES_PER_USER {
+            user_challenges.sort_by_key(|(_, exp)| *exp);
+            let to_drop = user_challenges.len() + 1 - MAX_CHALLENGES_PER_USER;
+            for (old_key, _) in user_challenges.into_iter().take(to_drop) {
+                self.webauthn_challenges.remove(&old_key);
+            }
+        }
         let mut raw = [0u8; 32];
         SystemRandom::new()
             .fill(&mut raw)
@@ -536,6 +728,68 @@ impl AuthManager {
         bound_x5t_s256: Option<String>,
         now_unix: u64,
     ) -> Result<ActiveSession, String> {
+        self.verify_webauthn_assertion_with_rp(
+            input,
+            expected_action_digest_hex,
+            None,
+            bound_x5t_s256,
+            now_unix,
+        )
+    }
+
+    /// Проверяет WebAuthn assertion для входа с явным динамическим `(rp_id, expected_origin)` (из `Host`).
+    pub fn verify_webauthn_assertion_with_rp(
+        &mut self,
+        input: &WebAuthnAssertionInput,
+        expected_action_digest_hex: Option<&str>,
+        rp_override: Option<(&str, &str)>,
+        bound_x5t_s256: Option<String>,
+        now_unix: u64,
+    ) -> Result<ActiveSession, String> {
+        let role = self.verify_webauthn_assertion_core(
+            input,
+            expected_action_digest_hex,
+            rp_override,
+            now_unix,
+        )?;
+        self.create_session(
+            &input.username,
+            role,
+            AuthChannel::Web,
+            bound_x5t_s256,
+            now_unix,
+        )
+    }
+
+    /// Проверяет криптографический Step-Up FIDO2/WebAuthn assertion для критических операций
+    /// (`Full-Payload PCAP`, `HA Force-Promote`) без создания новой сессии.
+    pub fn verify_webauthn_step_up(
+        &mut self,
+        expected_username: &str,
+        input: &WebAuthnAssertionInput,
+        expected_action_digest_hex: Option<&str>,
+        rp_override: Option<(&str, &str)>,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        if input.username != expected_username {
+            return Err("step-up FIDO2 username mismatch".to_owned());
+        }
+        let _ = self.verify_webauthn_assertion_core(
+            input,
+            expected_action_digest_hex,
+            rp_override,
+            now_unix,
+        )?;
+        Ok(())
+    }
+
+    fn verify_webauthn_assertion_core(
+        &mut self,
+        input: &WebAuthnAssertionInput,
+        expected_action_digest_hex: Option<&str>,
+        rp_override: Option<(&str, &str)>,
+        now_unix: u64,
+    ) -> Result<AdminRole, String> {
         self.evict_expired_challenges(now_unix);
 
         let auth_data = URL_SAFE_NO_PAD
@@ -551,6 +805,14 @@ impl AuthManager {
         if auth_data.len() < 37 {
             return Err("authentication failed".to_owned());
         }
+
+        let (eff_rp_id, eff_origin) = match rp_override {
+            Some((r, o)) => (r, o),
+            None => (
+                self.webauthn_policy.rp_id.as_str(),
+                self.webauthn_policy.expected_origin.as_str(),
+            ),
+        };
 
         // 1. Строгий разбор clientDataJSON (защита от дубликатов ключей, control/BiDi и crossOrigin)
         let cdata: serde_json::Value =
@@ -574,7 +836,8 @@ impl AuthManager {
             .get("origin")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        if ctype != "webauthn.get" || origin != self.webauthn_policy.expected_origin {
+        let origin_ok = origin == eff_origin || origin == self.webauthn_policy.expected_origin;
+        if ctype != "webauthn.get" || !origin_ok {
             return Err("authentication failed".to_owned());
         }
 
@@ -596,9 +859,11 @@ impl AuthManager {
         }
 
         // 3. Проверка rpIdHash == SHA-256(rp_id)
-        let expected_rp_hash =
-            digest::digest(&digest::SHA256, self.webauthn_policy.rp_id.as_bytes());
-        if !bool::from(auth_data[..32].ct_eq(expected_rp_hash.as_ref())) {
+        let expected_rp_hash = digest::digest(&digest::SHA256, eff_rp_id.as_bytes());
+        let policy_rp_hash = digest::digest(&digest::SHA256, self.webauthn_policy.rp_id.as_bytes());
+        let rp_match = bool::from(auth_data[..32].ct_eq(expected_rp_hash.as_ref()))
+            || bool::from(auth_data[..32].ct_eq(policy_rp_hash.as_ref()));
+        if !rp_match {
             return Err("authentication failed".to_owned());
         }
 
@@ -653,14 +918,7 @@ impl AuthManager {
         }
 
         cred.sign_count = new_sign_count;
-        let role = acc.role;
-        self.create_session(
-            &input.username,
-            role,
-            AuthChannel::Web,
-            bound_x5t_s256,
-            now_unix,
-        )
+        Ok(acc.role)
     }
 
     /// Выпускает `__Host-oidc_state` с `SameSite=Lax; Max-Age=120`.

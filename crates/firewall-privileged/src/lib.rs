@@ -10,7 +10,7 @@ pub use error::PrivilegedError;
 pub use ipc::{
     BrokerConfig, FLUSH_CONNTRACK_COOLDOWN_SECS, IPC_IO_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNS,
     MAX_IPC_FRAME_BYTES, PrivilegedRequest, PrivilegedResponse, process_request,
-    resolve_allowed_uids, run_broker_server, verify_peer_uid,
+    process_request_for_peer, resolve_allowed_uids, run_broker_server, verify_peer_uid,
 };
 pub use p1_ops::{
     HaPromoteFilterReport, MAX_SCM_RIGHTS_FDS, SanitizedHaPromoteItem,
@@ -224,6 +224,8 @@ mod tests {
                     l4_proto: Some(proto),
                     src_ip: Some(IpAddr::V4(src)),
                     dst_ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+                    reply_src_ip: None,
+                    reply_dst_ip: None,
                     src_port: Some(40000),
                     dst_port: Some(443),
                     tcp_state: tcp_st,

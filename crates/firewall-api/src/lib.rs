@@ -8,10 +8,11 @@ pub mod http_server;
 
 pub use auth::{
     ActiveSession, AdminAccount, AuthManager, CHALLENGE_TTL_SECS, FOUR_EYES_PROPOSAL_TTL_SECS,
-    FourEyesProposal, MAX_AUTH_MAP_ENTRIES, PBKDF2_ITERATIONS, PendingWebAuthnChallenge,
-    Permission, SESSION_ABS_TTL_SECS, SESSION_IDLE_TTL_SECS, WebAuthnAlgorithm,
-    WebAuthnAssertionInput, WebAuthnCredential, WebAuthnPolicy, base32_decode, base32_encode,
-    check_rbac_and_access, compute_totp_code, role_has_permission, verify_totp, verify_totp_step,
+    FourEyesProposal, MAX_AUTH_MAP_ENTRIES, MAX_CHALLENGES_PER_USER, MAX_WEBAUTHN_CREDS_PER_USER,
+    PBKDF2_ITERATIONS, PendingWebAuthnChallenge, Permission, SESSION_ABS_TTL_SECS,
+    SESSION_IDLE_TTL_SECS, WebAuthnAlgorithm, WebAuthnAssertionInput, WebAuthnCredential,
+    WebAuthnPolicy, base32_decode, base32_encode, check_rbac_and_access, compute_totp_code,
+    role_has_permission, verify_totp, verify_totp_step,
 };
 pub use csrf_and_ratelimit::{
     MAX_RATE_LIMIT_BUCKETS, SubnetRateLimiter, rate_limit_bucket_prefix, validate_double_csrf,
@@ -19,11 +20,13 @@ pub use csrf_and_ratelimit::{
 };
 pub use http_server::{
     ApiServerState, ControlPlaneBackend, DualBindListenerManager, HTTP_IO_TIMEOUT_SECS,
-    HttpRequest, HttpResponse, MAX_CONCURRENT_HTTP_CONNS, MAX_HTTP_BODY_BYTES,
-    MAX_HTTP_HEADER_BYTES, NoopDataplaneExecutor, PresentedMtlsIdentity, SSE_WRITE_TIMEOUT_SECS,
-    STRICT_CSP_HEADER, StreamRevocationRegistry, UnreachableHsm, bind_mtls_uds,
-    handle_http_request, handle_http_request_with_mtls, parse_http1_request, read_http1_request,
-    serve_http, serve_http_with_listener, serve_mtls_uds, serve_mtls_uds_with_listener,
+    HttpRequest, HttpResponse, MAX_CONCURRENT_HTTP_CONNS, MAX_CONCURRENT_SSE_CONNS,
+    MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, NoopDataplaneExecutor, PresentedMtlsIdentity,
+    SSE_WRITE_TIMEOUT_SECS, STRICT_CSP_HEADER, StreamRevocationRegistry, UnreachableHsm,
+    bind_mtls_uds, build_api_tls_acceptor, handle_http_request, handle_http_request_with_mtls,
+    load_or_generate_tls_identity, parse_http1_request, read_http1_request, serve_http,
+    serve_http_with_listener, serve_mtls_uds, serve_mtls_uds_with_listener,
+    serve_tls_with_listener,
 };
 
 #[cfg(test)]
@@ -618,6 +621,7 @@ mod tests {
             keystore,
             hsm: hsm_box,
             executor: DummyExec,
+            cached_boot_audit_key: None,
         }));
         let agent_sock_srv = agent_sock.clone();
         let agent_task = tokio::spawn(async move {

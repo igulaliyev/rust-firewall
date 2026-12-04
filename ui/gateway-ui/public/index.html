@@ -30,7 +30,7 @@
   </div>
 
   <header class="topbar">
-    <h1>Rust XDP/NFT Firewall (P1 Enterprise Appliance)</h1>
+    <h1>Rust NGFW (NFT / L7 IPS — P1 Enterprise Appliance)</h1>
     <div class="topbar-actions">
       <div id="ha-role-badge" class="badge">HA: Active</div>
       <div id="auth-status" class="badge">Не авторизован</div>
@@ -53,7 +53,10 @@
           <label>Пользователь: <input id="login-user" type="text" value="admin" required /></label>
           <label>Пароль: <input id="login-pass" type="password" required /></label>
           <label>Код TOTP (6 цифр): <input id="login-totp" type="text" pattern="[0-9]{6}" required /></label>
-          <button type="submit" class="btn-primary">Войти</button>
+          <div class="inline-form">
+            <button type="submit" class="btn-primary">Войти (Пароль + TOTP)</button>
+            <button id="btn-webauthn-login" type="button" class="btn-secondary">Войти по FIDO2 / WebAuthn</button>
+          </div>
         </form>
       </div>
       <p id="auth-msg" class="muted"></p>
@@ -75,7 +78,11 @@
       <div id="tab-dashboard" class="card tab-content">
         <h2>Состояние узла</h2>
         <pre id="status-json"></pre>
-        <button id="btn-refresh" type="button" class="btn-secondary">Обновить</button>
+        <div class="inline-form">
+          <button id="btn-refresh" type="button" class="btn-secondary">Обновить</button>
+          <button id="btn-webauthn-register" type="button" class="btn-primary">Зарегистрировать FIDO2 ключ (WebAuthn)</button>
+        </div>
+        <div id="webauthn-reg-msg" class="muted"></div>
         <h3>Поток событий (SSE)</h3>
         <div id="sse-status" class="muted">Отключён</div>
         <pre id="sse-log"></pre>
@@ -142,6 +149,12 @@
         <h2>Нативный Active/Passive HA Кластер (без VRRP/Keepalived)</h2>
         <p class="muted">preempt: false, All-or-Nothing Sync Group, witness в vrf-mgmt, кадры синхронизации &lt;= 1360 Б, внешний userspace-кэш conntrack.</p>
         <pre id="ha-summary"></pre>
+        <h3>Аварийный Force-Promote (Superadmin/BreakGlass + Step-Up FIDO2)</h3>
+        <form id="ha-force-promote-form" class="inline-form">
+          <input id="ha-promote-reason" type="text" placeholder="Причина инцидента (напр. DC-1 power loss)" required />
+          <button type="submit" class="btn-danger">Аварийный Force-Promote (FIDO2)</button>
+        </form>
+        <pre id="ha-promote-out"></pre>
       </div>
 
       <div id="tab-monitor" class="card tab-content hidden">

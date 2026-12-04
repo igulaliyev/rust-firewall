@@ -64,7 +64,7 @@ pub fn render_hardened_sshd_config(
         out.push_str("DenyUsers *\n");
     } else {
         out.push_str("Match User _fwcli\n");
-        out.push_str("    ForceCommand /usr/bin/firewall-cli --ssh-dispatch\n");
+        out.push_str("    StrictModes no\n");
         out.push_str("    PermitTTY no\n");
         out.push_str("    AllowStreamLocalForwarding no\n");
         out.push_str("    DisableForwarding yes\n");
@@ -124,7 +124,7 @@ pub fn render_authorized_keys(
                 continue;
             }
             out.push_str(&format!(
-                "restrict,command=\"/usr/bin/firewall-cli --ssh-dispatch\",environment=\"FW_ADMIN_ID={}\" {}\n",
+                "restrict,command=\"/usr/bin/firewall-cli --ssh-dispatch --admin-id {}\" {}\n",
                 user.id, trimmed
             ));
         }

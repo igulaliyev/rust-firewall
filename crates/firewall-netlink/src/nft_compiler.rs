@@ -1376,7 +1376,8 @@ pub fn compile_policy_to_nft(
             ("v4", NFPROTO_IPV4, max_mss_v4),
             ("v6", NFPROTO_IPV6, max_mss_v6),
         ] {
-            // 1) Ingress clamp по MTU входного интерфейса (`iif`) — покрывает асимметрию `iif.mtu < oif.mtu`
+            // 1) Ingress clamp по MTU входного интерфейса (`iif`) — покрывает асимметрию `iif.mtu < oif.mtu`,
+            // строго проверяя `tcp option maxseg size > max_mss`, чтобы НИКОГДА не увеличивать меньший MSS клиента!
             let mut in_exprs = meta_eq_str(MetaKey::IifName, &iface.name);
             in_exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
             in_exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_TCP));
@@ -1399,6 +1400,12 @@ pub fn compile_policy_to_nft(
                     op: CmpOp::Eq,
                     data: vec![0x02],
                 },
+                NftExpr::ExthdrLoadTcpOptMss { dreg: NFT_REG_1 },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Gt,
+                    data: max_mss.to_be_bytes().to_vec(),
+                },
                 NftExpr::ImmediateData {
                     dreg: NFT_REG_1,
                     data: max_mss.to_be_bytes().to_vec(),
@@ -1411,7 +1418,8 @@ pub fn compile_policy_to_nft(
                 exprs: in_exprs,
             });
 
-            // 2) Egress dynamic clamp по `rt tcpmss` маршрута (`oif`) — покрывает route PMTU < oif.mtu
+            // 2) Egress dynamic clamp по `rt tcpmss` маршрута (`oif`) — также с гардой `existing_mss > max_mss`,
+            // чтобы более широкий oif никогда не перезатёр меньший iif-кламп (например, PPPoE 1492 -> LAN 1500)!
             let mut out_exprs = meta_eq_str(MetaKey::OifName, &iface.name);
             out_exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
             out_exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_TCP));
@@ -1433,6 +1441,12 @@ pub fn compile_policy_to_nft(
                     sreg: NFT_REG_1,
                     op: CmpOp::Eq,
                     data: vec![0x02],
+                },
+                NftExpr::ExthdrLoadTcpOptMss { dreg: NFT_REG_1 },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Gt,
+                    data: max_mss.to_be_bytes().to_vec(),
                 },
                 NftExpr::RtLoadTcpMss { dreg: NFT_REG_1 },
                 NftExpr::ByteorderHton16 {
@@ -2425,6 +2439,37 @@ fn compile_policy_rule(
                             data: rule.ct_label.to_be_bytes().to_vec(),
                         });
                         exprs.push(NftExpr::CtSetLabel { sreg: NFT_REG_1 });
+
+                        // Если включён P1 IPS и у правила задан ips_profile — выставляем биты ct mark (OR без затирания WAN/QoS бит!)
+                        if ir.ips.enabled
+                            && let Some(ref prof_id) = rule.ips_profile
+                            && let Some(prof) = ir.ips.profiles.iter().find(|p| &p.id == prof_id)
+                        {
+                            let mut ips_bits = match prof.engine {
+                                firewall_config::IpsEngine::L7Guard => {
+                                    crate::uapi::MARK_IPS_L7_GUARD_REQ
+                                }
+                                firewall_config::IpsEngine::SuricataDeep => {
+                                    crate::uapi::MARK_IPS_DEEP_DPI_REQ
+                                }
+                            };
+                            if prof.force_no_fastpath {
+                                ips_bits |= crate::uapi::MARK_IPS_NO_FASTPATH;
+                            }
+                            exprs.push(NftExpr::CtLoad {
+                                key: CtLoadKey::Mark,
+                                dreg: NFT_REG_1,
+                            });
+                            // (mark & !ips_bits) ^ ips_bits == mark | ips_bits
+                            exprs.push(NftExpr::BitwiseMaskXor {
+                                sreg: NFT_REG_1,
+                                dreg: NFT_REG_1,
+                                len: 4,
+                                mask: (!ips_bits).to_ne_bytes().to_vec(),
+                                xor: ips_bits.to_ne_bytes().to_vec(),
+                            });
+                            exprs.push(NftExpr::CtSetMark { sreg: NFT_REG_1 });
+                        }
                     }
 
                     exprs.push(NftExpr::Counter);
@@ -2621,14 +2666,18 @@ fn build_endpoint_exprs(
     };
     match family {
         AddressFamily::Ipv4 => {
-            let set_name = next_set_name(set_counter, &format!("obj_{id}_v4"));
-            sets.push(NftSetSpec {
-                name: set_name.clone(),
-                flags: NFT_SET_INTERVAL,
-                key_type: NFT_TYPE_IPADDR,
-                key_len: 4,
-                elements: build_v4_interval_and_range_elements(&obj.v4_cidrs, &obj.v4_ranges),
-            });
+            // Дедупликация именованного NFT_SET_INTERVAL по ObjectRef + семейству (P2 оптимизация памяти ядра)
+            let set_name = canonical_object_set_name(id, "v4");
+            if !sets.iter().any(|s| s.name == set_name) {
+                let _ = set_counter;
+                sets.push(NftSetSpec {
+                    name: set_name.clone(),
+                    flags: NFT_SET_INTERVAL,
+                    key_type: NFT_TYPE_IPADDR,
+                    key_len: 4,
+                    elements: build_v4_interval_and_range_elements(&obj.v4_cidrs, &obj.v4_ranges),
+                });
+            }
             Ok(vec![
                 NftExpr::PayloadLoad {
                     base: PayloadBase::Network,
@@ -2644,14 +2693,17 @@ fn build_endpoint_exprs(
             ])
         }
         AddressFamily::Ipv6 => {
-            let set_name = next_set_name(set_counter, &format!("obj_{id}_v6"));
-            sets.push(NftSetSpec {
-                name: set_name.clone(),
-                flags: NFT_SET_INTERVAL,
-                key_type: NFT_TYPE_IP6ADDR,
-                key_len: 16,
-                elements: build_v6_interval_and_range_elements(&obj.v6_cidrs, &obj.v6_ranges),
-            });
+            let set_name = canonical_object_set_name(id, "v6");
+            if !sets.iter().any(|s| s.name == set_name) {
+                let _ = set_counter;
+                sets.push(NftSetSpec {
+                    name: set_name.clone(),
+                    flags: NFT_SET_INTERVAL,
+                    key_type: NFT_TYPE_IP6ADDR,
+                    key_len: 16,
+                    elements: build_v6_interval_and_range_elements(&obj.v6_cidrs, &obj.v6_ranges),
+                });
+            }
             Ok(vec![
                 NftExpr::PayloadLoad {
                     base: PayloadBase::Network,
@@ -2849,6 +2901,26 @@ fn match_ip_net_v6(offset: u32, net: ipnet::Ipv6Net) -> Vec<NftExpr> {
     ]
 }
 
+fn canonical_object_set_name(id: &str, fam_tag: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in id.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let clean: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(12)
+        .collect();
+    format!("obj_{clean}_{h:08x}_{fam_tag}")
+}
+
 fn next_set_name(counter: &mut u32, hint: &str) -> String {
     *counter += 1;
     let clean: String = hint
@@ -2929,7 +3001,7 @@ const fn l4_proto_to_iana(p: L4Proto) -> u8 {
     }
 }
 
-fn build_v4_interval_elements(nets: &[ipnet::Ipv4Net]) -> Vec<SetElemSpec> {
+pub(crate) fn build_v4_interval_elements(nets: &[ipnet::Ipv4Net]) -> Vec<SetElemSpec> {
     build_v4_interval_and_range_elements(nets, &[])
 }
 
@@ -2972,7 +3044,7 @@ fn build_v4_interval_and_range_elements(
     elems
 }
 
-fn build_v6_interval_elements(nets: &[ipnet::Ipv6Net]) -> Vec<SetElemSpec> {
+pub(crate) fn build_v6_interval_elements(nets: &[ipnet::Ipv6Net]) -> Vec<SetElemSpec> {
     build_v6_interval_and_range_elements(nets, &[])
 }
 

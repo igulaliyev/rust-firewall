@@ -4,6 +4,8 @@
 //! - разбор `NFQNL_MSG_PACKET` (включая `NFQA_PACKET_HDR`, `NFQA_MARK`, `NFQA_IFINDEX_INDEV`, `NFQA_CT`, `NFQA_PAYLOAD`);
 //! - отправка вердикта `NFQNL_MSG_VERDICT` с выставлением бита-сентинела `META_IPS_VERDICT_PENDING (0x80000000)`.
 
+use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 
 use crate::ct_client::{ConntrackEntrySummary, parse_conntrack_entry};
@@ -57,9 +59,13 @@ pub struct NfqPacket {
 }
 
 /// Сокет `NFQUEUE` (может быть создан в `firewall-privileged` и передан через `OwnedFd` + `SCM_RIGHTS`).
+/// Хранит переиспользуемый буфер 64 КиБ (без аллокаций на пакет) и очередь декодированных пакетов
+/// из многосообщенческих Netlink-датаграмм.
 pub struct NfqSocket {
     sock: NetlinkSocket,
     queue_id: u16,
+    recv_buf: Vec<u8>,
+    pending_packets: VecDeque<NfqPacket>,
 }
 
 impl NfqSocket {
@@ -97,16 +103,27 @@ impl NfqSocket {
             );
             sock.transact_ack(&fb_msg, &[seq_fb])?;
         }
+        // Снимаем 5-секундный таймаут приёма для бесконечного ожидания пакетов без ложного падения на простое
+        let _ = sock.set_recv_timeout(None);
 
-        Ok(Self { sock, queue_id })
+        Ok(Self {
+            sock,
+            queue_id,
+            recv_buf: vec![0u8; 65_536],
+            pending_packets: VecDeque::with_capacity(32),
+        })
     }
 
     /// Оборачивает `OwnedFd`, полученный непривилегированным процессом по `SCM_RIGHTS`.
     #[must_use]
     pub fn from_owned_fd(fd: OwnedFd, queue_id: u16) -> Self {
+        let sock = NetlinkSocket::from_owned_fd(fd);
+        let _ = sock.set_recv_timeout(None);
         Self {
-            sock: NetlinkSocket::from_owned_fd(fd),
+            sock,
             queue_id,
+            recv_buf: vec![0u8; 65_536],
+            pending_packets: VecDeque::with_capacity(32),
         }
     }
 
@@ -121,20 +138,37 @@ impl NfqSocket {
         self.queue_id
     }
 
-    /// Читает очередной пакет из `NFQUEUE`.
+    /// Читает очередной пакет из `NFQUEUE`, сохраняя ВСЕ сообщения многосообщенческой Netlink-датаграммы
+    /// (исключает утечку `packet_id` без вердикта и падение на `EAGAIN`/`EINTR`).
     pub fn recv_packet(&mut self) -> Result<NfqPacket, NetlinkError> {
-        let mut buf = vec![0u8; 65_536];
+        if let Some(pkt) = self.pending_packets.pop_front() {
+            return Ok(pkt);
+        }
         loop {
-            let n = self.sock.recv_raw(&mut buf)?;
+            let n = match self.sock.recv_raw(&mut self.recv_buf) {
+                Ok(n) => n,
+                Err(NetlinkError::Io(ref e))
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 return Err(NetlinkError::InvalidWire("пустой ответ от NFQUEUE сокета"));
             }
-            for msg in iter_nlmsgs(&buf[..n])? {
+            for msg in iter_nlmsgs(&self.recv_buf[..n])? {
                 if msg.nlmsg_type == nfnl_msg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_PACKET)
                     && let Some(pkt) = decode_nfq_packet_msg(msg.payload)
                 {
-                    return Ok(pkt);
+                    self.pending_packets.push_back(pkt);
                 }
+            }
+            if let Some(pkt) = self.pending_packets.pop_front() {
+                return Ok(pkt);
             }
         }
     }

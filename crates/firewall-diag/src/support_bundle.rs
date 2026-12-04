@@ -155,13 +155,27 @@ fn flush_ip_token(token: &mut String, out: &mut String, cpan: &CryptoPan) {
     if token.is_empty() {
         return;
     }
-    if token.contains('.')
-        && let Ok(v4) = token.parse::<Ipv4Addr>()
-        && let Ok(anon) = cpan.anonymize_v4(v4)
-    {
-        out.push_str(&anon.to_string());
-        token.clear();
-        return;
+    if token.contains('.') {
+        if let Ok(v4) = token.parse::<Ipv4Addr>()
+            && let Ok(anon) = cpan.anonymize_v4(v4)
+        {
+            out.push_str(&anon.to_string());
+            token.clear();
+            return;
+        }
+        if let Some((ip_part, port_part)) = token.rsplit_once(':')
+            && !port_part.is_empty()
+            && port_part.bytes().all(|b| b.is_ascii_digit())
+            && port_part.parse::<u16>().is_ok()
+            && let Ok(v4) = ip_part.parse::<Ipv4Addr>()
+            && let Ok(anon) = cpan.anonymize_v4(v4)
+        {
+            out.push_str(&anon.to_string());
+            out.push(':');
+            out.push_str(port_part);
+            token.clear();
+            return;
+        }
     }
     if token.contains(':')
         && token.len() >= 3

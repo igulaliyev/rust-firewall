@@ -34,6 +34,20 @@ fn validate_bird_ident(name: &str) -> Result<(), ServiceError> {
     Ok(())
 }
 
+fn validate_bird_secret(key_ref: &str, secret: &str) -> Result<(), ServiceError> {
+    if secret.is_empty()
+        || secret.len() > 256
+        || secret
+            .bytes()
+            .any(|b| b == b'"' || b == b'\\' || b == b'\n' || b == b'\r' || b < 0x20 || b == 0x7F)
+    {
+        return Err(ServiceError::InvalidConfig(format!(
+            "недопустимое значение секрета BIRD 2 для '{key_ref}' (пусто или содержит кавычки/управляющие символы)"
+        )));
+    }
+    Ok(())
+}
+
 fn sanitize_bird_ident(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -82,6 +96,7 @@ pub fn render_bird2_config(
         let _ = writeln!(out, "roa4 table rpki_roa4;");
         let _ = writeln!(out, "roa6 table rpki_roa6;");
         for (idx, val) in dyn_cfg.rpki.validators.iter().enumerate() {
+            validate_bird_ident(&val.vrf)?;
             let _ = writeln!(out, "protocol rpki rpki_val_{idx} {{");
             let _ = writeln!(out, "    vrf \"{}\";", val.vrf);
             let _ = writeln!(out, "    roa4 {{ table rpki_roa4; }};");
@@ -174,7 +189,13 @@ pub fn render_bird2_config(
                 let key_val = secrets
                     .get(&auth.key_ref)
                     .map(String::as_str)
-                    .unwrap_or("REDACTED_DEV_KEY");
+                    .ok_or_else(|| {
+                        ServiceError::InvalidConfig(format!(
+                            "отсутствует секрет BGP auth key_ref '{}'",
+                            auth.key_ref
+                        ))
+                    })?;
+                validate_bird_secret(&auth.key_ref, key_val)?;
                 match auth.mode {
                     BgpAuthMode::TcpAo => {
                         let _ = writeln!(out, "    authentication ao;");
@@ -273,10 +294,12 @@ pub fn render_bird2_config(
                     let _ = writeln!(out, "            bfd yes;");
                 }
                 if let Some(key_ref) = &oif.auth_key_ref {
-                    let k = secrets
-                        .get(key_ref)
-                        .map(String::as_str)
-                        .unwrap_or("REDACTED_OSPF_KEY");
+                    let k = secrets.get(key_ref).map(String::as_str).ok_or_else(|| {
+                        ServiceError::InvalidConfig(format!(
+                            "отсутствует секрет OSPF auth_key_ref '{key_ref}'"
+                        ))
+                    })?;
+                    validate_bird_secret(key_ref, k)?;
                     let _ = writeln!(
                         out,
                         "            authentication cryptographic; password \"{k}\" {{ id 1; algorithm hmac sha256; }};"

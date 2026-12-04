@@ -1,7 +1,130 @@
 "use strict";
 let csrfToken = "";
+let currentUsername = "admin";
 let eventSource = null;
 let lastKnownRevision = 0;
+function bytesToBase64Url(buf) {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+        bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function base64UrlToBytes(b64u) {
+    const padLen = (4 - (b64u.length % 4)) % 4;
+    const b64 = b64u.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+    const bin = atob(b64);
+    const ab = new ArrayBuffer(bin.length);
+    const out = new Uint8Array(ab);
+    for (let i = 0; i < bin.length; i += 1) {
+        out[i] = bin.charCodeAt(i);
+    }
+    return out;
+}
+async function performWebAuthnAssertion(username) {
+    if (!navigator.credentials || typeof navigator.credentials.get !== "function") {
+        throw new Error("Браузер не поддерживает WebAuthn / FIDO2 (требуется HTTPS)");
+    }
+    const chRes = await apiFetch("/api/v1/auth/webauthn/challenge", "POST", { username });
+    if (!chRes.ok) {
+        throw new Error(`Ошибка получения WebAuthn challenge: ${await chRes.text()}`);
+    }
+    const chData = (await chRes.json());
+    const cred = (await navigator.credentials.get({
+        publicKey: {
+            challenge: base64UrlToBytes(chData.challenge),
+            rpId: chData.rp_id,
+            timeout: chData.timeout_ms ?? 120_000,
+            userVerification: "required",
+        },
+    }));
+    if (!cred) {
+        throw new Error("Аутентификатор FIDO2 не вернул подтверждение");
+    }
+    const resp = cred.response;
+    return {
+        username,
+        credential_id_b64: bytesToBase64Url(cred.rawId),
+        authenticator_data_b64: bytesToBase64Url(resp.authenticatorData),
+        client_data_json_b64: bytesToBase64Url(resp.clientDataJSON),
+        signature_b64: bytesToBase64Url(resp.signature),
+    };
+}
+async function registerWebAuthnKey(username) {
+    if (!navigator.credentials || typeof navigator.credentials.create !== "function") {
+        throw new Error("Браузер не поддерживает WebAuthn registration (требуется HTTPS)");
+    }
+    const chRes = await apiFetch("/api/v1/auth/webauthn/challenge", "POST", { username });
+    if (!chRes.ok) {
+        throw new Error(`Ошибка challenge: ${await chRes.text()}`);
+    }
+    const chData = (await chRes.json());
+    const userIdBytes = new TextEncoder().encode(username);
+    const cred = (await navigator.credentials.create({
+        publicKey: {
+            challenge: base64UrlToBytes(chData.challenge),
+            rp: { id: chData.rp_id, name: "Rust NGFW Appliance" },
+            user: { id: userIdBytes, name: username, displayName: username },
+            pubKeyCredParams: [
+                { type: "public-key", alg: -7 },
+                { type: "public-key", alg: -8 },
+            ],
+            authenticatorSelection: {
+                residentKey: "discouraged",
+                userVerification: "required",
+            },
+            timeout: chData.timeout_ms ?? 120_000,
+            attestation: "none",
+        },
+    }));
+    if (!cred) {
+        throw new Error("Регистрация FIDO2 ключа отменена");
+    }
+    const att = cred.response;
+    const spkiBuf = typeof att.getPublicKey === "function" ? att.getPublicKey() : null;
+    if (!spkiBuf) {
+        throw new Error("Браузер не поддерживает getPublicKey() для извлечения COSE/SPKI ключа");
+    }
+    const spki = new Uint8Array(spkiBuf);
+    const algId = typeof att.getPublicKeyAlgorithm === "function" ? att.getPublicKeyAlgorithm() : -7;
+    let algorithm = "es256";
+    let rawPub;
+    if (algId === -8 && spki.length >= 32) {
+        algorithm = "ed_dsa";
+        rawPub = spki.slice(spki.length - 32);
+    }
+    else if (spki.length >= 65 && spki[spki.length - 65] === 0x04) {
+        algorithm = "es256";
+        rawPub = spki.slice(spki.length - 65);
+    }
+    else {
+        throw new Error(`Неподдерживаемый формат открытого ключа SPKI (len=${spki.length}, alg=${algId})`);
+    }
+    const aaguid = new Array(16).fill(0);
+    if (typeof att.getAuthenticatorData === "function") {
+        const ad = new Uint8Array(att.getAuthenticatorData());
+        if (ad.length >= 53 && (ad[32] & 0x40) !== 0) {
+            for (let i = 0; i < 16; i += 1) {
+                aaguid[i] = ad[37 + i];
+            }
+        }
+    }
+    const regRes = await apiFetch("/api/v1/auth/webauthn/register", "POST", {
+        username,
+        credential: {
+            credential_id_b64: bytesToBase64Url(cred.rawId),
+            algorithm,
+            public_key_bytes: Array.from(rawPub),
+            aaguid,
+            sign_count: 0,
+        },
+    });
+    if (!regRes.ok) {
+        throw new Error(`Ошибка регистрации ключа на сервере: ${await regRes.text()}`);
+    }
+    return await regRes.text();
+}
 async function apiFetch(path, method, body, extraHeaders) {
     const headers = { ...(extraHeaders ?? {}) };
     if (body !== undefined) {
@@ -215,6 +338,7 @@ async function refreshStatus() {
     return true;
 }
 function showConsole(username) {
+    currentUsername = username;
     byId("auth-panel")?.classList.add("hidden");
     byId("console-panel")?.classList.remove("hidden");
     byId("btn-logout")?.classList.remove("hidden");
@@ -270,6 +394,58 @@ document.addEventListener("DOMContentLoaded", () => {
             const msg = byId("auth-msg");
             if (msg)
                 msg.textContent = `Вход отклонён: ${await res.text()}`;
+        }
+    });
+    byId("btn-webauthn-login")?.addEventListener("click", async () => {
+        const msg = byId("auth-msg");
+        const username = (byId("login-user")?.value ?? "admin").trim();
+        try {
+            const assertion = await performWebAuthnAssertion(username);
+            const res = await apiFetch("/api/v1/auth/webauthn/login", "POST", assertion);
+            if (res.ok) {
+                const data = (await res.json());
+                csrfToken = data.csrf_token;
+                showConsole(data.username ?? username);
+            }
+            else if (msg) {
+                msg.textContent = `FIDO2 вход отклонён: ${await res.text()}`;
+            }
+        }
+        catch (err) {
+            if (msg)
+                msg.textContent = `Ошибка WebAuthn: ${String(err)}`;
+        }
+    });
+    byId("btn-webauthn-register")?.addEventListener("click", async () => {
+        const msg = byId("webauthn-reg-msg");
+        try {
+            const outText = await registerWebAuthnKey(currentUsername);
+            if (msg)
+                msg.textContent = `Ключ FIDO2 зарегистрирован: ${outText}`;
+        }
+        catch (err) {
+            if (msg)
+                msg.textContent = `Ошибка регистрации FIDO2: ${String(err)}`;
+        }
+    });
+    byId("ha-force-promote-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const out = byId("ha-promote-out");
+        const incident_reason = (byId("ha-promote-reason")?.value ?? "").trim();
+        try {
+            const step_up_assertion = await performWebAuthnAssertion(currentUsername);
+            const res = await apiFetch("/api/v1/ha/force-promote", "POST", {
+                incident_reason,
+                fido2_step_up_verified: true,
+                step_up_assertion,
+            });
+            if (out)
+                out.textContent = await res.text();
+            await refreshStatus();
+        }
+        catch (err) {
+            if (out)
+                out.textContent = `Step-Up FIDO2 обязателен для Force-Promote: ${String(err)}`;
         }
     });
     byId("btn-logout")?.addEventListener("click", async () => {
@@ -446,14 +622,28 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     byId("full-pcap-form")?.addEventListener("submit", async (e) => {
         e.preventDefault();
+        const out = byId("diag-out");
         const incident_reason = (byId("pcap-reason")?.value ?? "").trim();
         const fido2_step_up_verified = byId("pcap-fido2")?.checked ?? false;
+        let step_up_assertion;
+        if (navigator.credentials && typeof navigator.credentials.get === "function") {
+            try {
+                step_up_assertion = await performWebAuthnAssertion(currentUsername);
+            }
+            catch (err) {
+                if (!fido2_step_up_verified) {
+                    if (out)
+                        out.textContent = `Ошибка Step-Up FIDO2: ${String(err)}`;
+                    return;
+                }
+            }
+        }
         const res = await apiFetch("/api/v1/diag/pcap/full-payload", "POST", {
             incident_reason,
-            fido2_step_up_verified,
+            fido2_step_up_verified: step_up_assertion !== undefined || fido2_step_up_verified,
+            step_up_assertion,
             ttl_secs: 300,
         });
-        const out = byId("diag-out");
         if (out)
             out.textContent = await res.text();
         await refreshPcapBanner();

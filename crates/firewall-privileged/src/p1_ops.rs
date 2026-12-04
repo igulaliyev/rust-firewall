@@ -121,7 +121,21 @@ pub fn filter_and_sanitize_ha_promote_entries(
         let matches_revoked_label = entry
             .labels
             .is_some_and(|raw| revoked_labels.iter().any(|lbl| lbl.to_be_bytes() == raw));
-        let matches_revoked_ip = [entry.src_ip, entry.dst_ip]
+        let (raw_orig_src, raw_orig_dst) =
+            firewall_netlink::extract_tuple_ips(&entry.tuple_orig_raw);
+        let (raw_rep_src, raw_rep_dst) =
+            firewall_netlink::extract_tuple_ips(&entry.tuple_reply_raw);
+        let all_ips = [
+            entry.src_ip,
+            entry.dst_ip,
+            entry.reply_src_ip,
+            entry.reply_dst_ip,
+            raw_orig_src,
+            raw_orig_dst,
+            raw_rep_src,
+            raw_rep_dst,
+        ];
+        let matches_revoked_ip = all_ips
             .into_iter()
             .flatten()
             .any(|ip| revoked_cidrs.iter().any(|c| c.contains(&ip)));
@@ -130,7 +144,7 @@ pub fn filter_and_sanitize_ha_promote_entries(
             continue;
         }
 
-        let matches_quarantine = [entry.src_ip, entry.dst_ip]
+        let matches_quarantine = all_ips
             .into_iter()
             .flatten()
             .any(|ip| quarantine_cidrs.iter().any(|c| c.contains(&ip)));
@@ -224,8 +238,9 @@ pub fn exec_apply_tc_and_rpdb(
     let mut rt = RtNetlinkClient::open()?;
     rt.reconcile_multi_wan_rpdb(&ir.network, &ir.routing)?;
 
-    let tc_plan = build_tc_plan(&ir.qos, &ir.mirroring, &ir.l2_storm_control);
+    let _tc_plan = build_tc_plan(&ir.qos, &ir.mirroring, &ir.l2_storm_control);
     let mut tc = TcNetlinkClient::open()?;
+    let mut applied_filters = 0usize;
     for q in &ir.qos.interfaces {
         if let Some(&ifidx) = iface_indices.get(&q.interface) {
             tc.ensure_clsact(ifidx)?;
@@ -235,17 +250,68 @@ pub fn exec_apply_tc_and_rpdb(
                     tc.apply_htb_sla_qdisc(ifidx, q)?
                 }
             }
+            if q.ingress_kbps.is_some() {
+                tc.add_qos_ctinfo_filter(
+                    ifidx,
+                    q.vrf_ct_zone,
+                    firewall_netlink::TC_PREF_QOS_CTINFO_BASE,
+                )?;
+                applied_filters += 1;
+            }
         }
     }
+    let dst_map: BTreeMap<&str, &firewall_config::MirrorDestinationConfig> = ir
+        .mirroring
+        .destinations
+        .iter()
+        .map(|d| (d.id.as_str(), d))
+        .collect();
     for dst in &ir.mirroring.destinations {
         if let Some(ifname) = dst.interface.as_deref()
             && let Some(&ifidx) = iface_indices.get(ifname)
         {
             tc.ensure_clsact(ifidx)?;
             tc.add_mirror_ingress_drop(ifidx)?;
+            applied_filters += 1;
         }
     }
-    Ok((rpdb.len(), tc_plan.filters.len()))
+    for sess in &ir.mirroring.sessions {
+        let Some(dst) = dst_map.get(sess.destination.as_str()) else {
+            continue;
+        };
+        let Some(dst_ifname) = dst.interface.as_deref() else {
+            continue;
+        };
+        let Some(&dst_ifidx) = iface_indices.get(dst_ifname) else {
+            continue;
+        };
+        let Ok(dst_u32) = u32::try_from(dst_ifidx) else {
+            continue;
+        };
+        for (idx, src) in sess.sources.iter().enumerate() {
+            if let Some(&src_ifidx) = iface_indices.get(&src.interface) {
+                tc.ensure_clsact(src_ifidx)?;
+                let prio = firewall_netlink::TC_PREF_PORT_MIRROR_BASE
+                    .saturating_add(u16::try_from(idx).unwrap_or(0));
+                match src.direction {
+                    firewall_config::MirrorDirection::Ingress => {
+                        tc.add_matchall_mirred_filter(src_ifidx, dst_u32, false, prio, false)?;
+                        applied_filters += 1;
+                    }
+                    firewall_config::MirrorDirection::Egress => {
+                        tc.add_matchall_mirred_filter(src_ifidx, dst_u32, true, prio, false)?;
+                        applied_filters += 1;
+                    }
+                    firewall_config::MirrorDirection::Both => {
+                        tc.add_matchall_mirred_filter(src_ifidx, dst_u32, false, prio, false)?;
+                        tc.add_matchall_mirred_filter(src_ifidx, dst_u32, true, prio, false)?;
+                        applied_filters += 2;
+                    }
+                }
+            }
+        }
+    }
+    Ok((rpdb.len(), applied_filters))
 }
 
 pub fn exec_flush_conntrack_by_mark(

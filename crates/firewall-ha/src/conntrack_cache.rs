@@ -68,11 +68,17 @@ impl StandbyExternalConntrackCache {
     }
 
     pub fn remove(&mut self, ct_id: u32) {
-        self.entries.remove(&ct_id);
+        if self.entries.remove(&ct_id).is_some() {
+            self.order.retain(|&id| id != ct_id);
+        }
     }
 
     pub fn evict_expired(&mut self, now_unix: u64) {
+        let before = self.entries.len();
         self.entries.retain(|_, v| v.expires_at_unix > now_unix);
+        if self.entries.len() != before {
+            self.order.retain(|id| self.entries.contains_key(id));
+        }
     }
 
     #[must_use]

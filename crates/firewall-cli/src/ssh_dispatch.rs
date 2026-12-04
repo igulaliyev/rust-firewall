@@ -17,18 +17,24 @@ const ALLOWED_SUBCOMMANDS: &[&str] = &[
     "confirm",
     "rollback",
     "revoke",
-    "crypto-shred",
+    "draft",
+    "ha",
+    "diag",
+    "ti",
+    "telemetry",
 ];
 
 /// Флаги, переопределение которых строго запрещено через SSH ForceCommand.
 const FORBIDDEN_SSH_FLAGS: &[&str] = &[
     "--ssh-dispatch",
+    "--admin-id",
     "--direct-broker",
     "--broker-sock",
     "--agent-sock",
     "--state-dir",
     "--esp-loader-dir",
     "--luks2-header",
+    "-c",
     "-f",
 ];
 
@@ -66,8 +72,8 @@ impl fmt::Display for SshDispatchError {
 
 impl std::error::Error for SshDispatchError {}
 
-/// Разбирает `SSH_ORIGINAL_COMMAND` в массив `argv` без участия `/bin/sh`.
-pub fn parse_ssh_dispatch_args(raw: &str) -> Result<Vec<String>, SshDispatchError> {
+/// Разбирает строку командной оболочки в массив токенов без `/bin/sh` (используется и для `-c` обёртки OpenSSH).
+pub fn tokenize_no_shell(raw: &str) -> Result<Vec<String>, SshDispatchError> {
     if let Some(bad) = raw
         .chars()
         .find(|c| FORBIDDEN_METACHARS.contains(c) || c.is_control())
@@ -129,6 +135,20 @@ pub fn parse_ssh_dispatch_args(raw: &str) -> Result<Vec<String>, SshDispatchErro
     }
     if args.len() > 32 {
         return Err(SshDispatchError::TooManyArguments);
+    }
+    Ok(args)
+}
+
+/// Разбирает `SSH_ORIGINAL_COMMAND` в массив `argv` без участия `/bin/sh`.
+pub fn parse_ssh_dispatch_args(raw: &str) -> Result<Vec<String>, SshDispatchError> {
+    let mut args = tokenize_no_shell(raw)?;
+    // Если клиент/обёртка передал ведущий `-c`, снимаем его безопасно (без интерпретации shell)
+    if args.len() >= 2 && args[0] == "-c" {
+        if args.len() == 2 {
+            args = tokenize_no_shell(&args[1])?;
+        } else {
+            args.remove(0);
+        }
     }
 
     let subcmd = &args[0];

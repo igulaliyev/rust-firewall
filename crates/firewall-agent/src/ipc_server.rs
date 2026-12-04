@@ -29,8 +29,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore};
+use zeroize::Zeroizing;
 
 use crate::error::AgentError;
+use crate::multi_draft::{AsyncFourEyesProposal, DraftSummary, NamedDraft, SemanticDiffReport};
 use crate::saga::{CommitOutcome, DataplaneExecutor, PolicyOrchestrator};
 use crate::time_floor::current_unix_sec;
 
@@ -88,6 +90,8 @@ pub struct AgentSnapshot {
     pub revocation_overlay: RevocationOverlayV1,
     pub revoked_ct_labels: Vec<CtRuleLabel>,
     pub device_pubkey: HybridPublicKey,
+    #[serde(default)]
+    pub client_ca_cert_der: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,6 +162,35 @@ pub enum AgentRequest {
         #[serde(default)]
         luks2_header_path: Option<String>,
     },
+    ListDrafts,
+    GetDraft {
+        draft_id: String,
+    },
+    UpsertDraft {
+        draft_id: String,
+        name: String,
+        author: String,
+        base_rev_id: u64,
+        #[serde(default)]
+        if_match_etag: Option<String>,
+        config: Box<FirewallConfig>,
+    },
+    DiffDraft {
+        draft_id: String,
+    },
+    ProposeDraft {
+        draft_id: String,
+        proposer: String,
+        #[serde(default = "default_confirm_ttl")]
+        confirm_ttl_secs: u64,
+    },
+    ApproveDraft {
+        proposal_id: String,
+        approver: String,
+        action_hash_hex: String,
+        #[serde(default)]
+        admin_source_ip: Option<IpAddr>,
+    },
 }
 
 const fn default_confirm_ttl() -> u64 {
@@ -189,6 +222,16 @@ pub enum AgentResponse {
         verified_cert: Option<Box<VerifiedClientCertDto>>,
         #[serde(default)]
         boot_audit_key: Option<Box<BootAuditKeyDto>>,
+        #[serde(default)]
+        drafts: Option<Vec<DraftSummary>>,
+        #[serde(default)]
+        draft: Option<Box<NamedDraft>>,
+        #[serde(default)]
+        diff_report: Option<Box<SemanticDiffReport>>,
+        #[serde(default)]
+        proposal: Option<Box<AsyncFourEyesProposal>>,
+        #[serde(default)]
+        proposals: Option<Vec<AsyncFourEyesProposal>>,
     },
     Error {
         message: String,
@@ -201,6 +244,7 @@ pub struct AgentDaemonState<E: DataplaneExecutor + Send + 'static> {
     pub keystore: DeviceKeyStore,
     pub hsm: Box<dyn HardwareSecurityModule + Send>,
     pub executor: E,
+    pub cached_boot_audit_key: Option<(u64, Zeroizing<[u8; 32]>)>,
 }
 
 pub struct AgentServerConfig {
@@ -247,6 +291,7 @@ pub async fn run_agent_server<E: DataplaneExecutor + Send + 'static>(
                     keystore,
                     hsm,
                     executor,
+                    ..
                 } = &mut *guard;
                 let _ = orchestrator.check_and_expire_pending(
                     keystore.device_signer(),
@@ -356,6 +401,7 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
         keystore,
         hsm,
         executor,
+        cached_boot_audit_key,
     } = &mut *guard;
 
     match req {
@@ -378,6 +424,7 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
                 revocation_overlay: orchestrator.revocation_overlay.clone(),
                 revoked_ct_labels: orchestrator.revoked_ct_labels.iter().copied().collect(),
                 device_pubkey: keystore.device_signer().public_key(),
+                client_ca_cert_der: keystore.client_ca().ca_cert_der().to_vec(),
             };
             AgentResponse::Ok {
                 detail: "snapshot".to_owned(),
@@ -391,16 +438,29 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
                 backup_generation: None,
                 verified_cert: None,
                 boot_audit_key: None,
+                drafts: None,
+                draft: None,
+                diff_report: None,
+                proposal: None,
+                proposals: None,
             }
         }
         AgentRequest::HealthCheck => {
-            if orchestrator.active_ir.is_some() && orchestrator.pending.is_none() {
-                ok_status(orchestrator, "healthy", None, None)
+            if orchestrator.pending.is_none()
+                && (orchestrator.active_ir.is_some() || orchestrator.active_rev_id.is_none())
+            {
+                let msg = if orchestrator.active_ir.is_some() {
+                    "healthy"
+                } else {
+                    "healthy (oobe)"
+                };
+                ok_status(orchestrator, msg, None, None)
             } else {
                 AgentResponse::Error {
                     message: format!(
-                        "unhealthy: active_ir={}, pending={}",
+                        "unhealthy: active_ir={}, active_rev_id={:?}, pending={}",
                         orchestrator.active_ir.is_some(),
+                        orchestrator.active_rev_id,
                         orchestrator.pending.is_some()
                     ),
                 }
@@ -497,18 +557,23 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
             ok_status(orchestrator, "simulated", None, Some(trace))
         }
         AgentRequest::ExportDrBackup {
-            sanitized: _,
+            sanitized,
             recipients,
         } => {
             let cfg = orchestrator
                 .active_config
                 .clone()
                 .unwrap_or_else(|| empty_test_config("fw-oobe", "default-cluster"));
-            let effective_recipients = if recipients.is_empty() {
-                cfg.cluster_shared.backup.recipient_public_keys.clone()
-            } else {
-                recipients
-            };
+            let effective_recipients =
+                if !cfg.cluster_shared.backup.recipient_public_keys.is_empty() {
+                    if cfg!(not(feature = "appliance-release")) && !recipients.is_empty() {
+                        recipients
+                    } else {
+                        cfg.cluster_shared.backup.recipient_public_keys.clone()
+                    }
+                } else {
+                    recipients
+                };
             let rev_epoch = match hsm.read_or_init_nv_counter(NV_INDEX_REVISION_EPOCH) {
                 Ok(v) => v,
                 Err(e) => {
@@ -525,7 +590,7 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
                     };
                 }
             };
-            let core_val = match serde_json::to_value(&cfg) {
+            let mut core_val = match serde_json::to_value(&cfg) {
                 Ok(v) => v,
                 Err(e) => {
                     return AgentResponse::Error {
@@ -533,6 +598,9 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
                     };
                 }
             };
+            if sanitized {
+                scrub_sensitive_json_fields(&mut core_val);
+            }
             let hdr = RestoreBundleHeader {
                 cluster_id: cfg.cluster_shared.cluster_id.clone(),
                 node_id: cfg.node_local.node_id.clone(),
@@ -552,7 +620,11 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
                 &effective_recipients,
             ) {
                 Ok(cipher) => AgentResponse::Ok {
-                    detail: "DR backup sealed with Ed25519+ML-DSA-65 and age1pq1".to_owned(),
+                    detail: if sanitized {
+                        "DR backup (sanitized) sealed with Ed25519+ML-DSA-65 and age1pq1".to_owned()
+                    } else {
+                        "DR backup sealed with Ed25519+ML-DSA-65 and age1pq1".to_owned()
+                    },
                     active_rev_id: orchestrator.active_rev_id,
                     pending_commit_id: orchestrator
                         .pending
@@ -566,6 +638,11 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
                     backup_generation: Some(backup_gen),
                     verified_cert: None,
                     boot_audit_key: None,
+                    drafts: None,
+                    draft: None,
+                    diff_report: None,
+                    proposal: None,
+                    proposals: None,
                 },
                 Err(e) => AgentResponse::Error {
                     message: e.to_string(),
@@ -630,32 +707,55 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
                     not_after_unix: verified.not_after_unix,
                 })),
                 boot_audit_key: None,
+                drafts: None,
+                draft: None,
+                diff_report: None,
+                proposal: None,
+                proposals: None,
             }
         }
-        AgentRequest::DeriveBootAuditKey => match keystore.derive_boot_audit_key(hsm.as_mut()) {
-            Ok((boot_epoch, key)) => AgentResponse::Ok {
-                detail: "derived boot audit key".to_owned(),
-                active_rev_id: orchestrator.active_rev_id,
-                pending_commit_id: orchestrator
-                    .pending
-                    .as_ref()
-                    .map(|p| p.barrier.pending_commit_id.clone()),
-                revocation_epoch: orchestrator.revocation_overlay.security_epoch,
-                commit_outcome: None,
-                trace: None,
-                snapshot: None,
-                backup_b64: None,
-                backup_generation: None,
-                verified_cert: None,
-                boot_audit_key: Some(Box::new(BootAuditKeyDto {
-                    boot_epoch,
-                    initial_key_b64: B64.encode(&key[..]),
-                })),
-            },
-            Err(e) => AgentResponse::Error {
-                message: format!("derive boot audit key: {e}"),
-            },
-        },
+        AgentRequest::DeriveBootAuditKey => {
+            let derived = if let Some((epoch, key)) = cached_boot_audit_key.as_ref() {
+                Ok((*epoch, key.clone()))
+            } else {
+                match keystore.derive_boot_audit_key(hsm.as_mut()) {
+                    Ok((epoch, key)) => {
+                        *cached_boot_audit_key = Some((epoch, key.clone()));
+                        Ok((epoch, key))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match derived {
+                Ok((boot_epoch, key)) => AgentResponse::Ok {
+                    detail: "derived boot audit key".to_owned(),
+                    active_rev_id: orchestrator.active_rev_id,
+                    pending_commit_id: orchestrator
+                        .pending
+                        .as_ref()
+                        .map(|p| p.barrier.pending_commit_id.clone()),
+                    revocation_epoch: orchestrator.revocation_overlay.security_epoch,
+                    commit_outcome: None,
+                    trace: None,
+                    snapshot: None,
+                    backup_b64: None,
+                    backup_generation: None,
+                    verified_cert: None,
+                    boot_audit_key: Some(Box::new(BootAuditKeyDto {
+                        boot_epoch,
+                        initial_key_b64: B64.encode(&key[..]),
+                    })),
+                    drafts: None,
+                    draft: None,
+                    diff_report: None,
+                    proposal: None,
+                    proposals: None,
+                },
+                Err(e) => AgentResponse::Error {
+                    message: format!("derive boot audit key: {e}"),
+                },
+            }
+        }
         AgentRequest::AuthorizeSshCommand {
             peer_ip,
             username,
@@ -713,6 +813,253 @@ async fn handle_agent_request<E: DataplaneExecutor + Send + 'static>(
                 None,
             )
         }
+        AgentRequest::ListDrafts => AgentResponse::Ok {
+            detail: "drafts listed".to_owned(),
+            active_rev_id: orchestrator.active_rev_id,
+            pending_commit_id: orchestrator
+                .pending
+                .as_ref()
+                .map(|p| p.barrier.pending_commit_id.clone()),
+            revocation_epoch: orchestrator.revocation_overlay.security_epoch,
+            commit_outcome: None,
+            trace: None,
+            snapshot: None,
+            backup_b64: None,
+            backup_generation: None,
+            verified_cert: None,
+            boot_audit_key: None,
+            drafts: Some(orchestrator.drafts.list_drafts()),
+            draft: None,
+            diff_report: None,
+            proposal: None,
+            proposals: Some(orchestrator.drafts.list_proposals()),
+        },
+        AgentRequest::GetDraft { draft_id } => match orchestrator.drafts.get_draft(&draft_id) {
+            Some(d) => AgentResponse::Ok {
+                detail: "draft found".to_owned(),
+                active_rev_id: orchestrator.active_rev_id,
+                pending_commit_id: orchestrator
+                    .pending
+                    .as_ref()
+                    .map(|p| p.barrier.pending_commit_id.clone()),
+                revocation_epoch: orchestrator.revocation_overlay.security_epoch,
+                commit_outcome: None,
+                trace: None,
+                snapshot: None,
+                backup_b64: None,
+                backup_generation: None,
+                verified_cert: None,
+                boot_audit_key: None,
+                drafts: None,
+                draft: Some(Box::new(d.clone())),
+                diff_report: None,
+                proposal: None,
+                proposals: None,
+            },
+            None => AgentResponse::Error {
+                message: format!("черновик '{draft_id}' не найден"),
+            },
+        },
+        AgentRequest::UpsertDraft {
+            draft_id,
+            name,
+            author,
+            base_rev_id,
+            if_match_etag,
+            config,
+        } => {
+            let active_rev = orchestrator.active_rev_id.unwrap_or(0);
+            match orchestrator.drafts.upsert_draft(
+                &draft_id,
+                &name,
+                &author,
+                base_rev_id,
+                if_match_etag.as_deref(),
+                *config,
+                active_rev,
+                current_unix_sec(),
+            ) {
+                Ok(summary) => AgentResponse::Ok {
+                    detail: format!("draft '{}' saved", summary.draft_id),
+                    active_rev_id: orchestrator.active_rev_id,
+                    pending_commit_id: orchestrator
+                        .pending
+                        .as_ref()
+                        .map(|p| p.barrier.pending_commit_id.clone()),
+                    revocation_epoch: orchestrator.revocation_overlay.security_epoch,
+                    commit_outcome: None,
+                    trace: None,
+                    snapshot: None,
+                    backup_b64: None,
+                    backup_generation: None,
+                    verified_cert: None,
+                    boot_audit_key: None,
+                    drafts: Some(vec![summary]),
+                    draft: None,
+                    diff_report: None,
+                    proposal: None,
+                    proposals: None,
+                },
+                Err(e) => AgentResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        AgentRequest::DiffDraft { draft_id } => {
+            let active_rev = orchestrator.active_rev_id.unwrap_or(0);
+            match orchestrator.drafts.semantic_diff_and_canary(
+                &draft_id,
+                orchestrator.active_config.as_ref(),
+                active_rev,
+            ) {
+                Ok(report) => AgentResponse::Ok {
+                    detail: "semantic diff and canary complete".to_owned(),
+                    active_rev_id: orchestrator.active_rev_id,
+                    pending_commit_id: orchestrator
+                        .pending
+                        .as_ref()
+                        .map(|p| p.barrier.pending_commit_id.clone()),
+                    revocation_epoch: orchestrator.revocation_overlay.security_epoch,
+                    commit_outcome: None,
+                    trace: None,
+                    snapshot: None,
+                    backup_b64: None,
+                    backup_generation: None,
+                    verified_cert: None,
+                    boot_audit_key: None,
+                    drafts: None,
+                    draft: None,
+                    diff_report: Some(Box::new(report)),
+                    proposal: None,
+                    proposals: None,
+                },
+                Err(e) => AgentResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        AgentRequest::ProposeDraft {
+            draft_id,
+            proposer,
+            confirm_ttl_secs,
+        } => {
+            let active_rev = orchestrator.active_rev_id.unwrap_or(0);
+            match orchestrator.drafts.propose_async_four_eyes(
+                &draft_id,
+                &proposer,
+                confirm_ttl_secs,
+                active_rev,
+                current_unix_sec(),
+            ) {
+                Ok(prop) => AgentResponse::Ok {
+                    detail: format!("four-eyes proposal '{}' created", prop.proposal_id),
+                    active_rev_id: orchestrator.active_rev_id,
+                    pending_commit_id: orchestrator
+                        .pending
+                        .as_ref()
+                        .map(|p| p.barrier.pending_commit_id.clone()),
+                    revocation_epoch: orchestrator.revocation_overlay.security_epoch,
+                    commit_outcome: None,
+                    trace: None,
+                    snapshot: None,
+                    backup_b64: None,
+                    backup_generation: None,
+                    verified_cert: None,
+                    boot_audit_key: None,
+                    drafts: None,
+                    draft: None,
+                    diff_report: None,
+                    proposal: Some(Box::new(prop)),
+                    proposals: None,
+                },
+                Err(e) => AgentResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        AgentRequest::ApproveDraft {
+            proposal_id,
+            approver,
+            action_hash_hex,
+            admin_source_ip,
+        } => {
+            let active_rev = orchestrator.active_rev_id.unwrap_or(0);
+            match orchestrator.drafts.approve_async_four_eyes(
+                &proposal_id,
+                &approver,
+                &action_hash_hex,
+                active_rev,
+                current_unix_sec(),
+            ) {
+                Ok((prop, cfg)) => match orchestrator.stage_commit_confirm(
+                    &cfg,
+                    Some(active_rev),
+                    admin_source_ip,
+                    prop.confirm_ttl_secs,
+                    &[],
+                    keystore.device_signer(),
+                    executor,
+                ) {
+                    Ok(outcome) => AgentResponse::Ok {
+                        detail: format!(
+                            "four-eyes proposal '{}' approved and staged for commit-confirm",
+                            prop.proposal_id
+                        ),
+                        active_rev_id: orchestrator.active_rev_id,
+                        pending_commit_id: Some(outcome.pending_commit_id.clone()),
+                        revocation_epoch: orchestrator.revocation_overlay.security_epoch,
+                        commit_outcome: Some(Box::new(outcome)),
+                        trace: None,
+                        snapshot: None,
+                        backup_b64: None,
+                        backup_generation: None,
+                        verified_cert: None,
+                        boot_audit_key: None,
+                        drafts: None,
+                        draft: None,
+                        diff_report: None,
+                        proposal: Some(Box::new(prop)),
+                        proposals: None,
+                    },
+                    Err(e) => AgentResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => AgentResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+    }
+}
+
+fn scrub_sensitive_json_fields(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let lower = k.to_ascii_lowercase();
+                let is_secret = lower.contains("secret")
+                    || lower.contains("password")
+                    || lower.contains("passwd")
+                    || lower.contains("token")
+                    || lower.contains("private_key")
+                    || lower.contains("key_ref")
+                    || lower.contains("psk")
+                    || lower.contains("totp")
+                    || lower.contains("passphrase");
+                if is_secret && v.is_string() {
+                    *v = serde_json::Value::String("[REDACTED]".to_owned());
+                } else {
+                    scrub_sensitive_json_fields(v);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                scrub_sensitive_json_fields(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -821,6 +1168,11 @@ fn ok_status(
         backup_generation: None,
         verified_cert: None,
         boot_audit_key: None,
+        drafts: None,
+        draft: None,
+        diff_report: None,
+        proposal: None,
+        proposals: None,
     }
 }
 

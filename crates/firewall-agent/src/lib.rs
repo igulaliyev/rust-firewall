@@ -20,7 +20,7 @@ pub use multi_draft::{
 };
 pub use posture_ssf::{
     DEFAULT_BLAST_RADIUS_MAX_PERCENT, PerNodeSsfTracker, PostureApplyResult, PostureError,
-    PostureFeedEngine, PostureFeedPayload, SignedPostureEnvelope, SsfRevocationEvent,
+    PostureFeedEngine, PostureFeedPayload, SignedPostureEnvelope, SsfRevocationEvent, SsfVerifyAlg,
     sign_posture_payload,
 };
 pub use saga::{
@@ -343,7 +343,7 @@ mod tests {
         assert!(rendered.contains("MaxAuthTries 2"));
         assert!(rendered.contains("LoginGraceTime 15"));
         assert!(rendered.contains("AuthorizedKeysFile /run/firewall/sshd/authorized_keys"));
-        assert!(rendered.contains("ForceCommand /usr/bin/firewall-cli --ssh-dispatch"));
+        assert!(rendered.contains("StrictModes no"));
         assert!(rendered.contains("Port 2222"));
 
         let overlay = RevocationOverlayV1 {
@@ -351,7 +351,9 @@ mod tests {
             ..Default::default()
         };
         let auth_keys = render_authorized_keys(&cfg.cluster_shared.management_auth, &overlay);
-        assert!(auth_keys.contains("FW_ADMIN_ID=alice"));
+        assert!(
+            auth_keys.contains("command=\"/usr/bin/firewall-cli --ssh-dispatch --admin-id alice\"")
+        );
         assert!(!auth_keys.contains("classic@host"));
         assert!(!auth_keys.contains("revoked-bob"));
 
@@ -636,16 +638,46 @@ mod tests {
             Err(PostureError::BlastRadiusExceeded { .. })
         ));
 
-        // 5. Per-node OpenID SSF Poll (stream_node_a vs stream_node_b независимы)
-        let hdr_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#);
-        let claims_b64 = URL_SAFE_NO_PAD.encode(
-            br#"{"iat":1050,"events":{"https://schemas.openid.net/secevent/caep/event-type/session-revoked":{"subject":{"email":"compromised@corp.test"}}}}"#,
-        );
-        let jwt = format!("{hdr_b64}.{claims_b64}.sig");
-        let poll_body = serde_json::json!({ "sets": { "jti-999": jwt } }).to_string();
+        // 5. Per-node OpenID SSF Poll (stream_node_a vs stream_node_b независимы, обязательная подпись JWS EdDSA!)
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+        let ssf_rng = aws_lc_rs::rand::SystemRandom::new();
+        let ssf_pkcs8 =
+            Ed25519KeyPair::generate_pkcs8(&ssf_rng).unwrap_or_else(|e| panic!("gen ed25519: {e}"));
+        let ssf_kp =
+            Ed25519KeyPair::from_pkcs8(ssf_pkcs8.as_ref()).unwrap_or_else(|e| panic!("{e}"));
+        let ssf_pub = ssf_kp.public_key().as_ref().to_vec();
 
-        let mut node_a = PerNodeSsfTracker::new("stream_node_a");
-        let mut node_b = PerNodeSsfTracker::new("stream_node_b");
+        let hdr_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let claims_b64 = URL_SAFE_NO_PAD.encode(
+            br#"{"iss":"https://idp.corp.test","aud":"rust-firewall","iat":1050,"events":{"https://schemas.openid.net/secevent/caep/event-type/session-revoked":{"subject":{"email":"compromised@corp.test"}}}}"#,
+        );
+        let signing_input = format!("{hdr_b64}.{claims_b64}");
+        let sig_b64 = URL_SAFE_NO_PAD.encode(ssf_kp.sign(signing_input.as_bytes()).as_ref());
+        let jwt = format!("{signing_input}.{sig_b64}");
+        let forged_jwt = format!("{signing_input}.forged_sig");
+        let poll_body =
+            serde_json::json!({ "sets": { "jti-999": jwt, "jti-forged": forged_jwt } }).to_string();
+
+        // Без настроенного ключа проверки SSF трекер обязан отказать fail-closed!
+        let mut unconfigured = PerNodeSsfTracker::new("stream_unconfigured");
+        assert!(
+            unconfigured
+                .process_poll_response_json(poll_body.as_bytes())
+                .is_err()
+        );
+
+        let mut node_a = PerNodeSsfTracker::new("stream_node_a").with_verifier(
+            SsfVerifyAlg::Ed25519,
+            ssf_pub.clone(),
+            Some("https://idp.corp.test".to_owned()),
+            Some("rust-firewall".to_owned()),
+        );
+        let mut node_b = PerNodeSsfTracker::new("stream_node_b").with_verifier(
+            SsfVerifyAlg::Ed25519,
+            ssf_pub,
+            Some("https://idp.corp.test".to_owned()),
+            Some("rust-firewall".to_owned()),
+        );
         let ev_a = node_a
             .process_poll_response_json(poll_body.as_bytes())
             .unwrap_or_else(|e| panic!("{e}"));

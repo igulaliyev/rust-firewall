@@ -146,6 +146,9 @@ pub fn verify_audit_chain(
     verify_audit_chain_from_seq(initial_key, expected_boot_epoch, 0, [0u8; 32], entries)
 }
 
+/// Жёсткий верхний предел шагов перемотки ратчета в `verify_audit_chain_from_seq` (защита от CPU DoS).
+pub const MAX_AUDIT_CHAIN_FAST_FORWARD: u64 = 1_000_000;
+
 /// Проверяет непрерывный хвост цепочки аудита начиная с `start_seq` и `expected_first_prev_hash`,
 /// предварительно прокручивая корневой ключ `initial_key` на `start_seq` шагов (например, после
 /// вытеснения старых записей из RAM-кольца `AuditRing`).
@@ -156,6 +159,14 @@ pub fn verify_audit_chain_from_seq(
     expected_first_prev_hash: [u8; 32],
     entries: &[AuditChainEntry],
 ) -> Result<AuditVerifySummary, CryptoError> {
+    if start_seq > MAX_AUDIT_CHAIN_FAST_FORWARD {
+        return Err(CryptoError::AuditChainBroken {
+            seq: start_seq,
+            reason: format!(
+                "start_seq ({start_seq}) превышает предел перемотки ({MAX_AUDIT_CHAIN_FAST_FORWARD})"
+            ),
+        });
+    }
     let mut key = Zeroizing::new(*initial_key);
     for seq in 0..start_seq {
         let next_key = Zeroizing::new(compute_mac_with_domain(&key, 0x02, &seq.to_be_bytes()));

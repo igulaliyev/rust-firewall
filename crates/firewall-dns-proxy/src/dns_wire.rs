@@ -6,8 +6,13 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const DNS_TYPE_A: u16 = 1;
+pub const DNS_TYPE_NS: u16 = 2;
 pub const DNS_TYPE_CNAME: u16 = 5;
+pub const DNS_TYPE_SOA: u16 = 6;
+pub const DNS_TYPE_PTR: u16 = 12;
+pub const DNS_TYPE_MX: u16 = 15;
 pub const DNS_TYPE_AAAA: u16 = 28;
+pub const DNS_TYPE_SRV: u16 = 33;
 pub const DNS_TYPE_OPT: u16 = 41;
 pub const DNS_TYPE_RRSIG: u16 = 46;
 pub const DNS_TYPE_SVCB: u16 = 64;
@@ -338,15 +343,8 @@ pub fn strip_svcb_https_ech_params(raw_resp: &[u8]) -> (Vec<u8>, bool) {
                     *mutated = true;
                 }
                 stripped
-            } else if rtype == DNS_TYPE_CNAME {
-                // Разворачиваем сжатие CNAME rdata при пересборке
-                if let Some((cname, _)) = decode_dns_name(raw_resp, rstart) {
-                    encode_dns_name(&cname)
-                } else {
-                    raw_resp[rstart..rstart + rdlen].to_vec()
-                }
             } else {
-                raw_resp[rstart..rstart + rdlen].to_vec()
+                decompress_rr_rdata_for_rebuild(raw_resp, rtype, rstart, rdlen)
             };
             rrs.push(RawRr {
                 name,
@@ -409,6 +407,90 @@ pub fn strip_svcb_https_ech_params(raw_resp: &[u8]) -> (Vec<u8>, bool) {
     }
 
     (out, true)
+}
+
+/// Декомпрессирует доменные имена внутри RDATA (`NS`, `CNAME`, `PTR`, `MX`, `SOA`, `SRV`),
+/// чтобы пересборка пакета после удаления `ech`/`RRSIG` никогда не ломала указатели сжатия `0xC0xx`.
+fn decompress_rr_rdata_for_rebuild(
+    raw_resp: &[u8],
+    rtype: u16,
+    rstart: usize,
+    rdlen: usize,
+) -> Vec<u8> {
+    let slice = &raw_resp[rstart..rstart + rdlen];
+    match rtype {
+        DNS_TYPE_NS | DNS_TYPE_CNAME | DNS_TYPE_PTR => {
+            if let Some((name, _)) = decode_dns_name(raw_resp, rstart) {
+                return encode_dns_name(&name);
+            }
+        }
+        DNS_TYPE_MX if rdlen >= 3 => {
+            if let Some((exch, _)) = decode_dns_name(raw_resp, rstart + 2) {
+                let mut out = Vec::with_capacity(2 + exch.len() + 2);
+                out.extend_from_slice(&slice[..2]);
+                out.extend_from_slice(&encode_dns_name(&exch));
+                return out;
+            }
+        }
+        DNS_TYPE_SRV if rdlen >= 7 => {
+            if let Some((target, _)) = decode_dns_name(raw_resp, rstart + 6) {
+                let mut out = Vec::with_capacity(6 + target.len() + 2);
+                out.extend_from_slice(&slice[..6]);
+                out.extend_from_slice(&encode_dns_name(&target));
+                return out;
+            }
+        }
+        DNS_TYPE_SOA => {
+            if let Some((mname, after_mname)) = decode_dns_name(raw_resp, rstart)
+                && let Some((rname, after_rname)) = decode_dns_name(raw_resp, after_mname)
+                && after_rname + 20 <= rstart + rdlen
+            {
+                let mut out = Vec::with_capacity(mname.len() + rname.len() + 24);
+                out.extend_from_slice(&encode_dns_name(&mname));
+                out.extend_from_slice(&encode_dns_name(&rname));
+                out.extend_from_slice(&raw_resp[after_rname..after_rname + 20]);
+                return out;
+            }
+        }
+        _ => {}
+    }
+    slice.to_vec()
+}
+
+/// Подменяет TXID и восстанавливает оригинальный `0x20`-регистр QNAME клиента в ответе из Raw L1 кэша.
+#[must_use]
+pub fn rewrite_dns_txid_and_qname_case(
+    raw_resp: &[u8],
+    client_query: &[u8],
+    new_txid: u16,
+) -> Vec<u8> {
+    let mut out = rewrite_dns_txid(raw_resp, new_txid);
+    if client_query.len() > 12 && out.len() > 12 {
+        // Копируем байты QNAME в секции Question (offset 12..zero), если длины и регистронезависимые символы совпадают
+        let mut pos = 12usize;
+        while pos < client_query.len() && pos < out.len() {
+            let len = usize::from(client_query[pos]);
+            if len == 0 {
+                break;
+            }
+            if (len & 0xC0) != 0 || pos + 1 + len > client_query.len() || pos + 1 + len > out.len()
+            {
+                break;
+            }
+            if out[pos] != client_query[pos] {
+                break;
+            }
+            let q_lbl = &client_query[pos + 1..pos + 1 + len];
+            let r_lbl = &mut out[pos + 1..pos + 1 + len];
+            if q_lbl.eq_ignore_ascii_case(r_lbl) {
+                r_lbl.copy_from_slice(q_lbl);
+            } else {
+                break;
+            }
+            pos += 1 + len;
+        }
+    }
+    out
 }
 
 fn strip_ech_from_svcb_rdata(rdata: &[u8]) -> (Vec<u8>, bool) {

@@ -46,12 +46,13 @@ FORBIDDEN_COMMAND_RE = re.compile(
     re.MULTILINE,
 )
 
-# Обнаруживаем любые импорты/вызовы std::process / tokio::process (включая пробелы вокруг ::)
+# Обнаруживаем любые импорты/вызовы std::process / tokio::process (включая пробелы вокруг :: и групповые use)
 # кроме безопасных ExitCode и id()
 PROCESS_MODULE_RE = re.compile(
-    r"\b(?:std|tokio)\s*::\s*process\b(?!\s*::\s*(?:ExitCode\b|id\s*\())"
+    r"(?:\b(?:std|tokio)\s*::\s*process\b(?!\s*::\s*(?:ExitCode\b|id\s*\())|\buse\s+(?:std|tokio)\s*::\s*\{[^}]*\bprocess\b)"
 )
 FORBIDDEN_EXEC_PATTERNS = [
+    (re.compile(r"\bCommand\s*::\s*new\s*\("), "запрещён вызов Command::new(...)"),
     (re.compile(r"\bCommandExt\b"), "запрещён трейт CommandExt"),
     (re.compile(r"\brustix\s*::\s*process\s*::\s*exec"), "запрещён вызов rustix::process::exec*"),
     (re.compile(r"\blibc\s*::\s*(?:system|popen|exec\w*)\b"), "запрещён вызов libc::system/popen/exec"),
@@ -345,11 +346,13 @@ def strip_cfg_test_items(code: str) -> str:
             else:
                 break
 
-        # Ищем либо `{ ... }` (модуль/функция), либо `;` (use / extern / mod tests;)
+        # Ищем либо `{ ... }` (модуль/функция), либо `;` (use / extern / mod tests;),
+        # либо `,` / внешнюю `}` (поле структуры / вариант enum под #[cfg(test)])
         in_str = False
         in_char = False
         raw_hashes: int | None = None
         brace_depth = 0
+        paren_depth = 0
         seen_brace = False
         while j < n:
             ch = code[j]
@@ -395,15 +398,26 @@ def strip_cfg_test_items(code: str) -> str:
                 in_char = True
                 j += 1
                 continue
-            if ch == "{":
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+            elif ch == "{":
                 brace_depth += 1
                 seen_brace = True
             elif ch == "}":
+                if not seen_brace:
+                    # Закрывающая скобка внешней структуры/enum — не поглощаем её и не уводим depth в минус
+                    break
                 brace_depth -= 1
-                if seen_brace and brace_depth == 0:
+                if brace_depth == 0:
                     j += 1
                     break
-            elif ch == ";" and not seen_brace:
+            elif ch == ";" and not seen_brace and paren_depth == 0:
+                j += 1
+                break
+            elif ch == "," and not seen_brace and paren_depth == 0:
                 j += 1
                 break
             j += 1

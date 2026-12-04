@@ -79,5 +79,5 @@ fn parse_allowed_uids() -> Vec<u32> {
     {
         return vec![0, uid];
     }
-    resolve_allowed_uids(&["root", "_fwagent", "_fwl7", "_fwha"], &[0, 940, 944, 946])
+    resolve_allowed_uids(&["root", "_fwagent", "_fwha"], &[0, 940, 946])
 }

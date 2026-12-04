@@ -351,6 +351,12 @@ impl NetlinkSocket {
         self.fd
     }
 
+    /// Устанавливает или снимает таймаут чтения `SO_RCVTIMEO` на Netlink-сокете.
+    pub fn set_recv_timeout(&self, timeout: Option<Duration>) -> Result<(), NetlinkError> {
+        set_socket_timeout(&self.fd, Timeout::Recv, timeout).map_err(std::io::Error::from)?;
+        Ok(())
+    }
+
     /// Читает один сырой Netlink-пакет из сокета.
     pub fn recv_raw(&self, buf: &mut [u8]) -> Result<usize, NetlinkError> {
         let (read_bytes, _) =
@@ -386,7 +392,8 @@ impl NetlinkSocket {
 
     /// Читает `NLMSG_ERROR` ответы на все ожидаемые `seq` и возвращает первый отказ ядра (с extack-сообщением).
     pub fn read_acks_until(&self, expected_seqs: &[u32]) -> Result<(), NetlinkError> {
-        let mut remaining: Vec<u32> = expected_seqs.to_vec();
+        let mut remaining: std::collections::BTreeSet<u32> =
+            expected_seqs.iter().copied().collect();
         let mut recv_buf = vec![0u8; 65536];
         let mut first_err: Option<NetlinkError> = None;
 
@@ -394,13 +401,19 @@ impl NetlinkSocket {
             let (n, _) = match recv(&self.fd, &mut recv_buf, RecvFlags::empty()) {
                 Ok(v) => v,
                 Err(e) => {
+                    // Если ядро уже вернуло NLMSG_ERROR на одном из сообщений батча (например, nf_tables),
+                    // оно прерывает обработку остальных seq > k и не шлёт на них ACK — возвращаем реальный extack!
+                    if let Some(real_err) = first_err {
+                        return Err(real_err);
+                    }
                     let io_err = std::io::Error::from(e);
+                    let first_missing = remaining.iter().next().copied().unwrap_or(0);
                     return Err(NetlinkError::KernelAck {
                         code: io_err.raw_os_error().unwrap_or(-11),
                         extack_msg: Some(format!(
                             "ошибка/таймаут recv ({io_err}); неподтверждённые seq={remaining:?}"
                         )),
-                        seq: remaining[0],
+                        seq: first_missing,
                     });
                 }
             };
@@ -427,10 +440,14 @@ impl NetlinkSocket {
                             seq: m.nlmsg_seq,
                         });
                     }
-                    remaining.retain(|&s| s != m.nlmsg_seq);
+                    remaining.remove(&m.nlmsg_seq);
                 } else if m.nlmsg_type == NLMSG_DONE {
-                    remaining.retain(|&s| s != m.nlmsg_seq);
+                    remaining.remove(&m.nlmsg_seq);
                 }
+            }
+            // При получении фатальной ошибки в батче ядро прекращает слать ACK на хвост — не ждём 5 с таймаута.
+            if let Some(real_err) = first_err.take() {
+                return Err(real_err);
             }
         }
 

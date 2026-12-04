@@ -266,6 +266,21 @@ impl SecurityEventRing {
     }
 
     #[must_use]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    #[must_use]
+    pub fn latest_src_ip(&self) -> Option<IpAddr> {
+        self.events.back().map(|e| e.src_ip)
+    }
+
+    #[must_use]
     pub fn snapshot(&self) -> Vec<SecurityEvent> {
         self.events.iter().cloned().collect()
     }

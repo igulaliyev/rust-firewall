@@ -85,8 +85,15 @@ impl DirectionStream {
         self.packets_seen
     }
 
+    pub fn clear_buffers(&mut self) {
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+        self.written_mask.clear();
+        self.written_mask.shrink_to_fit();
+    }
+
     #[must_use]
-    fn accounted_bytes(&self) -> usize {
+    pub(crate) fn accounted_bytes(&self) -> usize {
         self.buf.capacity() + self.written_mask.capacity() + std::mem::size_of::<Self>()
     }
 }
@@ -97,6 +104,12 @@ pub struct FlowHandshakeState {
     pub s2c: DirectionStream,
     pub client_hello_validated: bool,
     pub server_hello_validated: bool,
+    /// Поток завершил рукопожатие в режиме `allow_no_bypass` (после-handshake данные пропускаются без ресборки).
+    pub inspection_completed: bool,
+    /// Поток нарушил инвариант ресборки/evasion и навсегда заблокирован до закрытия conntrack.
+    pub dropped_permanently: bool,
+    pub client_offered_alpns: Vec<String>,
+    pub quic_client_buf: Vec<u8>,
     pub negotiated_alpn: Option<String>,
     pub sni: Option<String>,
     pub ja4: Option<String>,
@@ -107,10 +120,16 @@ pub struct FlowHandshakeState {
 
 impl FlowHandshakeState {
     #[must_use]
-    fn accounted_bytes(&self) -> usize {
+    pub(crate) fn accounted_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.c2s.accounted_bytes()
             + self.s2c.accounted_bytes()
+            + self.quic_client_buf.capacity()
+            + self
+                .client_offered_alpns
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
             + self.negotiated_alpn.as_ref().map_or(0, String::capacity)
             + self.sni.as_ref().map_or(0, String::capacity)
     }
@@ -167,9 +186,40 @@ impl HandshakeReassemblyTable {
         self.entries.entry(key).or_default()
     }
 
+    /// Пересчитывает точный бюджет памяти `total_bytes` после мутации буферов потока и при превышении
+    /// потолка `max_ram_bytes` вытесняет старейшие потоки LRU (кроме `protect_key`).
+    pub fn account_delta_and_evict(
+        &mut self,
+        protect_key: &FlowTrackKey,
+        old_bytes: usize,
+        new_bytes: usize,
+    ) {
+        if new_bytes >= old_bytes {
+            self.total_bytes = self.total_bytes.saturating_add(new_bytes - old_bytes);
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes - new_bytes);
+        }
+        while self.total_bytes > self.max_ram_bytes {
+            let Some(oldest) = self.lru_order.pop_front() else {
+                break;
+            };
+            if &oldest == protect_key {
+                self.lru_order.push_back(oldest);
+                if self.entries.len() <= 1 {
+                    break;
+                }
+                continue;
+            }
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.accounted_bytes());
+            }
+        }
+    }
+
     pub fn remove(&mut self, key: &FlowTrackKey) {
         if let Some(old) = self.entries.remove(key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.accounted_bytes());
+            self.lru_order.retain(|k| k != key);
         }
     }
 

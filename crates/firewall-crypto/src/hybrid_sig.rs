@@ -158,13 +158,20 @@ impl HybridKeyPair {
     ) -> Result<SignedJcsEnvelope, CryptoError> {
         let header_jcs = jcs::to_canonical_bytes(header)?;
         let payload_jcs = jcs::to_canonical_bytes(payload)?;
-        if header_jcs.len().saturating_add(payload_jcs.len())
-            > crate::backup_envelope::MAX_BACKUP_BYTES
-        {
+        let max_serialized_bytes = if domain == DOMAIN_RESTORE_BUNDLE_V1 {
+            crate::backup_envelope::MAX_BACKUP_BYTES
+        } else {
+            MAX_ENVELOPE_BYTES
+        };
+        let estimated_envelope_bytes = header_jcs
+            .len()
+            .saturating_add(payload_jcs.len())
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(8192);
+        if estimated_envelope_bytes > max_serialized_bytes {
             return Err(CryptoError::MalformedEnvelope(format!(
-                "размер канонических данных конверта ({}) превышает максимально допустимый предел {}",
-                header_jcs.len().saturating_add(payload_jcs.len()),
-                crate::backup_envelope::MAX_BACKUP_BYTES
+                "оценочный размер сериализованного конверта ({estimated_envelope_bytes}) превышает предел верификации {max_serialized_bytes}"
             )));
         }
         let signing_input = build_signing_input(

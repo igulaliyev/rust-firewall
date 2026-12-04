@@ -6,7 +6,9 @@
 //! Ключи и pad-векторы для IPv4 и IPv6 разделены через `HKDF-SHA256`, а IPv4-mapped
 //! адреса `::ffff:a.b.c.d` псевдонимизируются консистентно с `a.b.c.d`.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
 
 use aws_lc_rs::cipher::{AES_128, EncryptingKey, UnboundCipherKey};
 use aws_lc_rs::hkdf;
@@ -14,12 +16,18 @@ use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
 
-/// Контекст псевдонимизации Crypto-PAn на разделённых по HKDF одноразовых ключах AES-128.
+/// Максимальное число кешированных IPv4/IPv6 отображений в быстром потоковом кэше Crypto-PAn.
+const CRYPTOPAN_CACHE_CAPACITY: usize = 4096;
+
+/// Контекст псевдонимизации Crypto-PAn на разделённых по HKDF одноразовых ключах AES-128
+/// с ограниченным потоковым кэшем (исключает повторные 128 вызовов AES-128 для горячих IPv6-потоков).
 pub struct CryptoPan {
     aes_v4: EncryptingKey,
     pad_v4: Zeroizing<[u8; 16]>,
     aes_v6: EncryptingKey,
     pad_v6: Zeroizing<[u8; 16]>,
+    cache_v4: Mutex<HashMap<u32, u32>>,
+    cache_v6: Mutex<HashMap<u128, u128>>,
 }
 
 struct KeyLen16;
@@ -75,6 +83,8 @@ impl CryptoPan {
             pad_v4,
             aes_v6,
             pad_v6,
+            cache_v4: Mutex::new(HashMap::with_capacity(256)),
+            cache_v6: Mutex::new(HashMap::with_capacity(256)),
         })
     }
 
@@ -97,6 +107,12 @@ impl CryptoPan {
     /// Псевдонимизирует IPv4-адрес (32 раунда по 1 биту с сохранением префиксов, стандарт Fan et al.).
     pub fn anonymize_v4(&self, ip: Ipv4Addr) -> Result<Ipv4Addr, CryptoError> {
         let orig = u32::from(ip);
+        if let Ok(guard) = self.cache_v4.lock()
+            && let Some(&cached) = guard.get(&orig)
+        {
+            return Ok(Ipv4Addr::from(cached));
+        }
+
         let pad_first = u32::from_be_bytes([
             self.pad_v4[0],
             self.pad_v4[1],
@@ -125,6 +141,13 @@ impl CryptoPan {
             result |= out_bit << (31 - bit_pos);
         }
 
+        if let Ok(mut guard) = self.cache_v4.lock() {
+            if guard.len() >= CRYPTOPAN_CACHE_CAPACITY {
+                guard.clear();
+            }
+            guard.insert(orig, result);
+        }
+
         Ok(Ipv4Addr::from(result))
     }
 
@@ -136,6 +159,12 @@ impl CryptoPan {
         }
 
         let orig = u128::from(ip);
+        if let Ok(guard) = self.cache_v6.lock()
+            && let Some(&cached) = guard.get(&orig)
+        {
+            return Ok(Ipv6Addr::from(cached));
+        }
+
         let pad_u128 = u128::from_be_bytes(*self.pad_v6);
         let mut result: u128 = 0;
 
@@ -156,6 +185,13 @@ impl CryptoPan {
             let orig_bit = (orig >> (127 - bit_pos)) & 1;
             let out_bit = orig_bit ^ f_bit;
             result |= out_bit << (127 - bit_pos);
+        }
+
+        if let Ok(mut guard) = self.cache_v6.lock() {
+            if guard.len() >= CRYPTOPAN_CACHE_CAPACITY {
+                guard.clear();
+            }
+            guard.insert(orig, result);
         }
 
         Ok(Ipv6Addr::from(result))

@@ -71,6 +71,8 @@ pub struct PendingCommitBarrier {
     pub candidate_rev_id: u64,
     pub previous_confirmed_rev_id: u64,
     pub expires_at_unix_sec: u64,
+    #[serde(default)]
+    pub security_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +98,8 @@ pub struct SlotIndex {
     /// Отсортированный список от самого свежего к самому старому (`<= 4` LKG).
     pub lkg_rev_ids: Vec<u64>,
     pub history_rev_ids: Vec<u64>,
+    #[serde(default)]
+    pub security_epoch: u64,
 }
 
 /// Итог процедуры холодного восстановления при старте ОС (`Boot Fail-Closed Lockdown`).
@@ -279,6 +283,7 @@ impl RevisionStore {
         }
 
         index.active_rev_id = Some(header.rev_id);
+        index.security_epoch = index.security_epoch.max(header.security_epoch);
         if mark_as_golden || index.golden_rev_id.is_none() {
             index.golden_rev_id = Some(header.rev_id);
         }
@@ -447,7 +452,11 @@ impl RevisionStore {
         let overlay = load_overlay_verified(&self.revocations_dir(), pubkey, min_revocation_epoch)?;
 
         // Не прерываем загрузку при повреждении index.json — откатываемся к сканированию rev-*.json на диске!
-        let index_opt = self.load_index_verified(pubkey).ok();
+        // Отклоняем устаревший index.json с откатом security_epoch (если эпоха зафиксирована в индексе).
+        let index_opt = self
+            .load_index_verified(pubkey)
+            .ok()
+            .filter(|idx| idx.security_epoch == 0 || idx.security_epoch >= min_revision_epoch);
 
         let mut rolled_back_from_pending = false;
         let mut primary: Option<(String, u64)> = None;
@@ -455,7 +464,9 @@ impl RevisionStore {
 
         if fs::symlink_metadata(self.pending_barrier_path()).is_ok() {
             rolled_back_from_pending = true;
-            if let Ok(Some(barrier)) = self.load_pending_barrier_verified(pubkey) {
+            if let Ok(Some(barrier)) = self.load_pending_barrier_verified(pubkey)
+                && (barrier.security_epoch == 0 || barrier.security_epoch >= min_revision_epoch)
+            {
                 primary = Some((
                     "pending_commit_rollback".to_owned(),
                     barrier.previous_confirmed_rev_id,
@@ -797,6 +808,7 @@ mod tests {
                 candidate_rev_id: 2,
                 previous_confirmed_rev_id: 1,
                 expires_at_unix_sec: 9_999_999_999,
+                security_epoch: 5,
             },
         )?;
 

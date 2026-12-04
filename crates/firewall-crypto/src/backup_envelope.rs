@@ -377,8 +377,15 @@ pub fn verify_and_open_restore_bundle_with_policy(
     // Проверяем согласованность cluster_id между заголовком и телом core_config_json (если задан в конфиге).
     let body_cluster = payload
         .core_config_json
-        .get("cluster_id")
+        .get("cluster_shared")
+        .and_then(|cs| cs.get("cluster_id"))
         .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            payload
+                .core_config_json
+                .get("cluster_id")
+                .and_then(serde_json::Value::as_str)
+        })
         .or_else(|| {
             payload
                 .core_config_json

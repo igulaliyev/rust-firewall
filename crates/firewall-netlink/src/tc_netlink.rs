@@ -205,8 +205,12 @@ impl TcNetlinkClient {
         ifindex: i32,
         cfg: &QosInterfaceConfig,
     ) -> Result<(), NetlinkError> {
+        let default_minor = cfg
+            .sla_classes
+            .last()
+            .map_or(1u32, |c| u32::from(c.class_id).max(1));
         let seq_root = self.sock.next_seq();
-        let root_msg = encode_htb_root_qdisc_msg(ifindex, seq_root);
+        let root_msg = encode_htb_root_qdisc_msg_with_defcls(ifindex, default_minor, seq_root);
         self.sock.transact_ack(&root_msg, &[seq_root])?;
 
         for cls in &cfg.sla_classes {
@@ -309,6 +313,15 @@ pub fn encode_cake_qdisc_msg(ifindex: i32, cfg: &QosInterfaceConfig, seq: u32) -
 
 #[must_use]
 pub fn encode_htb_root_qdisc_msg(ifindex: i32, seq: u32) -> Vec<u8> {
+    encode_htb_root_qdisc_msg_with_defcls(ifindex, 1, seq)
+}
+
+#[must_use]
+pub(crate) fn encode_htb_root_qdisc_msg_with_defcls(
+    ifindex: i32,
+    defcls: u32,
+    seq: u32,
+) -> Vec<u8> {
     let mut buf = NlBuf::new();
     let m = buf.begin_nlmsg(
         RTM_NEWQDISC,
@@ -317,11 +330,11 @@ pub fn encode_htb_root_qdisc_msg(ifindex: i32, seq: u32) -> Vec<u8> {
     );
     buf.push_tcmsg(AF_UNSPEC, ifindex, 1u32 << 16, TC_H_ROOT, 0);
     buf.attr_str(TCA_KIND, "htb");
-    // struct tc_htb_glob { version=3, rate2quantum=10, defcls=1, debug=0, direct_pkts=0 }
+    // struct tc_htb_glob { version=3, rate2quantum=10, defcls, debug=0, direct_pkts=0 }
     let mut glob = [0u8; 20];
     glob[0..4].copy_from_slice(&3u32.to_ne_bytes());
     glob[4..8].copy_from_slice(&10u32.to_ne_bytes());
-    glob[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    glob[8..12].copy_from_slice(&defcls.max(1).to_ne_bytes());
     buf.nested(TCA_OPTIONS, |opt| {
         opt.attr(2, &glob); // TCA_HTB_INIT = 2
     });
@@ -409,15 +422,17 @@ pub fn encode_matchall_mirred_filter_msg(
             acts.nested(1, |act| {
                 act.attr_str(1, "mirred"); // TCA_ACT_KIND = 1
                 act.nested(2, |mopt| {
-                    // TCA_ACT_OPTIONS = 2; struct tc_mirred (28B)
+                    // TCA_ACT_OPTIONS = 2; struct tc_mirred (28B):
+                    // tc_gen { index(0..4), capab(4..8), action(8..12), refcnt(12..16), bindcnt(16..20) },
+                    // eaction(20..24), ifindex(24..28)
                     let mut parms = [0u8; 28];
-                    let tc_action: i32 = if redirect_to_ifb { 4 } else { 0 }; // TC_ACT_STOLEN=4 / TC_ACT_PIPE=3 / OK=0
+                    let tc_action: i32 = if redirect_to_ifb { 4 } else { 3 }; // TC_ACT_STOLEN=4 / TC_ACT_PIPE=3
                     let eaction: i32 = if redirect_to_ifb {
                         TCA_EGRESS_REDIR
                     } else {
                         TCA_EGRESS_MIRROR
                     };
-                    parms[4..8].copy_from_slice(&tc_action.to_ne_bytes());
+                    parms[8..12].copy_from_slice(&tc_action.to_ne_bytes());
                     parms[20..24].copy_from_slice(&eaction.to_ne_bytes());
                     parms[24..28].copy_from_slice(&dst_ifindex.to_ne_bytes());
                     mopt.attr(TCA_MIRRED_PARMS, &parms);

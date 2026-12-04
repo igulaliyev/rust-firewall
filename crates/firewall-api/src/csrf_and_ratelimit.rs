@@ -98,10 +98,11 @@ fn origin_matches_host(origin: &str, host: Option<&str>) -> bool {
     origin_authority.eq_ignore_ascii_case(expected_host)
 }
 
-/// Нормализует IP клиента в ключ rate-limiter'а: `/32` для IPv4 и `/64` для IPv6 (`AUTH-04`).
+/// Нормализует IP клиента в ключ rate-limiter'а: `/32` для IPv4 (включая IPv4-mapped `::ffff:a.b.c.d`)
+/// и `/64` для IPv6 (`AUTH-04`).
 #[must_use]
 pub fn rate_limit_bucket_prefix(ip: IpAddr) -> IpNet {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             ipnet::Ipv4Net::new(v4, 32).map_or_else(|_| IpNet::from(IpAddr::V4(v4)), IpNet::V4)
         }
@@ -155,8 +156,14 @@ impl SubnetRateLimiter {
             self.buckets
                 .retain(|_, v| now_sec.saturating_sub(v.window_start_sec) <= self.window_secs);
             while self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
-                if let Some(first_key) = self.buckets.keys().next().copied() {
-                    self.buckets.remove(&first_key);
+                // Вытесняем самый старый бакет по `window_start_sec`, а не лексикографически первый IP!
+                if let Some(oldest_key) = self
+                    .buckets
+                    .iter()
+                    .min_by_key(|(_, v)| v.window_start_sec)
+                    .map(|(k, _)| *k)
+                {
+                    self.buckets.remove(&oldest_key);
                 } else {
                     break;
                 }

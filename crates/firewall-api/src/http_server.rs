@@ -2,8 +2,10 @@
 //! SSE `/api/v1/events/stream` с мгновенным обрывом при отзыве, `DualBindListenerManager` и SPA (`ui/gateway-ui/dist`).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,13 +17,16 @@ use firewall_agent::{
 };
 use firewall_config::{
     AdminRole, FirewallConfig, RevocationOverlayV1, RevokedCidrEntry, WebAuthProfile,
+    parse_strict_json,
 };
 use firewall_crypto::{
     CryptoError, CryptoPan, HardwareSecurityModule, HybridKeyPair, ManagementClientCa,
     NV_INDEX_BACKUP_GENERATION, NV_INDEX_REVISION_EPOCH, RESTORE_SCHEMA_VERSION_V1,
-    RestoreBundleHeader, RestoreBundlePayload, SealedBlob, seal_dr_backup,
+    RestoreBundleHeader, RestoreBundlePayload, SealedBlob, generate_self_signed_tls_server_cert,
+    seal_dr_backup,
 };
 use firewall_diag::{FullPayloadCaptureGrant, HeadersOnlyPcapRing, build_sanitized_support_bundle};
+use firewall_ha::{ForcePromoteRequest, HaNodeState, HaStateMachine};
 use firewall_netlink::NftCompileEnv;
 use firewall_telemetry::{AuditRing, TelemetryMetricsSnapshot};
 use firewall_update::{BootSlotState, SlotManager};
@@ -29,10 +34,14 @@ use packet_core::{FlowDirection, PROTO_TCP, SimulatedConnState, SimulatedPacket,
 use policy_core::{RuntimeEvaluationEnv, evaluate_packet};
 use policy_ir::{CompileContext, CtRuleLabel, PolicyIr, compile_policy};
 use rustix::net::sockopt::socket_peercred;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{Mutex, Semaphore, broadcast, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
+use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 use crate::auth::{
@@ -50,6 +59,7 @@ pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const HTTP_IO_TIMEOUT_SECS: u64 = 10;
 pub const SSE_WRITE_TIMEOUT_SECS: u64 = 5;
 pub const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
+pub const MAX_CONCURRENT_SSE_CONNS: usize = 16;
 
 /// Fail-closed заглушка исполнителя датаплейна для боевого режима `ControlPlaneBackend::AgentRpc`,
 /// в котором `firewall-api` не имеет доступа ни к `privileged.sock`, ни к Netlink.
@@ -225,7 +235,7 @@ impl DualBindListenerManager {
             return;
         }
         self.stop_secondary();
-        let addr = format!("{bind_ip}:{port}");
+        let addr = SocketAddr::new(bind_ip, port).to_string();
         self.secondary_port = Some(port);
         self.secondary_task = Some(tokio::spawn(async move {
             let _ = serve_http(&addr, state).await;
@@ -457,11 +467,31 @@ struct DraftApproveReq {
 #[serde(deny_unknown_fields)]
 struct FullPayloadEnableReq {
     incident_reason: String,
+    #[serde(default)]
     fido2_step_up_verified: bool,
+    #[serde(default)]
+    step_up_assertion: Option<WebAuthnAssertionInput>,
     #[serde(default = "default_full_pcap_ttl")]
     ttl_secs: u64,
     #[serde(default = "default_full_pcap_bytes")]
     max_bytes: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HaForcePromoteReq {
+    incident_reason: String,
+    #[serde(default)]
+    fido2_step_up_verified: bool,
+    #[serde(default)]
+    step_up_assertion: Option<WebAuthnAssertionInput>,
+}
+
+#[derive(Deserialize)]
+struct HaStatusSnapshotFile {
+    state: HaNodeState,
+    #[serde(default)]
+    read_only: bool,
 }
 
 const fn default_full_pcap_ttl() -> u64 {
@@ -579,6 +609,126 @@ fn check_mtls_cn_match(mtls: Option<&PresentedMtlsIdentity>, username: &str) -> 
     }
 }
 
+fn check_strict_mtls_policy(
+    active_cfg: Option<&FirewallConfig>,
+    role: AdminRole,
+    mtls: Option<&PresentedMtlsIdentity>,
+) -> Result<(), HttpResponse> {
+    if role == AdminRole::BreakGlass {
+        return Ok(());
+    }
+    if let Some(cfg) = active_cfg
+        && cfg.cluster_shared.management_auth.web_portal.auth_profile
+            == WebAuthProfile::StrictMtlsFido2
+        && mtls.is_none()
+    {
+        return Err(HttpResponse::json(
+            403,
+            &serde_json::json!({"error": "StrictMtlsFido2 требует клиентский mTLS-сертификат"}),
+        ));
+    }
+    Ok(())
+}
+
+fn read_ha_status_file() -> Option<(HaNodeState, bool)> {
+    let path = std::env::var_os("FIREWALL_HA_STATUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/firewall/ha-status.json"));
+    let raw = fs::read(path).ok()?;
+    let parsed: HaStatusSnapshotFile = serde_json::from_slice(&raw).ok()?;
+    Some((parsed.state, parsed.read_only))
+}
+
+fn is_mutating_config_route(method_upper: &str, path: &str) -> bool {
+    if method_upper != "POST" {
+        return false;
+    }
+    matches!(
+        path,
+        "/api/v1/policy/stage"
+            | "/api/v1/policy/four-eyes/propose"
+            | "/api/v1/policy/four-eyes/approve"
+            | "/api/v1/policy/confirm"
+            | "/api/v1/policy/rollback"
+            | "/api/v1/policy/revoke"
+            | "/api/v1/drafts"
+            | "/api/v1/drafts/propose"
+            | "/api/v1/drafts/approve"
+    )
+}
+
+fn extract_rp_and_origin_from_host(req: &HttpRequest) -> Option<(String, String)> {
+    let raw_host = header_ci(&req.headers, "host")?.trim();
+    if raw_host.is_empty()
+        || raw_host.len() > 253
+        || raw_host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'/' || b == b'\\')
+    {
+        return None;
+    }
+    let rp_id = if raw_host.starts_with('[') {
+        raw_host
+            .split(']')
+            .next()
+            .map(|s| s.trim_start_matches('['))
+            .unwrap_or(raw_host)
+    } else {
+        raw_host.split(':').next().unwrap_or(raw_host)
+    };
+    if rp_id.is_empty() {
+        return None;
+    }
+    Some((rp_id.to_ascii_lowercase(), format!("https://{raw_host}")))
+}
+
+fn verify_step_up_fido2<E: DataplaneExecutor, H: HardwareSecurityModule>(
+    st: &mut ApiServerState<E, H>,
+    req: &HttpRequest,
+    username: &str,
+    active_cfg: Option<&FirewallConfig>,
+    fallback_flag: bool,
+    assertion: Option<&WebAuthnAssertionInput>,
+    now_unix: u64,
+) -> Result<(), String> {
+    let strict_profile = active_cfg.is_some_and(|c| {
+        c.cluster_shared.management_auth.web_portal.auth_profile == WebAuthProfile::StrictMtlsFido2
+    });
+    let must_crypto = st.auth.user_has_webauthn(username) || strict_profile;
+    let rp_dyn = extract_rp_and_origin_from_host(req);
+    let rp_ref = rp_dyn.as_ref().map(|(r, o)| (r.as_str(), o.as_str()));
+    if let Some(inp) = assertion {
+        st.auth
+            .verify_webauthn_step_up(username, inp, None, rp_ref, now_unix)?;
+        if let Some(p) = &st.auth_store_path {
+            let _ = st.auth.save_to_disk(p);
+        }
+        return Ok(());
+    }
+    if must_crypto {
+        return Err(
+            "требуется криптографическое подтверждение WebAuthn step_up_assertion (FIDO2)"
+                .to_owned(),
+        );
+    }
+    if !fallback_flag {
+        return Err("требуется подтверждение Step-Up FIDO2/WebAuthn".to_owned());
+    }
+    Ok(())
+}
+
+fn map_agent_draft_error(message: String) -> HttpResponse {
+    if message.contains("409 Conflict") || message.contains("Base Revision Advanced") {
+        HttpResponse::json(409, &serde_json::json!({"error": message}))
+    } else if message.contains("412 Precondition Failed") || message.contains("ETag") {
+        HttpResponse::json(412, &serde_json::json!({"error": message}))
+    } else if message.contains("403 Forbidden") || message.contains("sub_2 == sub_1") {
+        HttpResponse::json(403, &serde_json::json!({"error": message}))
+    } else {
+        HttpResponse::json(400, &serde_json::json!({"error": message}))
+    }
+}
+
 pub fn handle_http_request<E: DataplaneExecutor, H: HardwareSecurityModule>(
     st: &mut ApiServerState<E, H>,
     req: &HttpRequest,
@@ -677,7 +827,25 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
         },
     };
 
+    if let Some(cfg) = view.active_config.as_ref() {
+        st.auth.sync_from_firewall_config(cfg);
+    }
+    if let Err(resp) = check_strict_mtls_policy(view.active_config.as_ref(), sess.role, mtls) {
+        return (resp, None);
+    }
+
     let method_upper = req.method.to_ascii_uppercase();
+    if is_mutating_config_route(&method_upper, &req.path)
+        && read_ha_status_file().is_some_and(|(_, ro)| ro)
+    {
+        return (
+            HttpResponse::json(
+                409,
+                &serde_json::json!({"error": "HA Standby Read-Only: изменения заблокированы на пассивном узле"}),
+            ),
+            None,
+        );
+    }
     if let Err(resp) = check_endpoint_rbac(
         &method_upper,
         &req.path,
@@ -711,10 +879,24 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
                     None,
                 );
             };
+            if let Err(msg) = verify_step_up_fido2(
+                st,
+                req,
+                &sess.username,
+                view.active_config.as_ref(),
+                fp.fido2_step_up_verified,
+                fp.step_up_assertion.as_ref(),
+                now_unix,
+            ) {
+                return (
+                    HttpResponse::json(403, &serde_json::json!({"error": msg})),
+                    None,
+                );
+            }
             match st.pcap_ring.enable_full_payload_capture(
                 FullPayloadCaptureGrant {
                     incident_reason: fp.incident_reason.clone(),
-                    fido2_step_up_verified: fp.fido2_step_up_verified,
+                    fido2_step_up_verified: true,
                     authorized_by: sess.username.clone(),
                     ttl_secs: fp.ttl_secs,
                     max_bytes: fp.max_bytes,
@@ -746,6 +928,64 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
             let banner = st.pcap_ring.banner_status(now_unix);
             (HttpResponse::json(200, &banner), None)
         }
+        ("POST", "/api/v1/ha/force-promote") => {
+            let Ok(fp) = serde_json::from_slice::<HaForcePromoteReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            if let Err(msg) = verify_step_up_fido2(
+                st,
+                req,
+                &sess.username,
+                view.active_config.as_ref(),
+                fp.fido2_step_up_verified,
+                fp.step_up_assertion.as_ref(),
+                now_unix,
+            ) {
+                return (
+                    HttpResponse::json(403, &serde_json::json!({"error": msg})),
+                    None,
+                );
+            }
+            let node_id = view
+                .active_config
+                .as_ref()
+                .map_or_else(|| "fw-node".to_owned(), |c| c.node_local.node_id.clone());
+            let mut sm = HaStateMachine::new(node_id, false, 3);
+            match sm.emergency_force_promote(&ForcePromoteRequest {
+                actor: sess.username.clone(),
+                role: sess.role,
+                fido2_step_up_verified: true,
+                incident_reason: fp.incident_reason.clone(),
+            }) {
+                Ok(action) => {
+                    let _ = st.audit.append_event(
+                        now_unix.saturating_mul(1000),
+                        0,
+                        "ha_emergency_force_promote",
+                        &sess.username,
+                        &serde_json::json!({ "incident_reason": fp.incident_reason }),
+                    );
+                    (
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "promoted": true,
+                                "state": sm.state,
+                                "action": action,
+                            }),
+                        ),
+                        None,
+                    )
+                }
+                Err(msg) => (
+                    HttpResponse::json(403, &serde_json::json!({"error": msg})),
+                    None,
+                ),
+            }
+        }
         ("GET", "/api/v1/drafts") => match &st.backend {
             ControlPlaneBackend::InProcess { orchestrator, .. } => (
                 HttpResponse::json(
@@ -758,26 +998,37 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
                 ),
                 None,
             ),
-            ControlPlaneBackend::AgentRpc { .. } => (
-                HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "drafts": [],
-                        "proposals": [],
-                        "active_rev_id": view.active_rev_id.unwrap_or(0),
-                    }),
-                ),
-                None,
-            ),
+            ControlPlaneBackend::AgentRpc { agent_sock } => {
+                match send_agent_rpc_blocking(agent_sock, &AgentRequest::ListDrafts) {
+                    Ok(AgentResponse::Ok {
+                        drafts, proposals, ..
+                    }) => (
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "drafts": drafts.unwrap_or_default(),
+                                "proposals": proposals.unwrap_or_default(),
+                                "active_rev_id": view.active_rev_id.unwrap_or(0),
+                            }),
+                        ),
+                        None,
+                    ),
+                    Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                    Err(e) => (
+                        HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                }
+            }
         },
         ("POST", "/api/v1/drafts") => {
-            let Ok(dreq) = serde_json::from_slice::<DraftUpsertReq>(&req.body) else {
+            let Ok(dreq) = parse_strict_json::<DraftUpsertReq>(&req.body) else {
                 return (
                     HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
                     None,
                 );
             };
-            let if_match = req.headers.get("if-match").map(String::as_str);
+            let if_match = header_ci(&req.headers, "if-match");
             let cur_rev = view.active_rev_id.unwrap_or(0);
             match &mut st.backend {
                 ControlPlaneBackend::InProcess { orchestrator, .. } => match orchestrator
@@ -816,13 +1067,38 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
                         None,
                     ),
                 },
-                ControlPlaneBackend::AgentRpc { .. } => (
-                    HttpResponse::json(
-                        501,
-                        &serde_json::json!({"error": "draft rpc unavailable in offline mock"}),
-                    ),
-                    None,
-                ),
+                ControlPlaneBackend::AgentRpc { agent_sock } => {
+                    let rpc = AgentRequest::UpsertDraft {
+                        draft_id: dreq.draft_id,
+                        name: dreq.name,
+                        author: sess.username.clone(),
+                        base_rev_id: dreq.base_rev_id,
+                        if_match_etag: if_match.map(str::to_owned),
+                        config: Box::new(dreq.config),
+                    };
+                    match send_agent_rpc_blocking(agent_sock, &rpc) {
+                        Ok(AgentResponse::Ok {
+                            drafts: Some(mut list),
+                            ..
+                        }) if !list.is_empty() => {
+                            let summary = list.remove(0);
+                            let mut resp = HttpResponse::json(200, &summary);
+                            resp.extra_headers.push(("ETag".to_owned(), summary.etag));
+                            (resp, None)
+                        }
+                        Ok(AgentResponse::Error { message }) => {
+                            (map_agent_draft_error(message), None)
+                        }
+                        Ok(_) => (
+                            HttpResponse::json(500, &serde_json::json!({"error": "missing draft"})),
+                            None,
+                        ),
+                        Err(e) => (
+                            HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                            None,
+                        ),
+                    }
+                }
             }
         }
         ("POST", "/api/v1/drafts/diff") => {
@@ -854,13 +1130,26 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
                         None,
                     ),
                 },
-                ControlPlaneBackend::AgentRpc { .. } => (
-                    HttpResponse::json(
-                        501,
-                        &serde_json::json!({"error": "draft diff unavailable"}),
+                ControlPlaneBackend::AgentRpc { agent_sock } => match send_agent_rpc_blocking(
+                    agent_sock,
+                    &AgentRequest::DiffDraft {
+                        draft_id: dreq.draft_id,
+                    },
+                ) {
+                    Ok(AgentResponse::Ok {
+                        diff_report: Some(rep),
+                        ..
+                    }) => (HttpResponse::json(200, &*rep), None),
+                    Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                    Ok(_) => (
+                        HttpResponse::json(500, &serde_json::json!({"error": "missing diff"})),
+                        None,
                     ),
-                    None,
-                ),
+                    Err(e) => (
+                        HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                },
             }
         }
         ("POST", "/api/v1/drafts/propose") => {
@@ -894,13 +1183,28 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
                         None,
                     ),
                 },
-                ControlPlaneBackend::AgentRpc { .. } => (
-                    HttpResponse::json(
-                        501,
-                        &serde_json::json!({"error": "draft propose unavailable"}),
+                ControlPlaneBackend::AgentRpc { agent_sock } => match send_agent_rpc_blocking(
+                    agent_sock,
+                    &AgentRequest::ProposeDraft {
+                        draft_id: dreq.draft_id,
+                        proposer: sess.username.clone(),
+                        confirm_ttl_secs: dreq.confirm_ttl_secs,
+                    },
+                ) {
+                    Ok(AgentResponse::Ok {
+                        proposal: Some(prop),
+                        ..
+                    }) => (HttpResponse::json(200, &*prop), None),
+                    Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                    Ok(_) => (
+                        HttpResponse::json(500, &serde_json::json!({"error": "missing proposal"})),
+                        None,
                     ),
-                    None,
-                ),
+                    Err(e) => (
+                        HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                },
             }
         }
         ("POST", "/api/v1/drafts/approve") => {
@@ -964,13 +1268,32 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
                         None,
                     ),
                 },
-                ControlPlaneBackend::AgentRpc { .. } => (
-                    HttpResponse::json(
-                        501,
-                        &serde_json::json!({"error": "draft approve unavailable"}),
+                ControlPlaneBackend::AgentRpc { agent_sock } => match send_agent_rpc_blocking(
+                    agent_sock,
+                    &AgentRequest::ApproveDraft {
+                        proposal_id: areq.proposal_id,
+                        approver: sess.username.clone(),
+                        action_hash_hex: areq.action_hash_hex,
+                        admin_source_ip: Some(client_ip),
+                    },
+                ) {
+                    Ok(AgentResponse::Ok {
+                        commit_outcome: Some(outcome),
+                        ..
+                    }) => (
+                        HttpResponse::json(200, &*outcome),
+                        outcome.dual_bind_web_ports.first().copied(),
                     ),
-                    None,
-                ),
+                    Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                    Ok(_) => (
+                        HttpResponse::json(500, &serde_json::json!({"error": "missing outcome"})),
+                        None,
+                    ),
+                    Err(e) => (
+                        HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                },
             }
         }
         ("POST", "/api/v1/policy/simulate") => {
@@ -1038,7 +1361,7 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
                     None,
                 );
             }
-            let Ok(stage) = serde_json::from_slice::<StageReq>(&req.body) else {
+            let Ok(stage) = parse_strict_json::<StageReq>(&req.body) else {
                 return (
                     HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
                     None,
@@ -1105,7 +1428,7 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
             }
         }
         ("POST", "/api/v1/policy/four-eyes/propose") => {
-            let Ok(prop_req) = serde_json::from_slice::<FourEyesProposeReq>(&req.body) else {
+            let Ok(prop_req) = parse_strict_json::<FourEyesProposeReq>(&req.body) else {
                 return (
                     HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
                     None,
@@ -1589,24 +1912,206 @@ async fn handle_http_request_async<
                 None,
             );
         }
-        let active_cfg = if req.path == "/api/v1/auth/login" {
-            fetch_snapshot_async(&agent_sock)
+        // Выносим ресурсоёмкий PBKDF2 (210_000 итераций) в spawn_blocking без удержания `state.lock()`!
+        if req.path == "/api/v1/auth/bootstrap" {
+            {
+                let guard = state.lock().await;
+                if guard.rate_limiter.is_blocked(client_ip, now_unix) {
+                    return (
+                        HttpResponse::json(
+                            429,
+                            &serde_json::json!({"error": "rate limit exceeded for source subnet"}),
+                        ),
+                        None,
+                    );
+                }
+            }
+            let Ok(body) = serde_json::from_slice::<BootstrapReq>(&req.body) else {
+                let mut guard = state.lock().await;
+                guard.rate_limiter.record_failure(client_ip, now_unix);
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            {
+                let mut guard = state.lock().await;
+                if guard.auth.verify_bootstrap_token_only(&body.token).is_err() {
+                    guard.rate_limiter.record_failure(client_ip, now_unix);
+                    return (
+                        HttpResponse::json(
+                            403,
+                            &serde_json::json!({"error": "bootstrap rejected"}),
+                        ),
+                        None,
+                    );
+                }
+            }
+            let pass_owned = body.new_password.clone();
+            let derived =
+                tokio::task::spawn_blocking(move || AuthManager::derive_password_hash(&pass_owned))
+                    .await;
+            let Ok(Ok((salt, hash))) = derived else {
+                let mut guard = state.lock().await;
+                guard.rate_limiter.record_failure(client_ip, now_unix);
+                return (
+                    HttpResponse::json(403, &serde_json::json!({"error": "bootstrap rejected"})),
+                    None,
+                );
+            };
+            let mut guard = state.lock().await;
+            let token_path = guard.bootstrap_token_file.clone();
+            match guard.auth.complete_bootstrap_prehashed(
+                &body.token,
+                salt,
+                hash,
+                token_path.as_deref(),
+            ) {
+                Ok(totp_b32) => {
+                    if let Some(p) = &guard.auth_store_path
+                        && let Err(e) = guard.auth.save_to_disk(p)
+                    {
+                        return (
+                            HttpResponse::json(
+                                500,
+                                &serde_json::json!({"error": format!("failed to persist auth store: {e}")}),
+                            ),
+                            None,
+                        );
+                    }
+                    guard.rate_limiter.clear_bucket(client_ip);
+                    let _ = guard.audit.append_event(
+                        now_unix.saturating_mul(1000),
+                        0,
+                        "oobe_bootstrap",
+                        "admin",
+                        &serde_json::json!({"status": "completed"}),
+                    );
+                    let otpauth_uri = format!(
+                        "otpauth://totp/RustFirewall:admin?secret={totp_b32}&issuer=RustFirewall&algorithm=SHA256&digits=6&period=30"
+                    );
+                    return (
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "totp_secret_base32": totp_b32,
+                                "otpauth_uri": otpauth_uri,
+                            }),
+                        ),
+                        None,
+                    );
+                }
+                Err(_) => {
+                    guard.rate_limiter.record_failure(client_ip, now_unix);
+                    return (
+                        HttpResponse::json(
+                            403,
+                            &serde_json::json!({"error": "bootstrap rejected"}),
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+        if req.path == "/api/v1/auth/login" {
+            let active_cfg = fetch_snapshot_async(&agent_sock)
                 .await
                 .ok()
-                .and_then(|s| s.active_config)
-        } else {
-            None
-        };
+                .and_then(|s| s.active_config);
+            let Ok(body) = serde_json::from_slice::<LoginReq>(&req.body) else {
+                let mut guard = state.lock().await;
+                guard.rate_limiter.record_failure(client_ip, now_unix);
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let (salt, expected_hash, account_exists) = {
+                let mut guard = state.lock().await;
+                if guard.rate_limiter.is_blocked(client_ip, now_unix) {
+                    return (
+                        HttpResponse::json(
+                            429,
+                            &serde_json::json!({"error": "rate limit exceeded for source subnet"}),
+                        ),
+                        None,
+                    );
+                }
+                if !check_mtls_cn_match(mtls, &body.username) {
+                    guard.rate_limiter.record_failure(client_ip, now_unix);
+                    return (
+                        HttpResponse::json(
+                            401,
+                            &serde_json::json!({"error": "authentication failed"}),
+                        ),
+                        None,
+                    );
+                }
+                if password_login_blocked_after_oobe(
+                    active_cfg.as_ref(),
+                    &guard.auth,
+                    &body.username,
+                ) {
+                    return (
+                        HttpResponse::json(
+                            403,
+                            &serde_json::json!({"error": "password login disabled after FIDO2 enrollment under StrictMtlsFido2"}),
+                        ),
+                        None,
+                    );
+                }
+                guard.auth.prepare_pbkdf2_verify(&body.username)
+            };
+            let pass_owned = body.password.clone();
+            let pbkdf_ok = tokio::task::spawn_blocking(move || {
+                AuthManager::verify_pbkdf2_raw(&salt, &expected_hash, &pass_owned)
+            })
+            .await
+            .unwrap_or(false)
+                && account_exists;
+
+            let mut guard = state.lock().await;
+            let presented_x5t = mtls.map(|m| m.x5t_s256.clone());
+            match guard.auth.finish_login_mfa_preverified(
+                &body.username,
+                pbkdf_ok,
+                &body.totp_code,
+                presented_x5t,
+                now_unix,
+            ) {
+                Ok(sess) => {
+                    guard.rate_limiter.clear_bucket(client_ip);
+                    if let Some(p) = &guard.auth_store_path {
+                        let _ = guard.auth.save_to_disk(p);
+                    }
+                    let mut resp = HttpResponse::json(
+                        200,
+                        &serde_json::json!({"csrf_token": sess.csrf_token, "username": sess.username}),
+                    );
+                    resp.extra_headers.push((
+                        "Set-Cookie".to_owned(),
+                        format!(
+                            "__Host-session={}; HttpOnly; Secure; SameSite=Strict; Path=/",
+                            sess.session_id
+                        ),
+                    ));
+                    return (resp, None);
+                }
+                Err(_) => {
+                    guard.rate_limiter.record_failure(client_ip, now_unix);
+                    return (
+                        HttpResponse::json(
+                            401,
+                            &serde_json::json!({"error": "authentication failed"}),
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
         let mut guard = state.lock().await;
         return (
-            handle_preauth_post(
-                &mut guard,
-                req,
-                client_ip,
-                mtls,
-                active_cfg.as_ref(),
-                now_unix,
-            ),
+            handle_preauth_post(&mut guard, req, client_ip, mtls, None, now_unix),
             None,
         );
     }
@@ -1634,7 +2139,26 @@ async fn handle_http_request_async<
         }
     };
 
+    if let Some(cfg) = view.active_config.as_ref() {
+        let mut guard = state.lock().await;
+        guard.auth.sync_from_firewall_config(cfg);
+    }
+    if let Err(resp) = check_strict_mtls_policy(view.active_config.as_ref(), sess.role, mtls) {
+        return (resp, None);
+    }
+
     let method_upper = req.method.to_ascii_uppercase();
+    if is_mutating_config_route(&method_upper, &req.path)
+        && read_ha_status_file().is_some_and(|(_, ro)| ro)
+    {
+        return (
+            HttpResponse::json(
+                409,
+                &serde_json::json!({"error": "HA Standby Read-Only: изменения заблокированы на пассивном узле"}),
+            ),
+            None,
+        );
+    }
     if let Err(resp) = check_endpoint_rbac(
         &method_upper,
         &req.path,
@@ -1666,6 +2190,285 @@ async fn handle_http_request_async<
         ("GET", "/api/v1/diag/bundle") => {
             let mut guard = state.lock().await;
             (build_diag_response(&mut guard, &view, now_unix), None)
+        }
+        ("GET", "/api/v1/diag/pcap/banner") => {
+            let mut guard = state.lock().await;
+            let banner = guard.pcap_ring.banner_status(now_unix);
+            (HttpResponse::json(200, &banner), None)
+        }
+        ("POST", "/api/v1/diag/pcap/full-payload") => {
+            let Ok(fp) = serde_json::from_slice::<FullPayloadEnableReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let mut guard = state.lock().await;
+            if let Err(msg) = verify_step_up_fido2(
+                &mut guard,
+                req,
+                &sess.username,
+                view.active_config.as_ref(),
+                fp.fido2_step_up_verified,
+                fp.step_up_assertion.as_ref(),
+                now_unix,
+            ) {
+                return (
+                    HttpResponse::json(403, &serde_json::json!({"error": msg})),
+                    None,
+                );
+            }
+            match guard.pcap_ring.enable_full_payload_capture(
+                FullPayloadCaptureGrant {
+                    incident_reason: fp.incident_reason.clone(),
+                    fido2_step_up_verified: true,
+                    authorized_by: sess.username.clone(),
+                    ttl_secs: fp.ttl_secs,
+                    max_bytes: fp.max_bytes,
+                },
+                now_unix,
+            ) {
+                Ok(banner) => {
+                    let _ = guard.audit.append_event(
+                        now_unix.saturating_mul(1000),
+                        0,
+                        "diag_full_payload_pcap_enabled",
+                        &sess.username,
+                        &serde_json::json!({
+                            "incident_reason": fp.incident_reason,
+                            "expires_at_unix": banner.expires_at_unix,
+                            "max_bytes": banner.max_bytes,
+                        }),
+                    );
+                    (HttpResponse::json(200, &banner), None)
+                }
+                Err(msg) => (
+                    HttpResponse::json(403, &serde_json::json!({"error": msg})),
+                    None,
+                ),
+            }
+        }
+        ("DELETE", "/api/v1/diag/pcap/full-payload") => {
+            let mut guard = state.lock().await;
+            guard.pcap_ring.disable_full_payload_capture();
+            let banner = guard.pcap_ring.banner_status(now_unix);
+            (HttpResponse::json(200, &banner), None)
+        }
+        ("POST", "/api/v1/ha/force-promote") => {
+            let Ok(fp) = serde_json::from_slice::<HaForcePromoteReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let mut guard = state.lock().await;
+            if let Err(msg) = verify_step_up_fido2(
+                &mut guard,
+                req,
+                &sess.username,
+                view.active_config.as_ref(),
+                fp.fido2_step_up_verified,
+                fp.step_up_assertion.as_ref(),
+                now_unix,
+            ) {
+                return (
+                    HttpResponse::json(403, &serde_json::json!({"error": msg})),
+                    None,
+                );
+            }
+            let node_id = view
+                .active_config
+                .as_ref()
+                .map_or_else(|| "fw-node".to_owned(), |c| c.node_local.node_id.clone());
+            let mut sm = HaStateMachine::new(node_id, false, 3);
+            match sm.emergency_force_promote(&ForcePromoteRequest {
+                actor: sess.username.clone(),
+                role: sess.role,
+                fido2_step_up_verified: true,
+                incident_reason: fp.incident_reason.clone(),
+            }) {
+                Ok(action) => {
+                    let _ = guard.audit.append_event(
+                        now_unix.saturating_mul(1000),
+                        0,
+                        "ha_emergency_force_promote",
+                        &sess.username,
+                        &serde_json::json!({ "incident_reason": fp.incident_reason }),
+                    );
+                    (
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "promoted": true,
+                                "state": sm.state,
+                                "action": action,
+                            }),
+                        ),
+                        None,
+                    )
+                }
+                Err(msg) => (
+                    HttpResponse::json(403, &serde_json::json!({"error": msg})),
+                    None,
+                ),
+            }
+        }
+        ("GET", "/api/v1/drafts") => {
+            match send_agent_rpc_async(&agent_sock, &AgentRequest::ListDrafts).await {
+                Ok(AgentResponse::Ok {
+                    drafts, proposals, ..
+                }) => (
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "drafts": drafts.unwrap_or_default(),
+                            "proposals": proposals.unwrap_or_default(),
+                            "active_rev_id": view.active_rev_id.unwrap_or(0),
+                        }),
+                    ),
+                    None,
+                ),
+                Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                Err(e) => (
+                    HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                    None,
+                ),
+            }
+        }
+        ("POST", "/api/v1/drafts") => {
+            let Ok(dreq) = parse_strict_json::<DraftUpsertReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let if_match = header_ci(&req.headers, "if-match").map(str::to_owned);
+            let rpc = AgentRequest::UpsertDraft {
+                draft_id: dreq.draft_id,
+                name: dreq.name,
+                author: sess.username.clone(),
+                base_rev_id: dreq.base_rev_id,
+                if_match_etag: if_match,
+                config: Box::new(dreq.config),
+            };
+            match send_agent_rpc_async(&agent_sock, &rpc).await {
+                Ok(AgentResponse::Ok {
+                    drafts: Some(mut list),
+                    ..
+                }) if !list.is_empty() => {
+                    let summary = list.remove(0);
+                    let mut resp = HttpResponse::json(200, &summary);
+                    resp.extra_headers.push(("ETag".to_owned(), summary.etag));
+                    (resp, None)
+                }
+                Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                Ok(_) => (
+                    HttpResponse::json(500, &serde_json::json!({"error": "missing draft"})),
+                    None,
+                ),
+                Err(e) => (
+                    HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                    None,
+                ),
+            }
+        }
+        ("POST", "/api/v1/drafts/diff") => {
+            let Ok(dreq) = serde_json::from_slice::<DraftIdReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            match send_agent_rpc_async(
+                &agent_sock,
+                &AgentRequest::DiffDraft {
+                    draft_id: dreq.draft_id,
+                },
+            )
+            .await
+            {
+                Ok(AgentResponse::Ok {
+                    diff_report: Some(rep),
+                    ..
+                }) => (HttpResponse::json(200, &*rep), None),
+                Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                Ok(_) => (
+                    HttpResponse::json(500, &serde_json::json!({"error": "missing diff"})),
+                    None,
+                ),
+                Err(e) => (
+                    HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                    None,
+                ),
+            }
+        }
+        ("POST", "/api/v1/drafts/propose") => {
+            let Ok(dreq) = serde_json::from_slice::<DraftIdReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            match send_agent_rpc_async(
+                &agent_sock,
+                &AgentRequest::ProposeDraft {
+                    draft_id: dreq.draft_id,
+                    proposer: sess.username.clone(),
+                    confirm_ttl_secs: dreq.confirm_ttl_secs,
+                },
+            )
+            .await
+            {
+                Ok(AgentResponse::Ok {
+                    proposal: Some(prop),
+                    ..
+                }) => (HttpResponse::json(200, &*prop), None),
+                Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                Ok(_) => (
+                    HttpResponse::json(500, &serde_json::json!({"error": "missing proposal"})),
+                    None,
+                ),
+                Err(e) => (
+                    HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                    None,
+                ),
+            }
+        }
+        ("POST", "/api/v1/drafts/approve") => {
+            let Ok(areq) = serde_json::from_slice::<DraftApproveReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            match send_agent_rpc_async(
+                &agent_sock,
+                &AgentRequest::ApproveDraft {
+                    proposal_id: areq.proposal_id,
+                    approver: sess.username.clone(),
+                    action_hash_hex: areq.action_hash_hex,
+                    admin_source_ip: Some(client_ip),
+                },
+            )
+            .await
+            {
+                Ok(AgentResponse::Ok {
+                    commit_outcome: Some(outcome),
+                    ..
+                }) => (
+                    HttpResponse::json(200, &*outcome),
+                    outcome.dual_bind_web_ports.first().copied(),
+                ),
+                Ok(AgentResponse::Error { message }) => (map_agent_draft_error(message), None),
+                Ok(_) => (
+                    HttpResponse::json(500, &serde_json::json!({"error": "missing outcome"})),
+                    None,
+                ),
+                Err(e) => (
+                    HttpResponse::json(503, &serde_json::json!({"error": e.to_string()})),
+                    None,
+                ),
+            }
         }
         ("POST", "/api/v1/policy/simulate") => {
             let Ok(sim) = serde_json::from_slice::<SimulateReq>(&req.body) else {
@@ -1712,7 +2515,7 @@ async fn handle_http_request_async<
                     );
                 }
             }
-            let Ok(stage) = serde_json::from_slice::<StageReq>(&req.body) else {
+            let Ok(stage) = parse_strict_json::<StageReq>(&req.body) else {
                 return (
                     HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
                     None,
@@ -1766,7 +2569,7 @@ async fn handle_http_request_async<
             }
         }
         ("POST", "/api/v1/policy/four-eyes/propose") => {
-            let Ok(prop_req) = serde_json::from_slice::<FourEyesProposeReq>(&req.body) else {
+            let Ok(prop_req) = parse_strict_json::<FourEyesProposeReq>(&req.body) else {
                 return (
                     HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
                     None,
@@ -2105,7 +2908,16 @@ fn handle_preauth_post<E: DataplaneExecutor, H: HardwareSecurityModule>(
                         "admin",
                         &serde_json::json!({"status": "completed"}),
                     );
-                    HttpResponse::json(200, &serde_json::json!({"totp_secret_base32": totp_b32}))
+                    let otpauth_uri = format!(
+                        "otpauth://totp/RustFirewall:admin?secret={totp_b32}&issuer=RustFirewall&algorithm=SHA256&digits=6&period=30"
+                    );
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "totp_secret_base32": totp_b32,
+                            "otpauth_uri": otpauth_uri,
+                        }),
+                    )
                 }
                 Err(_) => {
                     st.rate_limiter.record_failure(client_ip, now_unix);
@@ -2183,6 +2995,8 @@ fn handle_preauth_post<E: DataplaneExecutor, H: HardwareSecurityModule>(
                 st.rate_limiter.record_failure(client_ip, now_unix);
                 return HttpResponse::json(400, &serde_json::json!({"error": "empty username"}));
             }
+            let dyn_rp_id = extract_rp_and_origin_from_host(req)
+                .map_or_else(|| st.auth.webauthn_policy.rp_id.clone(), |(r, _)| r);
             match st
                 .auth
                 .issue_webauthn_challenge(&body.username, body.action_digest_hex, now_unix)
@@ -2191,7 +3005,7 @@ fn handle_preauth_post<E: DataplaneExecutor, H: HardwareSecurityModule>(
                     200,
                     &serde_json::json!({
                         "challenge": challenge,
-                        "rp_id": st.auth.webauthn_policy.rp_id,
+                        "rp_id": dyn_rp_id,
                         "timeout_ms": 120_000,
                     }),
                 ),
@@ -2216,9 +3030,12 @@ fn handle_preauth_post<E: DataplaneExecutor, H: HardwareSecurityModule>(
                     &serde_json::json!({"error": "authentication failed"}),
                 );
             }
-            match st.auth.verify_webauthn_assertion(
+            let rp_dyn = extract_rp_and_origin_from_host(req);
+            let rp_ref = rp_dyn.as_ref().map(|(r, o)| (r.as_str(), o.as_str()));
+            match st.auth.verify_webauthn_assertion_with_rp(
                 &body,
                 None,
+                rp_ref,
                 presented_x5t.map(str::to_owned),
                 now_unix,
             ) {
@@ -2368,7 +3185,9 @@ fn check_endpoint_rbac(
         ("POST", "/api/v1/policy/confirm") | ("POST", "/api/v1/policy/rollback") => {
             Some(Permission::ConfirmRollback)
         }
-        ("POST", "/api/v1/policy/revoke") => Some(Permission::EmergencyRevoke),
+        ("POST", "/api/v1/policy/revoke") | ("POST", "/api/v1/ha/force-promote") => {
+            Some(Permission::EmergencyRevoke)
+        }
         ("POST", "/api/v1/backup/export") => Some(Permission::BackupExport),
         ("POST", "/api/v1/auth/webauthn/register") => Some(Permission::ManageAuth),
         _ => None,
@@ -2413,6 +3232,7 @@ fn build_status_response<E: DataplaneExecutor, H: HardwareSecurityModule>(
         |c| c.node_local.node_id.clone(),
     );
     let slot_state: BootSlotState = st.slot_manager.load().unwrap_or_default();
+    let ha_state = read_ha_status_file().map_or(HaNodeState::Active, |(s, _)| s);
     HttpResponse::json(
         200,
         &serde_json::json!({
@@ -2423,6 +3243,7 @@ fn build_status_response<E: DataplaneExecutor, H: HardwareSecurityModule>(
             "pending_ttl_sec": pending_ttl,
             "node_id": node_id,
             "slot_state": slot_state,
+            "ha_state": ha_state,
         }),
     )
 }
@@ -2559,8 +3380,166 @@ fn extract_session_cookie(headers: &BTreeMap<String, String>) -> Option<String> 
     None
 }
 
+/// Загружает DER-сертификат и PKCS#8 ключ сервера TLS 1.3 с диска либо генерирует самоподписанный ECDSA P-256
+/// при первом запуске (сохраняя ключ строго `0o600`, без симлинков).
+pub fn load_or_generate_tls_identity(
+    cert_path: &Path,
+    key_path: &Path,
+    now_unix: u64,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), std::io::Error> {
+    if cert_path.exists() && key_path.exists() {
+        for p in [cert_path, key_path] {
+            if fs::symlink_metadata(p)?.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("запрещено чтение TLS-файла по симлинку {}", p.display()),
+                ));
+            }
+        }
+        let cert = fs::read(cert_path)?;
+        let key = Zeroizing::new(fs::read(key_path)?);
+        if !cert.is_empty() && !key.is_empty() {
+            return Ok((cert, key));
+        }
+    }
+    let (cert_der, key_der) = generate_self_signed_tls_server_cert(
+        "firewall.local",
+        &["firewall.local", "localhost"],
+        now_unix,
+        365 * 86_400,
+    )
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    for (path, data, mode) in [
+        (cert_path, cert_der.as_slice(), 0o644u32),
+        (key_path, key_der.as_slice(), 0o600u32),
+    ] {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "запрещена запись TLS-файла поверх симлинка {}",
+                    path.display()
+                ),
+            ));
+        }
+        let tmp = path.with_extension("tmp");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, path)?;
+    }
+    Ok((cert_der, key_der))
+}
+
+/// Создаёт `tokio_rustls::TlsAcceptor` строго с TLS 1.3 (`aws_lc_rs`) и опциональной mTLS-проверкой клиентских сертификатов.
+pub fn build_api_tls_acceptor(
+    cert_der: Vec<u8>,
+    key_pkcs8_der: &[u8],
+    client_ca_der: Option<&[u8]>,
+) -> Result<TlsAcceptor, std::io::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8_der.to_vec()));
+    let certs = vec![CertificateDer::from(cert_der)];
+
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| std::io::Error::other(format!("rustls TLS 1.3 versions: {e}")))?;
+
+    let server_cfg = if let Some(ca_der) = client_ca_der.filter(|d| !d.is_empty()) {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_der.to_vec()))
+            .map_err(|e| std::io::Error::other(format!("rustls client CA root: {e}")))?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| std::io::Error::other(format!("rustls client verifier: {e}")))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| std::io::Error::other(format!("rustls single cert: {e}")))?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| std::io::Error::other(format!("rustls single cert: {e}")))?
+    };
+
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+/// Запускает нативный TLS 1.3 / mTLS сервер управления поверх уже связанного `TcpListener`
+/// с раздельными семафорами для HTTP (`128`) и SSE (`16`).
+pub async fn serve_tls_with_listener<
+    E: DataplaneExecutor + Send + 'static,
+    H: HardwareSecurityModule + Send + 'static,
+>(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    state: Arc<Mutex<ApiServerState<E, H>>>,
+) -> Result<(), std::io::Error> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+    let sse_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_CONNS));
+    loop {
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        let (tcp_stream, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(_) => {
+                drop(permit);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+        };
+        let acc = acceptor.clone();
+        let st_clone = Arc::clone(&state);
+        let sse_clone = Arc::clone(&sse_sem);
+        tokio::spawn(async move {
+            let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                Duration::from_secs(HTTP_IO_TIMEOUT_SECS),
+                acc.accept(tcp_stream),
+            )
+            .await
+            else {
+                return;
+            };
+            let tls_peer_cert_der = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|c| c.as_ref().to_vec());
+            let _ = handle_connection_ext(
+                tls_stream,
+                peer.ip(),
+                false,
+                tls_peer_cert_der,
+                Some(permit),
+                sse_clone,
+                st_clone,
+            )
+            .await;
+        });
+    }
+    Ok(())
+}
+
 /// Запускает асинхронный HTTP/1.1 сервер управления поверх уже связанного `TcpListener`
-/// с лимитом 128 соединений, таймаутом 10 с, устойчивостью к временным ошибкам `accept()` и SSE.
+/// с лимитом 128 соединений, отдельным пулом SSE (16), таймаутом 10 с и устойчивостью к `accept()`.
 pub async fn serve_http_with_listener<
     E: DataplaneExecutor + Send + 'static,
     H: HardwareSecurityModule + Send + 'static,
@@ -2569,6 +3548,7 @@ pub async fn serve_http_with_listener<
     state: Arc<Mutex<ApiServerState<E, H>>>,
 ) -> Result<(), std::io::Error> {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+    let sse_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_CONNS));
     loop {
         let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
             break;
@@ -2582,9 +3562,18 @@ pub async fn serve_http_with_listener<
             }
         };
         let st_clone = Arc::clone(&state);
+        let sse_clone = Arc::clone(&sse_sem);
         tokio::spawn(async move {
-            let _permit = permit;
-            let _ = handle_connection(stream, peer.ip(), false, st_clone).await;
+            let _ = handle_connection_ext(
+                stream,
+                peer.ip(),
+                false,
+                None,
+                Some(permit),
+                sse_clone,
+                st_clone,
+            )
+            .await;
         });
     }
     Ok(())
@@ -2636,6 +3625,7 @@ pub async fn serve_mtls_uds_with_listener<
     state: Arc<Mutex<ApiServerState<E, H>>>,
 ) -> Result<(), std::io::Error> {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+    let sse_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_CONNS));
     let uids = Arc::new(allowed_uids);
 
     loop {
@@ -2657,10 +3647,18 @@ pub async fn serve_mtls_uds_with_listener<
             continue;
         }
         let st_clone = Arc::clone(&state);
+        let sse_clone = Arc::clone(&sse_sem);
         tokio::spawn(async move {
-            let _permit = permit;
-            let _ =
-                handle_connection(stream, IpAddr::V4(Ipv4Addr::LOCALHOST), true, st_clone).await;
+            let _ = handle_connection_ext(
+                stream,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                true,
+                None,
+                Some(permit),
+                sse_clone,
+                st_clone,
+            )
+            .await;
         });
     }
     Ok(())
@@ -2679,7 +3677,7 @@ pub async fn serve_mtls_uds<
     serve_mtls_uds_with_listener(listener, allowed_uids, state).await
 }
 
-async fn handle_connection<
+async fn handle_connection_ext<
     S: AsyncRead + AsyncWrite + Unpin,
     E: DataplaneExecutor + Send + 'static,
     H: HardwareSecurityModule + Send + 'static,
@@ -2687,6 +3685,9 @@ async fn handle_connection<
     mut stream: S,
     peer_ip: IpAddr,
     require_mtls_cert_header: bool,
+    tls_peer_cert_der: Option<Vec<u8>>,
+    mut req_permit: Option<OwnedSemaphorePermit>,
+    sse_sem: Arc<Semaphore>,
     state: Arc<Mutex<ApiServerState<E, H>>>,
 ) -> Result<(), std::io::Error> {
     let io_timeout = Duration::from_secs(HTTP_IO_TIMEOUT_SECS);
@@ -2703,7 +3704,7 @@ async fn handle_connection<
 
     let now = current_unix_sec();
 
-    // На обычном TCP-слушателе заголовок `X-Client-Cert-Der-B64` строго запрещён (защита от подделки mTLS!)
+    // На обычном TCP/TLS-слушателе заголовок `X-Client-Cert-Der-B64` строго запрещён (защита от подделки mTLS!)
     if !require_mtls_cert_header && header_ci(&req.headers, "x-client-cert-der-b64").is_some() {
         let resp = HttpResponse::json(
             400,
@@ -2713,132 +3714,135 @@ async fn handle_connection<
         return Ok(());
     }
 
-    // Проверка mTLS сертификата клиента на доверенной UDS-границе
-    let verified_mtls: Option<PresentedMtlsIdentity> = if require_mtls_cert_header {
-        match header_ci(&req.headers, "x-client-cert-der-b64") {
-            Some(b64_cert) => {
-                let agent_sock_opt = {
-                    let guard = state.lock().await;
-                    match &guard.backend {
-                        ControlPlaneBackend::AgentRpc { agent_sock } => Some(agent_sock.clone()),
-                        ControlPlaneBackend::InProcess { .. } => None,
-                    }
-                };
-                if let Some(agent_sock) = agent_sock_opt {
-                    match send_agent_rpc_async(
-                        &agent_sock,
-                        &AgentRequest::VerifyClientCert {
-                            cert_der_b64: b64_cert.to_owned(),
-                            now_unix: now,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(AgentResponse::Ok {
-                            verified_cert: Some(vc),
-                            ..
-                        }) => Some(PresentedMtlsIdentity {
-                            common_name: Some(vc.common_name),
-                            x5t_s256: vc.x5t_s256,
-                        }),
-                        _ => {
-                            let resp = HttpResponse::json(
-                                401,
-                                &serde_json::json!({"error": "client cert verification failed"}),
-                            );
-                            let _ = tokio::time::timeout(
-                                io_timeout,
-                                stream.write_all(&resp.to_http_bytes()),
-                            )
-                            .await;
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    let der = match base64::engine::general_purpose::STANDARD
-                        .decode(b64_cert.as_bytes())
-                    {
-                        Ok(d) => d,
-                        Err(_) => {
-                            let resp = HttpResponse::json(
-                                401,
-                                &serde_json::json!({"error": "invalid client cert"}),
-                            );
-                            let _ = tokio::time::timeout(
-                                io_timeout,
-                                stream.write_all(&resp.to_http_bytes()),
-                            )
-                            .await;
-                            return Ok(());
-                        }
-                    };
-                    let guard = state.lock().await;
-                    if let ControlPlaneBackend::InProcess {
-                        client_ca: Some(ca),
-                        orchestrator,
-                        ..
-                    } = &guard.backend
-                    {
-                        match ca.verify_client_cert_der(&der, now) {
-                            Ok(v)
-                                if !orchestrator
-                                    .revocation_overlay
-                                    .is_cert_revoked(&v.x5t_s256)
-                                    && !orchestrator
-                                        .revocation_overlay
-                                        .is_subject_revoked(&v.common_name) =>
-                            {
-                                Some(PresentedMtlsIdentity {
-                                    common_name: Some(v.common_name),
-                                    x5t_s256: v.x5t_s256,
-                                })
-                            }
-                            _ => {
-                                let resp = HttpResponse::json(
-                                    401,
-                                    &serde_json::json!({"error": "client cert verification failed"}),
-                                );
-                                let _ = tokio::time::timeout(
-                                    io_timeout,
-                                    stream.write_all(&resp.to_http_bytes()),
-                                )
-                                .await;
-                                return Ok(());
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                }
+    // Определяем DER клиентского сертификата: либо из нативного TLS 1.3 handshake, либо с доверенной mTLS UDS-границы
+    let cert_b64_to_verify: Option<String> = if let Some(der) = tls_peer_cert_der {
+        Some(base64::engine::general_purpose::STANDARD.encode(der))
+    } else if require_mtls_cert_header {
+        header_ci(&req.headers, "x-client-cert-der-b64").map(str::to_owned)
+    } else {
+        None
+    };
+
+    let verified_mtls: Option<PresentedMtlsIdentity> = if let Some(b64_cert) = cert_b64_to_verify {
+        let agent_sock_opt = {
+            let guard = state.lock().await;
+            match &guard.backend {
+                ControlPlaneBackend::AgentRpc { agent_sock } => Some(agent_sock.clone()),
+                ControlPlaneBackend::InProcess { .. } => None,
             }
-            None => {
-                let require_cert = {
-                    let guard = state.lock().await;
-                    match &guard.backend {
-                        ControlPlaneBackend::AgentRpc { .. } => true,
-                        ControlPlaneBackend::InProcess { client_ca, .. } => client_ca.is_some(),
-                    }
-                };
-                if require_cert {
+        };
+        if let Some(agent_sock) = agent_sock_opt {
+            match send_agent_rpc_async(
+                &agent_sock,
+                &AgentRequest::VerifyClientCert {
+                    cert_der_b64: b64_cert,
+                    now_unix: now,
+                },
+            )
+            .await
+            {
+                Ok(AgentResponse::Ok {
+                    verified_cert: Some(vc),
+                    ..
+                }) => Some(PresentedMtlsIdentity {
+                    common_name: Some(vc.common_name),
+                    x5t_s256: vc.x5t_s256,
+                }),
+                _ => {
                     let resp = HttpResponse::json(
                         401,
-                        &serde_json::json!({"error": "mTLS client cert required"}),
+                        &serde_json::json!({"error": "client cert verification failed"}),
                     );
                     let _ =
                         tokio::time::timeout(io_timeout, stream.write_all(&resp.to_http_bytes()))
                             .await;
                     return Ok(());
                 }
+            }
+        } else {
+            let der = match base64::engine::general_purpose::STANDARD.decode(b64_cert.as_bytes()) {
+                Ok(d) => d,
+                Err(_) => {
+                    let resp = HttpResponse::json(
+                        401,
+                        &serde_json::json!({"error": "invalid client cert"}),
+                    );
+                    let _ =
+                        tokio::time::timeout(io_timeout, stream.write_all(&resp.to_http_bytes()))
+                            .await;
+                    return Ok(());
+                }
+            };
+            let guard = state.lock().await;
+            if let ControlPlaneBackend::InProcess {
+                client_ca: Some(ca),
+                orchestrator,
+                ..
+            } = &guard.backend
+            {
+                match ca.verify_client_cert_der(&der, now) {
+                    Ok(v)
+                        if !orchestrator.revocation_overlay.is_cert_revoked(&v.x5t_s256)
+                            && !orchestrator
+                                .revocation_overlay
+                                .is_subject_revoked(&v.common_name) =>
+                    {
+                        Some(PresentedMtlsIdentity {
+                            common_name: Some(v.common_name),
+                            x5t_s256: v.x5t_s256,
+                        })
+                    }
+                    _ => {
+                        let resp = HttpResponse::json(
+                            401,
+                            &serde_json::json!({"error": "client cert verification failed"}),
+                        );
+                        let _ = tokio::time::timeout(
+                            io_timeout,
+                            stream.write_all(&resp.to_http_bytes()),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            } else {
                 None
             }
         }
+    } else if require_mtls_cert_header {
+        let require_cert = {
+            let guard = state.lock().await;
+            match &guard.backend {
+                ControlPlaneBackend::AgentRpc { .. } => true,
+                ControlPlaneBackend::InProcess { client_ca, .. } => client_ca.is_some(),
+            }
+        };
+        if require_cert {
+            let resp = HttpResponse::json(
+                401,
+                &serde_json::json!({"error": "mTLS client cert required"}),
+            );
+            let _ = tokio::time::timeout(io_timeout, stream.write_all(&resp.to_http_bytes())).await;
+            return Ok(());
+        }
+        None
     } else {
         None
     };
 
-    // Потоковый эндпоинт SSE `/api/v1/events/stream` с RBAC, полными security-заголовками,
-    // таймаутами записи 5 с, автозакрытием по `abs_expires_at_unix` и мгновенным обрывом при отзыве!
+    // Потоковый эндпоинт SSE `/api/v1/events/stream` с отдельным пулом `sse_sem` (`MAX_CONCURRENT_SSE_CONNS`),
+    // чтобы долгоживущие потоки SSE не могли исчерпать пул обычных HTTP-запросов!
     if req.method.eq_ignore_ascii_case("GET") && req.path == "/api/v1/events/stream" {
+        let Ok(_sse_permit) = sse_sem.try_acquire_owned() else {
+            let resp = HttpResponse::json(
+                429,
+                &serde_json::json!({"error": "too many concurrent SSE streams"}),
+            );
+            let _ = tokio::time::timeout(io_timeout, stream.write_all(&resp.to_http_bytes())).await;
+            return Ok(());
+        };
+        // Освобождаем слот обычного HTTP-запроса ДО перехода в долгоживущий цикл SSE!
+        drop(req_permit.take());
         let sfs = header_ci(&req.headers, "sec-fetch-site");
         if !validate_read_sec_fetch(sfs) {
             let resp =

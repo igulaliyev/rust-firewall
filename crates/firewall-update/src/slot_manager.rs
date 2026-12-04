@@ -6,10 +6,47 @@ use std::io::{Error, ErrorKind, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::digest;
 use firewall_config::SystemSlot;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
 
 pub const MAX_PENDING_BOOT_ATTEMPTS: u32 = 3;
+
+/// Проверяет строго безопасный идентификатор версии слота (исключает path traversal и инъекцию cmdline в `.conf`).
+pub fn validate_slot_version(version: &str) -> Result<(), Error> {
+    if version.is_empty()
+        || version.len() > 64
+        || version.starts_with('-')
+        || version.starts_with('.')
+        || version.contains("..")
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("небезопасный формат версии A/B слота: '{version}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn compute_slot_state_sha256_hex(st: &BootSlotState) -> String {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(b"FW-AB-SLOT-STATE-V1:");
+    ctx.update(st.active_slot.dir_name().as_bytes());
+    ctx.update(b":");
+    ctx.update(st.fallback_slot.dir_name().as_bytes());
+    ctx.update(b":");
+    ctx.update(&[u8::from(st.pending_upgrade)]);
+    ctx.update(&st.tries_remaining.to_be_bytes());
+    ctx.update(b":");
+    ctx.update(st.active_version.as_bytes());
+    ctx.update(b":");
+    ctx.update(st.fallback_version.as_bytes());
+    hex::encode(ctx.finish().as_ref())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,18 +57,23 @@ pub struct BootSlotState {
     pub tries_remaining: u32,
     pub active_version: String,
     pub fallback_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_sha256_hex: Option<String>,
 }
 
 impl Default for BootSlotState {
     fn default() -> Self {
-        Self {
+        let mut st = Self {
             active_slot: SystemSlot::SlotA,
             fallback_slot: SystemSlot::SlotB,
             pending_upgrade: false,
             tries_remaining: MAX_PENDING_BOOT_ATTEMPTS,
             active_version: "0.1.0-p0".to_owned(),
             fallback_version: "0.1.0-p0".to_owned(),
-        }
+            state_sha256_hex: None,
+        };
+        st.state_sha256_hex = Some(compute_slot_state_sha256_hex(&st));
+        st
     }
 }
 
@@ -82,10 +124,27 @@ impl SlotManager {
             Err(e) => return Err(e),
         }
         let raw = fs::read(&self.state_path)?;
-        serde_json::from_slice(&raw).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+        let st: BootSlotState =
+            serde_json::from_slice(&raw).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        validate_slot_version(&st.active_version)?;
+        validate_slot_version(&st.fallback_version)?;
+        if let Some(expected_hash) = &st.state_sha256_hex {
+            let actual_hash = compute_slot_state_sha256_hex(&st);
+            if !bool::from(actual_hash.as_bytes().ct_eq(expected_hash.as_bytes())) {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "нарушена контрольная сумма state_sha256_hex в ab_slot_state.json",
+                ));
+            }
+        }
+        Ok(st)
     }
 
     pub fn save(&self, st: &BootSlotState) -> Result<(), Error> {
+        validate_slot_version(&st.active_version)?;
+        validate_slot_version(&st.fallback_version)?;
+        let mut to_save = st.clone();
+        to_save.state_sha256_hex = Some(compute_slot_state_sha256_hex(&to_save));
         let parent = self
             .state_path
             .parent()
@@ -104,8 +163,8 @@ impl SlotManager {
             }
         }
 
-        let data =
-            serde_json::to_vec_pretty(st).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        let data = serde_json::to_vec_pretty(&to_save)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
@@ -133,6 +192,7 @@ impl SlotManager {
                 "предыдущее A/B обновление ещё не подтверждено (pending_upgrade = true): отказ во избежание затирания fallback-слота",
             ));
         }
+        validate_slot_version(new_version)?;
         let new_ver = semver::Version::parse(new_version).map_err(|e| {
             Error::new(
                 ErrorKind::InvalidInput,
@@ -164,14 +224,16 @@ impl SlotManager {
             ));
         }
 
-        let next = BootSlotState {
+        let mut next = BootSlotState {
             active_slot: cur.fallback_slot,
             fallback_slot: cur.active_slot,
             pending_upgrade: true,
             tries_remaining: MAX_PENDING_BOOT_ATTEMPTS,
             active_version: new_version.to_owned(),
             fallback_version: cur.active_version,
+            state_sha256_hex: None,
         };
+        next.state_sha256_hex = Some(compute_slot_state_sha256_hex(&next));
         self.save(&next)?;
         self.sync_boot_counting_entry(
             next.active_slot,
@@ -201,14 +263,16 @@ impl SlotManager {
             let failed_slot = st.active_slot;
             let failed_ver = st.active_version.clone();
             let target_fb = st.fallback_slot;
-            let rolled = BootSlotState {
+            let mut rolled = BootSlotState {
                 active_slot: target_fb,
                 fallback_slot: failed_slot,
                 pending_upgrade: false,
                 tries_remaining: MAX_PENDING_BOOT_ATTEMPTS,
                 active_version: st.fallback_version,
                 fallback_version: failed_ver.clone(),
+                state_sha256_hex: None,
             };
+            rolled.state_sha256_hex = Some(compute_slot_state_sha256_hex(&rolled));
             self.save(&rolled)?;
             self.remove_slot_boot_entries(failed_slot, &failed_ver)?;
             return Ok(BootHealthAction::RollbackToFallback(target_fb));
@@ -229,6 +293,7 @@ impl SlotManager {
         version: &str,
         tries_left: Option<u32>,
     ) -> Result<(), Error> {
+        validate_slot_version(version)?;
         let Some(loader_dir) = &self.esp_loader_dir else {
             return Ok(());
         };

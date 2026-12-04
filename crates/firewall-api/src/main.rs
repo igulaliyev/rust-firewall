@@ -11,11 +11,12 @@ use std::time::Duration;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use firewall_agent::{AgentRequest, AgentResponse, send_agent_rpc_async};
+use firewall_agent::{AgentRequest, AgentResponse, current_unix_sec, send_agent_rpc_async};
 use firewall_api::{
     ApiServerState, AuthManager, ControlPlaneBackend, DualBindListenerManager,
     NoopDataplaneExecutor, StreamRevocationRegistry, SubnetRateLimiter, UnreachableHsm,
-    bind_mtls_uds, serve_http_with_listener, serve_mtls_uds_with_listener,
+    bind_mtls_uds, build_api_tls_acceptor, load_or_generate_tls_identity, serve_http_with_listener,
+    serve_mtls_uds_with_listener, serve_tls_with_listener,
 };
 use firewall_crypto::CryptoPan;
 use firewall_diag::HeadersOnlyPcapRing;
@@ -131,6 +132,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let tcp_listener = TcpListener::bind(&listen).await?;
 
+    let plaintext_http = cfg!(not(feature = "appliance-release"))
+        && std::env::var("FW_API_PLAINTEXT_HTTP").as_deref() == Ok("1");
+    let tls_acceptor = if plaintext_http {
+        None
+    } else {
+        let cert_path = std::env::var("FW_API_TLS_CERT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| api_state_path.join("tls.crt.der"));
+        let key_path = std::env::var("FW_API_TLS_KEY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| api_state_path.join("tls.key.der"));
+        let (cert_der, key_der) =
+            load_or_generate_tls_identity(&cert_path, &key_path, current_unix_sec())?;
+        let client_ca_der =
+            match send_agent_rpc_async(&agent_sock, &AgentRequest::GetSnapshot).await {
+                Ok(AgentResponse::Ok {
+                    snapshot: Some(snap),
+                    ..
+                }) if !snap.client_ca_cert_der.is_empty() => Some(snap.client_ca_cert_der),
+                _ => None,
+            };
+        Some(build_api_tls_acceptor(
+            cert_der,
+            &key_der,
+            client_ca_der.as_deref(),
+        )?)
+    };
+
     let _ = sd_notify("READY=1");
 
     if let Some(uds_listener) = mtls_listener {
@@ -141,7 +170,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    serve_http_with_listener(tcp_listener, st).await?;
+    if let Some(acceptor) = tls_acceptor {
+        serve_tls_with_listener(tcp_listener, acceptor, st).await?;
+    } else {
+        serve_http_with_listener(tcp_listener, st).await?;
+    }
     Ok(())
 }
 

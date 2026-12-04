@@ -82,9 +82,32 @@ impl DataplaneExecutor for UdsBrokerExecutor {
             apply_sysctls: self.apply_sysctls,
         };
         match self.send_blocking(&req)? {
-            PrivilegedResponse::Ok { .. } => Ok(()),
-            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+            PrivilegedResponse::Ok { .. } => {}
+            PrivilegedResponse::Error { message } => return Err(AgentError::Broker(message)),
         }
+        // Если в PolicyIr сконфигурированы QoS, Port Mirroring или Multi-WAN RPDB, применяем TC/RPDB через брокер
+        if !ir.qos.interfaces.is_empty()
+            || !ir.mirroring.sessions.is_empty()
+            || !ir.routing.gateway_groups.is_empty()
+        {
+            let mut iface_indices = std::collections::BTreeMap::new();
+            for ifname in ir.network.by_name.keys() {
+                if let Ok(raw) = std::fs::read_to_string(format!("/sys/class/net/{ifname}/ifindex"))
+                    && let Ok(idx) = raw.trim().parse::<i32>()
+                {
+                    iface_indices.insert(ifname.clone(), idx);
+                }
+            }
+            let tc_req = PrivilegedRequest::ApplyTcAndRpdb {
+                ir: Box::new(ir.clone()),
+                iface_indices,
+            };
+            match self.send_blocking(&tc_req)? {
+                PrivilegedResponse::Ok { .. } => {}
+                PrivilegedResponse::Error { message } => return Err(AgentError::Broker(message)),
+            }
+        }
+        Ok(())
     }
 
     fn revoke_immediate(&mut self, labels: &[CtRuleLabel]) -> Result<usize, AgentError> {
@@ -340,6 +363,9 @@ impl PolicyOrchestrator {
                 &self.revocation_overlay,
                 dual_ssh_port,
             )?;
+            if let Some(runtime_root) = dir.parent() {
+                sync_p1_runtime_snapshots(runtime_root, cfg);
+            }
         }
         Ok(())
     }
@@ -581,6 +607,7 @@ impl PolicyOrchestrator {
             candidate_rev_id: next_rev_id,
             previous_confirmed_rev_id: prev_rev_id,
             expires_at_unix_sec: now.saturating_add(ttl),
+            security_epoch: self.revocation_overlay.security_epoch,
         };
         self.store.write_pending_barrier(signer, &barrier)?;
 
@@ -755,16 +782,20 @@ impl PolicyOrchestrator {
         hsm: &mut dyn HardwareSecurityModule,
         exec: &mut impl DataplaneExecutor,
     ) -> Result<(), AgentError> {
-        let pending = self
+        // Не очищаем `self.pending` до успешного завершения всех шагов отката:
+        // при транзиентном сбое брокера или HSM повторный тик/вызов сможет повторить откат!
+        let candidate_only_labels = self
             .pending
-            .take()
-            .ok_or_else(|| AgentError::SagaState("нет ожидающего коммита для отката".to_owned()))?;
+            .as_ref()
+            .ok_or_else(|| AgentError::SagaState("нет ожидающего коммита для отката".to_owned()))?
+            .candidate_only_labels
+            .clone();
         let now = current_unix_sec();
 
         // Отзываем метки, созданные исключительно кандидатом, чтобы сессии из окна pending не пережили rollback!
-        if !pending.candidate_only_labels.is_empty() {
+        if !candidate_only_labels.is_empty() {
             let mut changed = false;
-            for lbl in &pending.candidate_only_labels {
+            for lbl in &candidate_only_labels {
                 self.revoked_ct_labels.insert(*lbl);
                 let pair = (lbl.rule_uid, lbl.rule_gen);
                 if !self.revocation_overlay.revoked_ct_labels.contains(&pair) {
@@ -775,11 +806,11 @@ impl PolicyOrchestrator {
             if changed {
                 self.persist_overlay_and_increment_epoch(signer, hsm, now)?;
             }
-            exec.revoke_immediate(&pending.candidate_only_labels)?;
+            exec.revoke_immediate(&candidate_only_labels)?;
         }
 
         // Сначала восстанавливаем предыдущую политику в data plane (или Boot Lockdown при OOBE без active_ir),
-        // и ТОЛЬКО затем очищаем барьер `pending_commit.json`!
+        // и ТОЛЬКО затем очищаем барьер `pending_commit.json` и `self.pending`!
         if let Some(prev_ir) = &self.active_ir {
             let env = NftCompileEnv {
                 revocation_overlay: self.revocation_overlay.clone(),
@@ -795,6 +826,7 @@ impl PolicyOrchestrator {
             exec.enforce_boot_lockdown()?;
         }
         self.store.clear_pending_barrier()?;
+        self.pending = None;
         Ok(())
     }
 
@@ -910,5 +942,36 @@ impl PolicyOrchestrator {
             }
         }
         Ok(())
+    }
+}
+
+fn sync_p1_runtime_snapshots(runtime_root: &Path, cfg: &FirewallConfig) {
+    let write_atomic = |name: &str, bytes: &[u8]| {
+        let target = runtime_root.join(name);
+        let tmp = runtime_root.join(format!(".{name}.tmp"));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    };
+    if let Ok(raw) = serde_json::to_vec_pretty(&cfg.cluster_shared.ips) {
+        write_atomic("l7-guard-config.json", &raw);
+    }
+    if let Ok(raw) = serde_json::to_vec_pretty(&cfg.cluster_shared.ti_and_dns.dns_proxy) {
+        write_atomic("dns-proxy-config.json", &raw);
+    }
+    let ti_doc = serde_json::json!({
+        "local_domain_feed_files": Vec::<String>::new(),
+        "never_block_domains": cfg.cluster_shared.ti_and_dns.never_block_domains,
+        "refresh_interval_secs": 60u64,
+    });
+    if let Ok(raw) = serde_json::to_vec_pretty(&ti_doc) {
+        write_atomic("ti-config.json", &raw);
+    }
+    let ha_doc = serde_json::json!({
+        "node_id": cfg.node_local.node_id,
+        "failover_threshold": 3u8,
+    });
+    if let Ok(raw) = serde_json::to_vec_pretty(&ha_doc) {
+        write_atomic("ha-config.json", &raw);
     }
 }

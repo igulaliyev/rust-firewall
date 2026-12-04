@@ -2,6 +2,8 @@
 name = "firewall-cli"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Консольный интерфейс администратора и безопасный SSH ForceCommand диспетчер без /bin/sh"
@@ -22,6 +24,7 @@ firewall-config.workspace = true
 firewall-crypto.workspace = true
 firewall-netlink.workspace = true
 firewall-privileged.workspace = true
+firewall-services.workspace = true
 firewall-update.workspace = true
 ipnet.workspace = true
 packet-core.workspace = true

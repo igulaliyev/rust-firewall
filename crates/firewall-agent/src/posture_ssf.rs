@@ -7,14 +7,17 @@
 //! - возврат списка новых карантинных CIDR для синхронного `FlushConntrackByCidrs` (`SLA <= 10 с`);
 //! - независимый `OpenID SSF Poll` на каждый узел кластера (`stream_node_a` / `stream_node_b`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, ED25519, UnparsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use firewall_crypto::{HybridKeyPair, HybridPublicKey, SignedJcsEnvelope, verify_envelope};
 use firewall_ti_ingestor::subtract_cidr_list;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+
+use crate::time_floor::current_unix_sec;
 
 /// Предохранитель максимального радиуса поражения карантина по умолчанию (`<= 5%`).
 pub const DEFAULT_BLAST_RADIUS_MAX_PERCENT: u8 = 5;
@@ -238,11 +241,22 @@ pub struct SsfRevocationEvent {
     pub issued_at_unix: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SsfVerifyAlg {
+    Ed25519,
+    EcdsaP256,
+}
+
 /// Независимый per-node трекер `OpenID SSF Poll` (`stream_node_a` vs `stream_node_b`),
-/// гарантирующий, что узлы HA не «воруют» друг у друга события отзыва (`ACK` раздельный!).
+/// гарантирующий, что узлы HA не «воруют» друг у друга события отзыва (`ACK` раздельный!)
+/// и строго проверяющий криптографическую подпись JWS (`EdDSA`/`ES256`), `iss`, `aud` и `exp`.
 pub struct PerNodeSsfTracker {
     pub node_stream_id: String,
-    seen_jtis: BTreeSet<String>,
+    seen_jtis: HashSet<String>,
+    jti_order: VecDeque<String>,
+    verifier: Option<(SsfVerifyAlg, Vec<u8>)>,
+    expected_issuer: Option<String>,
+    expected_audience: Option<String>,
 }
 
 impl PerNodeSsfTracker {
@@ -250,21 +264,47 @@ impl PerNodeSsfTracker {
     pub fn new(node_stream_id: impl Into<String>) -> Self {
         Self {
             node_stream_id: node_stream_id.into(),
-            seen_jtis: BTreeSet::new(),
+            seen_jtis: HashSet::new(),
+            jti_order: VecDeque::new(),
+            verifier: None,
+            expected_issuer: None,
+            expected_audience: None,
         }
     }
 
-    /// Разбирает ответ `SSF Poll` (`{"sets": {"<jti>": "<jwt>", ...}}`) и возвращает список
-    /// новых отозванных субъектов для мгновенного обрыва SSE/сессий в `firewall-api` (`SLA <= 10 с`).
+    /// Настраивает криптографический ключ проверки JWS (`Ed25519` / `P-256`) и ожидаемые `iss`/`aud`.
+    #[must_use]
+    pub fn with_verifier(
+        mut self,
+        alg: SsfVerifyAlg,
+        public_key_bytes: Vec<u8>,
+        expected_issuer: Option<String>,
+        expected_audience: Option<String>,
+    ) -> Self {
+        self.verifier = Some((alg, public_key_bytes));
+        self.expected_issuer = expected_issuer;
+        self.expected_audience = expected_audience;
+        self
+    }
+
+    /// Разбирает ответ `SSF Poll` (`{"sets": {"<jti>": "<jwt>", ...}}`), строго проверяет подпись JWS
+    /// и возвращает список новых отозванных субъектов для мгновенного обрыва SSE/сессий (`SLA <= 10 с`).
     pub fn process_poll_response_json(
         &mut self,
         body: &[u8],
     ) -> Result<Vec<SsfRevocationEvent>, String> {
+        let Some((alg, pubkey)) = self.verifier.as_ref() else {
+            return Err(
+                "SSF JWS verifier не настроен: неподписанные/непроверенные SET отклонены fail-closed"
+                    .to_owned(),
+            );
+        };
         let root: serde_json::Value =
             serde_json::from_slice(body).map_err(|e| format!("SSF JSON: {e}"))?;
         let Some(sets) = root.get("sets").and_then(serde_json::Value::as_object) else {
             return Ok(Vec::new());
         };
+        let now_unix = current_unix_sec();
         let mut events = Vec::new();
         for (jti, val) in sets {
             if self.seen_jtis.contains(jti) {
@@ -273,13 +313,23 @@ impl PerNodeSsfTracker {
             let Some(jwt) = val.as_str() else {
                 continue;
             };
-            if let Some(ev) = parse_ssf_set_claims(&self.node_stream_id, jti, jwt) {
+            if let Some(ev) = verify_and_parse_ssf_set_claims(
+                &self.node_stream_id,
+                jti,
+                jwt,
+                *alg,
+                pubkey,
+                self.expected_issuer.as_deref(),
+                self.expected_audience.as_deref(),
+                now_unix,
+            ) {
                 if self.seen_jtis.len() >= 16_384
-                    && let Some(first) = self.seen_jtis.iter().next().cloned()
+                    && let Some(oldest) = self.jti_order.pop_front()
                 {
-                    self.seen_jtis.remove(&first);
+                    self.seen_jtis.remove(&oldest);
                 }
                 self.seen_jtis.insert(jti.clone());
+                self.jti_order.push_back(jti.clone());
                 events.push(ev);
             }
         }
@@ -298,13 +348,72 @@ impl PerNodeSsfTracker {
     }
 }
 
-fn parse_ssf_set_claims(stream_id: &str, jti: &str, jwt: &str) -> Option<SsfRevocationEvent> {
+#[allow(clippy::too_many_arguments)]
+fn verify_and_parse_ssf_set_claims(
+    stream_id: &str,
+    jti: &str,
+    jwt: &str,
+    alg: SsfVerifyAlg,
+    pubkey: &[u8],
+    expected_issuer: Option<&str>,
+    expected_audience: Option<&str>,
+    now_unix: u64,
+) -> Option<SsfRevocationEvent> {
     let mut parts = jwt.split('.');
-    let _hdr = parts.next()?;
+    let hdr_b64 = parts.next()?;
     let payload_b64 = parts.next()?;
-    let _sig = parts.next()?;
+    let sig_b64 = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let hdr_bytes = URL_SAFE_NO_PAD.decode(hdr_b64.as_bytes()).ok()?;
+    let hdr: serde_json::Value = serde_json::from_slice(&hdr_bytes).ok()?;
+    let hdr_alg = hdr.get("alg").and_then(serde_json::Value::as_str)?;
+    let expected_alg = match alg {
+        SsfVerifyAlg::Ed25519 => "EdDSA",
+        SsfVerifyAlg::EcdsaP256 => "ES256",
+    };
+    if hdr_alg != expected_alg {
+        return None;
+    }
+
+    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64.as_bytes()).ok()?;
+    let signing_input = format!("{hdr_b64}.{payload_b64}");
+    match alg {
+        SsfVerifyAlg::Ed25519 => {
+            let verifier = UnparsedPublicKey::new(&ED25519, pubkey);
+            verifier.verify(signing_input.as_bytes(), &sig_bytes).ok()?;
+        }
+        SsfVerifyAlg::EcdsaP256 => {
+            let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, pubkey);
+            verifier.verify(signing_input.as_bytes(), &sig_bytes).ok()?;
+        }
+    }
+
     let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64.as_bytes()).ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+
+    if let Some(exp_iss) = expected_issuer
+        && claims.get("iss").and_then(serde_json::Value::as_str) != Some(exp_iss)
+    {
+        return None;
+    }
+    if let Some(exp_aud) = expected_audience {
+        let aud_ok = match claims.get("aud") {
+            Some(serde_json::Value::String(s)) => s == exp_aud,
+            Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(exp_aud)),
+            _ => false,
+        };
+        if !aud_ok {
+            return None;
+        }
+    }
+    if let Some(exp) = claims.get("exp").and_then(serde_json::Value::as_u64)
+        && now_unix > exp.saturating_add(30)
+    {
+        return None;
+    }
 
     let iat = claims
         .get("iat")

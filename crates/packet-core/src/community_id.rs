@@ -45,8 +45,13 @@ pub fn community_id_v1(
     sha.update(&[proto, 0u8]);
 
     if let (Some(a), Some(b)) = (p1, p2) {
-        sha.update(&a.to_be_bytes());
-        sha.update(&b.to_be_bytes());
+        if matches!(proto, PROTO_ICMP | PROTO_ICMPV6) {
+            // Спецификация Corelight Community ID v1: ICMP/ICMPv6 type и code кодируются по 1 байту (u8)
+            sha.update(&[(a & 0xFF) as u8, (b & 0xFF) as u8]);
+        } else {
+            sha.update(&a.to_be_bytes());
+            sha.update(&b.to_be_bytes());
+        }
     }
 
     let digest = sha.finalize();

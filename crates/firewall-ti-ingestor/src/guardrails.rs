@@ -80,6 +80,30 @@ impl TiGuardrailEngine {
         raw_cidrs: &[IpNet],
     ) -> TiFeedApplyOutcome {
         let sanitized = subtract_cidr_list(raw_cidrs, &self.cfg.never_block_allowlist);
+        // Защита от скрытого покрытия всего Интернета малым числом широких префиксов (например, 32× /5 = 0.0.0.0/0):
+        // считаем суммарную площадь IPv4-адресного пространства (> 5% от 2^32 или префикс < /8 запрещены!).
+        let mut total_v4_ips: u64 = 0;
+        let mut has_overbroad_v4 = false;
+        for net in &sanitized {
+            if let IpNet::V4(v4) = net {
+                if v4.prefix_len() < 8 {
+                    has_overbroad_v4 = true;
+                    break;
+                }
+                let host_bits = 32u32.saturating_sub(u32::from(v4.prefix_len()));
+                let count = 1u64.checked_shl(host_bits).unwrap_or(u64::MAX);
+                total_v4_ips = total_v4_ips.saturating_add(count);
+            }
+        }
+        const MAX_FEED_V4_IPS: u64 = (1u64 << 32) / 20; // 5% всего пространства IPv4
+        if has_overbroad_v4 || total_v4_ips > MAX_FEED_V4_IPS {
+            return TiFeedApplyOutcome::RejectedBudgetExceeded {
+                feed_id: feed_id.to_owned(),
+                proposed_total: sanitized.len(),
+                max_total: usize::try_from(self.cfg.max_total_cidr_elements).unwrap_or(usize::MAX),
+                kept_lkg_count: self.lkg_by_feed.get(feed_id).map_or(0, Vec::len),
+            };
+        }
         let candidate_count = sanitized.len();
         let prev = self.lkg_by_feed.get(feed_id);
 

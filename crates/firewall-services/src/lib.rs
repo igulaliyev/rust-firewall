@@ -197,6 +197,12 @@ mod tests {
         assert!(standby_conf.contains("bgp_community.add((65535, 0))"));
         assert!(standby_conf.contains("bgp_path.prepend(65100)"));
 
+        // Отсутствующий секрет BGP или инъекция кавычек обязаны отклоняться!
+        assert!(render_bird2_config(&ir, false, &BTreeMap::new()).is_err());
+        let mut injected = BTreeMap::new();
+        injected.insert("secret:bgp-isp1".to_owned(), "bad\"inject;".to_owned());
+        assert!(render_bird2_config(&ir, false, &injected).is_err());
+
         // Проверяем двухфазный UDS-протокол `bird.ctl` против локального mock-сервера
         let dir = match tempfile::tempdir() {
             Ok(d) => d,

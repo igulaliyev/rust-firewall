@@ -64,10 +64,17 @@ pub fn encode_xfrm_newpolicy_msg(spec: &XfrmPolicySpec, seq: u32) -> Vec<u8> {
         }
         _ => u16::from(AF_INET),
     };
-    // selector.family (offset 44), prefixlen_d (46), prefixlen_s (47)
-    info[44..46].copy_from_slice(&family.to_ne_bytes());
-    info[46] = spec.prefixlen_dst;
-    info[47] = spec.prefixlen_src;
+    // struct xfrm_selector (56B): daddr(0..16), saddr(16..32), dport(32..34), dport_mask(34..36),
+    // sport(36..38), sport_mask(38..40), family(40..42), prefixlen_d(42), prefixlen_s(43), proto(44)
+    info[40..42].copy_from_slice(&family.to_ne_bytes());
+    info[42] = spec.prefixlen_dst;
+    info[43] = spec.prefixlen_src;
+    // struct xfrm_lifetime_cfg (offset 56..120): soft/hard byte & packet limits = XFRM_INF (u64::MAX)
+    let xfrm_inf = u64::MAX.to_ne_bytes();
+    info[56..64].copy_from_slice(&xfrm_inf);
+    info[64..72].copy_from_slice(&xfrm_inf);
+    info[72..80].copy_from_slice(&xfrm_inf);
+    info[80..88].copy_from_slice(&xfrm_inf);
     // priority (offset 152), dir (offset 160), action=ALLOW(0) (161)
     info[152..156].copy_from_slice(&spec.priority.to_ne_bytes());
     info[160] = spec.direction;

@@ -27,9 +27,9 @@ use crate::uapi::{
     MARK_WAN_BLACKHOLE, MARK_WAN_ID_MASK, NDA_DST, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE,
     NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NTF_PROXY, NUD_PERMANENT, RT_SCOPE_LINK,
     RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY,
-    RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTM_DELADDR, RTM_GETLINK, RTM_NEWADDR, RTM_NEWLINK,
-    RTM_NEWNEIGH, RTM_NEWROUTE, RTM_NEWRULE, RTM_SETLINK, RTN_BLACKHOLE, RTN_UNICAST,
-    RTN_UNREACHABLE, RTPROT_FIREWALL,
+    RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTM_DELADDR, RTM_DELROUTE, RTM_DELRULE, RTM_GETLINK,
+    RTM_GETROUTE, RTM_GETRULE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH, RTM_NEWROUTE, RTM_NEWRULE,
+    RTM_SETLINK, RTN_BLACKHOLE, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_FIREWALL,
 };
 
 pub const TABLE_MULTI_WAN_BLACKHOLE: u32 = 249;
@@ -394,6 +394,7 @@ impl RtNetlinkClient {
                 .and_then(|i| u32::try_from(i).ok());
             self.ensure_route(route, oif)?;
         }
+        self.prune_stale_firewall_routes(&net.routes)?;
 
         Ok(())
     }
@@ -413,6 +414,7 @@ impl RtNetlinkClient {
             }
             self.ensure_rpdb_rule(rule)?;
         }
+        self.prune_stale_rpdb_rules(&rpdb)?;
 
         // Персональные таблицы Multi-WAN (100..=199) и blackhole-таблица (249)
         for gw in &routing.gateways {
@@ -880,6 +882,236 @@ impl RtNetlinkClient {
             Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Удаляет устаревшие маршруты, созданные ранее этим межсетевым экраном (`RTPROT_FIREWALL`),
+    /// если они отсутствуют в новом плане (гарантирует чистый откат при rollback / обновлении политики).
+    fn prune_stale_firewall_routes(
+        &mut self,
+        desired: &[CompiledRoute],
+    ) -> Result<(), NetlinkError> {
+        let mut desired_keys = std::collections::BTreeSet::new();
+        for r in desired {
+            let (fam, plen, dst) = match r.destination {
+                IpNet::V4(v4) => (AF_INET, v4.prefix_len(), v4.network().octets().to_vec()),
+                IpNet::V6(v6) => (AF_INET6, v6.prefix_len(), v6.network().octets().to_vec()),
+            };
+            desired_keys.insert((fam, r.table_id, plen, dst));
+        }
+
+        for family in [AF_INET, AF_INET6] {
+            let mut dump_buf = NlBuf::new();
+            let seq = self.sock.next_seq();
+            let m = dump_buf.begin_nlmsg(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            dump_buf.push_rtmsg(family, 0, 0, 0, 0, 0, 0, 0);
+            dump_buf.end_nlmsg(m);
+            let Ok(replies) = self.sock.dump(dump_buf.as_slice(), seq) else {
+                continue;
+            };
+            for (_t, payload) in replies {
+                if payload.len() < 12 {
+                    continue;
+                }
+                let rtm_family = payload[0];
+                let dst_len = payload[1];
+                let rtm_table_u8 = payload[4];
+                let rtm_proto = payload[5];
+                let rtm_scope = payload[6];
+                let rtm_type = payload[7];
+                if rtm_proto != RTPROT_FIREWALL {
+                    continue;
+                }
+                let mut table_id = u32::from(rtm_table_u8);
+                let mut dst_bytes: Vec<u8> = if rtm_family == AF_INET {
+                    vec![0u8; 4]
+                } else {
+                    vec![0u8; 16]
+                };
+                if let Ok(nlas) = iter_nlas(&payload[12..]) {
+                    for a in nlas {
+                        if a.attr_type == RTA_TABLE && a.payload.len() == 4 {
+                            table_id = u32::from_ne_bytes([
+                                a.payload[0],
+                                a.payload[1],
+                                a.payload[2],
+                                a.payload[3],
+                            ]);
+                        } else if a.attr_type == RTA_DST {
+                            dst_bytes = a.payload.to_vec();
+                        }
+                    }
+                }
+                // Не трогаем персональные Multi-WAN таблицы 100..=199 и blackhole 249 во время обычного reconcile()
+                if (100..=199).contains(&table_id) || table_id == TABLE_MULTI_WAN_BLACKHOLE {
+                    continue;
+                }
+                if !desired_keys.contains(&(rtm_family, table_id, dst_len, dst_bytes.clone())) {
+                    let mut del = NlBuf::new();
+                    let dseq = self.sock.next_seq();
+                    let dm = del.begin_nlmsg(
+                        RTM_DELROUTE,
+                        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
+                        dseq,
+                    );
+                    let tbl_hdr = u8::try_from(table_id).unwrap_or(0);
+                    del.push_rtmsg(
+                        rtm_family,
+                        dst_len,
+                        0,
+                        tbl_hdr,
+                        RTPROT_FIREWALL,
+                        rtm_scope,
+                        rtm_type,
+                        0,
+                    );
+                    if table_id >= 256 {
+                        del.attr_ne32(RTA_TABLE, table_id);
+                    }
+                    if dst_len > 0 {
+                        del.attr(RTA_DST, &dst_bytes);
+                    }
+                    del.end_nlmsg(dm);
+                    let _ = self.sock.transact_ack(del.as_slice(), &[dseq]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Удаляет устаревшие правила RPDB в управляемом диапазоне приоритетов `100 | 105 | 200 | 300 | 400 | 500`.
+    fn prune_stale_rpdb_rules(&mut self, desired: &[RpdbRuleSpec]) -> Result<(), NetlinkError> {
+        let managed_prios = [100u32, 105, 200, 300, 400, 500];
+        for family in [AF_INET, AF_INET6] {
+            let mut dump_buf = NlBuf::new();
+            let seq = self.sock.next_seq();
+            let m = dump_buf.begin_nlmsg(RTM_GETRULE, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            dump_buf.push_fib_rule_hdr(family, 0, 0, 0);
+            dump_buf.end_nlmsg(m);
+            let Ok(replies) = self.sock.dump(dump_buf.as_slice(), seq) else {
+                continue;
+            };
+            for (_t, payload) in replies {
+                if payload.len() < 12 {
+                    continue;
+                }
+                let r_family = payload[0];
+                let mut table_id = u32::from(payload[4]);
+                let mut prio = None;
+                let mut fwmark = None;
+                let mut fwmask = None;
+                let mut iifname = None;
+                let mut oifname = None;
+                if let Ok(nlas) = iter_nlas(&payload[12..]) {
+                    for a in nlas {
+                        match a.attr_type {
+                            FRA_PRIORITY if a.payload.len() == 4 => {
+                                prio = Some(u32::from_ne_bytes([
+                                    a.payload[0],
+                                    a.payload[1],
+                                    a.payload[2],
+                                    a.payload[3],
+                                ]));
+                            }
+                            FRA_TABLE if a.payload.len() == 4 => {
+                                table_id = u32::from_ne_bytes([
+                                    a.payload[0],
+                                    a.payload[1],
+                                    a.payload[2],
+                                    a.payload[3],
+                                ]);
+                            }
+                            FRA_FWMARK if a.payload.len() == 4 => {
+                                fwmark = Some(u32::from_ne_bytes([
+                                    a.payload[0],
+                                    a.payload[1],
+                                    a.payload[2],
+                                    a.payload[3],
+                                ]));
+                            }
+                            FRA_FWMASK if a.payload.len() == 4 => {
+                                fwmask = Some(u32::from_ne_bytes([
+                                    a.payload[0],
+                                    a.payload[1],
+                                    a.payload[2],
+                                    a.payload[3],
+                                ]));
+                            }
+                            FRA_IIFNAME => {
+                                let s = String::from_utf8_lossy(
+                                    a.payload.split(|&b| b == 0).next().unwrap_or(&[]),
+                                )
+                                .into_owned();
+                                if !s.is_empty() {
+                                    iifname = Some(s);
+                                }
+                            }
+                            FRA_OIFNAME => {
+                                let s = String::from_utf8_lossy(
+                                    a.payload.split(|&b| b == 0).next().unwrap_or(&[]),
+                                )
+                                .into_owned();
+                                if !s.is_empty() {
+                                    oifname = Some(s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let Some(priority) = prio else {
+                    continue;
+                };
+                if !managed_prios.contains(&priority) {
+                    continue;
+                }
+                let mark_pair = fwmark.map(|m| (m, fwmask.unwrap_or(u32::MAX)));
+                let exists_in_desired = desired.iter().any(|d| {
+                    d.family == r_family
+                        && d.priority == priority
+                        && d.table_id == table_id
+                        && d.fwmark == mark_pair
+                        && d.iifname == iifname
+                        && d.oifname == oifname
+                });
+                if !exists_in_desired {
+                    let del_spec = RpdbRuleSpec {
+                        family: r_family,
+                        priority,
+                        table_id,
+                        fwmark: mark_pair,
+                        iifname,
+                        oifname,
+                        suppress_prefixlen: None,
+                    };
+                    let mut del = NlBuf::new();
+                    let dseq = self.sock.next_seq();
+                    let dm = del.begin_nlmsg(
+                        RTM_DELRULE,
+                        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
+                        dseq,
+                    );
+                    let tbl_u8 = u8::try_from(del_spec.table_id).unwrap_or(0);
+                    del.push_fib_rule_hdr(del_spec.family, tbl_u8, FR_ACT_TO_TBL, 0);
+                    if del_spec.table_id >= 256 {
+                        del.attr_ne32(FRA_TABLE, del_spec.table_id);
+                    }
+                    del.attr_ne32(FRA_PRIORITY, del_spec.priority);
+                    if let Some((mark, mask)) = del_spec.fwmark {
+                        del.attr_ne32(FRA_FWMARK, mark);
+                        del.attr_ne32(FRA_FWMASK, mask);
+                    }
+                    if let Some(ref iif) = del_spec.iifname {
+                        del.attr_str(FRA_IIFNAME, iif);
+                    }
+                    if let Some(ref oif) = del_spec.oifname {
+                        del.attr_str(FRA_OIFNAME, oif);
+                    }
+                    del.end_nlmsg(dm);
+                    let _ = self.sock.transact_ack(del.as_slice(), &[dseq]);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

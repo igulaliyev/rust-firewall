@@ -86,6 +86,10 @@ fn validate_v6(v6: Ipv6Addr, policy: &SsrfPolicy) -> Result<(), String> {
         let _ = validate_v4(embedded, policy);
         return Err(format!("SSRF blocked: IPv4-mapped IPv6 {v6} ({embedded})"));
     }
+    // SIIT IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Err(format!("SSRF blocked: SIIT ::ffff:0:0:0/96 IPv6 {v6}"));
+    }
     // Deprecated IPv4-compatible ::/96
     if segs[0..6] == [0, 0, 0, 0, 0, 0] {
         return Err(format!("SSRF blocked: IPv4-compatible ::/96 IPv6 {v6}"));

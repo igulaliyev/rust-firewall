@@ -108,6 +108,70 @@ pub fn parse_ipv4(packet: &[u8]) -> Result<Ipv4Header, ParseError> {
     })
 }
 
+/// Разбирает заголовок IPv4 для NFQUEUE / усечённого захвата (`copy_range`):
+/// - отрезает L2 Ethernet padding (`packet.len() > total_len`);
+/// - допускает усечённый полезный хвост GSO/GRO/jumbo-пакета (`total_len > packet.len()`),
+///   если сам заголовок IPv4 (`header_len`) целиком присутствует в буфере.
+pub fn parse_ipv4_nfq_slice(packet: &[u8]) -> Result<(Ipv4Header, &[u8]), ParseError> {
+    if packet.len() < IPV4_MIN_HEADER_LEN {
+        return Err(ParseError::Truncated {
+            expected: IPV4_MIN_HEADER_LEN,
+            actual: packet.len(),
+        });
+    }
+    let ver_ihl = packet[0];
+    let version = ver_ihl >> 4;
+    if version != 4 {
+        return Err(ParseError::UnsupportedIpVersion(version));
+    }
+    let ihl = ver_ihl & 0x0F;
+    if ihl < 5 {
+        return Err(ParseError::InvalidIpv4Ihl(ihl));
+    }
+    let header_len = usize::from(ihl) * 4;
+    if packet.len() < header_len {
+        return Err(ParseError::Truncated {
+            expected: header_len,
+            actual: packet.len(),
+        });
+    }
+    let tos = packet[1];
+    let total_len = u16::from_be_bytes([packet[2], packet[3]]);
+    let total_len_usize = usize::from(total_len);
+    // При GSO/TSO ядро может выставлять total_len=0 (offload), иначе требуем total_len >= header_len
+    if total_len_usize != 0 && total_len_usize < header_len {
+        return Err(ParseError::InvalidIpv4TotalLength {
+            total_len,
+            header_len,
+            available: packet.len(),
+        });
+    }
+    let effective_end = if total_len_usize == 0 {
+        packet.len()
+    } else {
+        total_len_usize.min(packet.len())
+    };
+    let identification = u16::from_be_bytes([packet[4], packet[5]]);
+    let flags_frag = u16::from_be_bytes([packet[6], packet[7]]);
+    let hdr = Ipv4Header {
+        version,
+        header_len,
+        dscp: tos >> 2,
+        ecn: tos & 0x03,
+        total_len,
+        identification,
+        dont_fragment: (flags_frag & 0x4000) != 0,
+        more_fragments: (flags_frag & 0x2000) != 0,
+        frag_offset_bytes: (flags_frag & 0x1FFF) * 8,
+        ttl: packet[8],
+        protocol: packet[9],
+        checksum: u16::from_be_bytes([packet[10], packet[11]]),
+        src_ip: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
+        dst_ip: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+    };
+    Ok((hdr, &packet[header_len..effective_end]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

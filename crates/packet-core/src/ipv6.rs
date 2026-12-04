@@ -210,6 +210,120 @@ pub fn parse_ipv6(packet: &[u8]) -> Result<Ipv6Header, ParseError> {
     })
 }
 
+/// Разбирает заголовок IPv6 для NFQUEUE (`copy_range`), допуская усечённый payload GSO/jumbo
+/// (`payload_len == 0` при jumbogram/GSO или `payload_len > available`) и отрезая L2 padding.
+pub fn parse_ipv6_nfq_slice(packet: &[u8]) -> Result<(Ipv6Header, &[u8]), ParseError> {
+    if packet.len() < IPV6_BASE_HEADER_LEN {
+        return Err(ParseError::Truncated {
+            expected: IPV6_BASE_HEADER_LEN,
+            actual: packet.len(),
+        });
+    }
+    let first_word = u32::from_be_bytes([packet[0], packet[1], packet[2], packet[3]]);
+    let version = (first_word >> 28) as u8;
+    if version != 6 {
+        return Err(ParseError::UnsupportedIpVersion(version));
+    }
+    let traffic_class = ((first_word >> 20) & 0xFF) as u8;
+    let flow_label = first_word & 0x000F_FFFF;
+    let payload_len = u16::from_be_bytes([packet[4], packet[5]]);
+    let initial_next_header = packet[6];
+    let hop_limit = packet[7];
+
+    let effective_limit = if payload_len == 0 {
+        packet.len()
+    } else {
+        (IPV6_BASE_HEADER_LEN + usize::from(payload_len)).min(packet.len())
+    };
+    let mut src_octets = [0u8; 16];
+    let mut dst_octets = [0u8; 16];
+    src_octets.copy_from_slice(&packet[8..24]);
+    dst_octets.copy_from_slice(&packet[24..40]);
+
+    let mut offset = IPV6_BASE_HEADER_LEN;
+    let mut next_hdr = initial_next_header;
+    let mut ext_count: usize = 0;
+    let mut has_fragment_header = false;
+    let mut frag_offset_bytes = 0u16;
+    let mut frag_more = false;
+
+    while is_extension_header(next_hdr) {
+        ext_count += 1;
+        if ext_count > MAX_EXT_HEADERS {
+            return Err(ParseError::Ipv6TooManyExtHeaders(ext_count));
+        }
+        if next_hdr == NH_FRAGMENT {
+            let end = offset
+                .checked_add(8)
+                .ok_or(ParseError::InvalidIpv6ExtHeader(next_hdr))?;
+            if end > effective_limit {
+                return Err(ParseError::Truncated {
+                    expected: end,
+                    actual: effective_limit,
+                });
+            }
+            let inner_next = packet[offset];
+            let frag_field = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+            has_fragment_header = true;
+            frag_offset_bytes = frag_field & 0xFFF8;
+            frag_more = (frag_field & 0x0001) != 0;
+            offset = end;
+            next_hdr = inner_next;
+            if frag_offset_bytes > 0 {
+                break;
+            }
+            continue;
+        }
+        let min_end = offset
+            .checked_add(4)
+            .ok_or(ParseError::InvalidIpv6ExtHeader(next_hdr))?;
+        if min_end > effective_limit {
+            return Err(ParseError::Truncated {
+                expected: min_end,
+                actual: effective_limit,
+            });
+        }
+        let inner_next = packet[offset];
+        let hdr_ext_len = packet[offset + 1];
+        if next_hdr == NH_ROUTING && packet[offset + 2] == 0 {
+            return Err(ParseError::Ipv6RoutingHeaderType0);
+        }
+        let ext_len_bytes = if next_hdr == NH_AUTH {
+            (usize::from(hdr_ext_len) + 2) * 4
+        } else {
+            (usize::from(hdr_ext_len) + 1) * 8
+        };
+        let end = offset
+            .checked_add(ext_len_bytes)
+            .ok_or(ParseError::InvalidIpv6ExtHeader(next_hdr))?;
+        if end > effective_limit {
+            return Err(ParseError::Truncated {
+                expected: end,
+                actual: effective_limit,
+            });
+        }
+        offset = end;
+        next_hdr = inner_next;
+    }
+
+    let hdr = Ipv6Header {
+        traffic_class,
+        flow_label,
+        payload_len,
+        initial_next_header,
+        hop_limit,
+        src_ip: Ipv6Addr::from(src_octets),
+        dst_ip: Ipv6Addr::from(dst_octets),
+        upper_layer_proto: next_hdr,
+        ext_headers_count: ext_count,
+        has_fragment_header,
+        frag_offset_bytes,
+        frag_more,
+        header_len: offset,
+    };
+    Ok((hdr, &packet[offset..effective_limit]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

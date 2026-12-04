@@ -263,6 +263,7 @@ impl HeadersOnlyPcapRing {
     /// Экспортирует текущее содержимое кольца в валидный бинарный формат `.pcapng`.
     #[must_use]
     pub fn export_pcapng_bytes(&mut self, now_sec: u64) -> Vec<u8> {
+        self.check_full_payload_expiry(now_sec);
         self.evict_expired(now_sec);
         let mut out = Vec::new();
 

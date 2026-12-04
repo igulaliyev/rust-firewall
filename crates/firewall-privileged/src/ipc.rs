@@ -157,12 +157,34 @@ pub fn verify_peer_uid(stream: &UnixStream, allowed_uids: &[u32]) -> Result<u32,
     Ok(uid)
 }
 
+/// Разрешает UID одного системного пользователя из `/etc/passwd` с fallback-значением.
+fn resolve_single_uid(uname: &str, fallback_uid: u32) -> u32 {
+    let passwd_text = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    for line in passwd_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        if let (Some(name), Some(_pw), Some(uid_str)) =
+            (fields.next(), fields.next(), fields.next())
+            && name == uname
+            && let Ok(uid) = uid_str.parse::<u32>()
+        {
+            return uid;
+        }
+    }
+    fallback_uid
+}
+
 /// Чисто-Rust разрешение списка допустимых UID по `/etc/passwd` (Zero-Shell, без `libc`),
-/// со статическими fallback-UID из `sysusers.d` и автодобавлением текущего `geteuid()` в не-root тестах.
+/// со статическими fallback-UID из `sysusers.d`. В `appliance-release` текущий `geteuid()`
+/// НИКОГДА не добавляется автоматически.
 #[must_use]
 pub fn resolve_allowed_uids(usernames: &[&str], fallback_uids: &[u32]) -> Vec<u32> {
     let mut uids = Vec::new();
     let passwd_text = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let mut non_root_resolved_from_passwd = false;
 
     for (idx, &uname) in usernames.iter().enumerate() {
         let mut found = None;
@@ -182,16 +204,30 @@ pub fn resolve_allowed_uids(usernames: &[&str], fallback_uids: &[u32]) -> Vec<u3
             }
         }
         if let Some(uid) = found {
+            if uname != "root" {
+                non_root_resolved_from_passwd = true;
+            }
             uids.push(uid);
         } else if let Some(&fb) = fallback_uids.get(idx) {
             uids.push(fb);
         }
     }
 
-    let current_euid = rustix::process::geteuid().as_raw();
-    if current_euid != 0 && !uids.contains(&current_euid) {
-        uids.push(current_euid);
+    #[cfg(not(feature = "appliance-release"))]
+    {
+        let allow_current = cfg!(test)
+            || std::env::var_os("FW_ALLOW_CURRENT_EUID").is_some()
+            || !non_root_resolved_from_passwd;
+        let current_euid = rustix::process::geteuid().as_raw();
+        if allow_current && current_euid != 0 && !uids.contains(&current_euid) {
+            uids.push(current_euid);
+        }
     }
+    #[cfg(feature = "appliance-release")]
+    {
+        let _ = non_root_resolved_from_passwd;
+    }
+
     uids.sort_unstable();
     uids.dedup();
     uids
@@ -259,7 +295,7 @@ async fn handle_client(
     watchdog: Arc<Mutex<TraceWatchdog>>,
     proc_sys_root: Arc<PathBuf>,
 ) -> Result<(), PrivilegedError> {
-    verify_peer_uid(&stream, allowed_uids)?;
+    let peer_uid = verify_peer_uid(&stream, allowed_uids)?;
     let (rd, mut wr) = stream.into_split();
     let mut reader = BufReader::new(rd);
     let io_timeout = Duration::from_secs(IPC_IO_TIMEOUT_SECS);
@@ -308,7 +344,15 @@ async fn handle_client(
         }
         let resp = match serde_json::from_str::<PrivilegedRequest>(trimmed) {
             Ok(req) => {
-                process_request(req, &dp_state, &watchdog, &proc_sys_root, allowed_uids).await
+                process_request_for_peer(
+                    req,
+                    Some(peer_uid),
+                    &dp_state,
+                    &watchdog,
+                    &proc_sys_root,
+                    allowed_uids,
+                )
+                .await
             }
             Err(e) => PrivilegedResponse::Error {
                 message: format!("ошибка разбора RPC JSON: {e}"),
@@ -349,6 +393,36 @@ pub async fn process_request(
     proc_sys_root: &Path,
     allowed_uids: &[u32],
 ) -> PrivilegedResponse {
+    process_request_for_peer(req, None, dp_state, watchdog, proc_sys_root, allowed_uids).await
+}
+
+pub async fn process_request_for_peer(
+    req: PrivilegedRequest,
+    peer_uid: Option<u32>,
+    dp_state: &Arc<Mutex<SharedDataplaneState>>,
+    watchdog: &Arc<Mutex<TraceWatchdog>>,
+    proc_sys_root: &Path,
+    _allowed_uids: &[u32],
+) -> PrivilegedResponse {
+    if let Some(uid) = peer_uid {
+        let fwha_uid = resolve_single_uid("_fwha", 946);
+        let fwagent_uid = resolve_single_uid("_fwagent", 940);
+        if uid == fwha_uid && fwha_uid != 0 && fwha_uid != fwagent_uid {
+            let allowed_for_ha = matches!(
+                req,
+                PrivilegedRequest::Ping
+                    | PrivilegedRequest::GetStatus
+                    | PrivilegedRequest::PromoteHaNode { .. }
+            );
+            if !allowed_for_ha {
+                return PrivilegedResponse::Error {
+                    message:
+                        "403 Forbidden: UID _fwha ограничен операциями Ping/GetStatus/PromoteHaNode"
+                            .to_owned(),
+                };
+            }
+        }
+    }
     match req {
         PrivilegedRequest::Ping => {
             let st = dp_state.lock().await;
@@ -502,30 +576,42 @@ pub async fn process_request(
             }
         }
         PrivilegedRequest::RevokeImmediate { table_name, labels } => {
-            let st = dp_state.lock().await;
+            let mut st = dp_state.lock().await;
             let nl_lock = Arc::clone(&st.netlink_lock);
+            let labels_for_nl = labels.clone();
             let res = tokio::task::spawn_blocking(move || -> Result<usize, PrivilegedError> {
                 let _guard = nl_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut nft = NftNetlinkClient::open()?;
-                for l in &labels {
+                for l in &labels_for_nl {
                     nft.add_revoked_ct_label(&table_name, *l)?;
                 }
                 let mut ct = CtNetlinkClient::open()?;
-                let deleted = ct.delete_by_ct_labels(&labels)?;
+                let deleted = ct.delete_by_ct_labels(&labels_for_nl)?;
                 Ok(deleted)
             })
             .await;
 
             match res {
-                Ok(Ok(deleted)) => PrivilegedResponse::Ok {
-                    detail: "revocation enforced in @revoked_rule_gens + ctnetlink".to_owned(),
-                    ct_deleted: deleted,
-                    boot_lockdown: st.boot_lockdown_active,
-                    nftrace_active: st.nftrace_active,
-                    has_active_policy: st.last_ir.is_some(),
-                },
+                Ok(Ok(deleted)) => {
+                    if let Some(env) = st.last_env.as_mut() {
+                        for lbl in &labels {
+                            env.revoked_ct_labels.insert(*lbl);
+                            let pair = (lbl.rule_uid, lbl.rule_gen);
+                            if !env.revocation_overlay.revoked_ct_labels.contains(&pair) {
+                                env.revocation_overlay.revoked_ct_labels.push(pair);
+                            }
+                        }
+                    }
+                    PrivilegedResponse::Ok {
+                        detail: "revocation enforced in @revoked_rule_gens + ctnetlink".to_owned(),
+                        ct_deleted: deleted,
+                        boot_lockdown: st.boot_lockdown_active,
+                        nftrace_active: st.nftrace_active,
+                        has_active_policy: st.last_ir.is_some(),
+                    }
+                }
                 Ok(Err(e)) => PrivilegedResponse::Error {
                     message: e.to_string(),
                 },
@@ -611,14 +697,8 @@ pub async fn process_request(
             let st = dp_state.lock().await;
             if let Some(raw_path) = luks2_header_path {
                 let p = PathBuf::from(&raw_path);
-                if !p.is_absolute()
-                    || p.components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return PrivilegedResponse::Error {
-                        message: "luks2_header_path обязан быть абсолютным путём без '..'"
-                            .to_owned(),
-                    };
+                if let Err(msg) = validate_luks2_shred_path(&p) {
+                    return PrivilegedResponse::Error { message: msg };
                 }
                 let nl_lock = Arc::clone(&st.netlink_lock);
                 let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -660,7 +740,9 @@ pub async fn process_request(
         } => {
             let st = dp_state.lock().await;
             let nl_lock = Arc::clone(&st.netlink_lock);
-            let allowed = allowed_uids.to_vec();
+            // Для handoff_socket NFQUEUE проверяем выделенный UID непривилегированного `_fwl7`,
+            // не предоставляя `_fwl7` доступ к управляющему `privileged.sock`!
+            let l7_allowed = resolve_allowed_uids(&["root", "_fwl7"], &[0, 944]);
             let res = tokio::task::spawn_blocking(move || -> Result<usize, PrivilegedError> {
                 let _guard = nl_lock
                     .lock()
@@ -670,7 +752,7 @@ pub async fn process_request(
                     copy_range,
                     queue_maxlen,
                     &handoff_socket,
-                    &allowed,
+                    &l7_allowed,
                 )
             })
             .await;
@@ -839,6 +921,50 @@ pub async fn process_request(
                     message: format!("spawn_blocking error: {e}"),
                 },
             }
+        }
+    }
+}
+
+fn validate_luks2_shred_path(p: &Path) -> Result<(), String> {
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("luks2_header_path обязан быть абсолютным путём без '..'".to_owned());
+    }
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("не удалось проверить цель LUKS2 shred {}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("запрещён crypto-shred по симлинку {}", p.display()));
+    }
+    #[cfg(unix)]
+    let is_block = {
+        use std::os::unix::fs::FileTypeExt as _;
+        meta.file_type().is_block_device()
+    };
+    #[cfg(not(unix))]
+    let is_block = false;
+
+    if p.starts_with("/dev/") && is_block {
+        return Ok(());
+    }
+    #[cfg(feature = "appliance-release")]
+    {
+        Err(format!(
+            "в appliance-release crypto-shred разрешён строго для блочного устройства /dev/* (получено {})",
+            p.display()
+        ))
+    }
+    #[cfg(not(feature = "appliance-release"))]
+    {
+        let allowed_test_dir = p.starts_with("/tmp/") || p.starts_with("/var/lib/firewall/");
+        if allowed_test_dir && meta.file_type().is_file() {
+            Ok(())
+        } else {
+            Err(format!(
+                "недопустимая цель LUKS2 crypto-shred {}: разрешены блочные устройства /dev/* (или тестовые файлы в /tmp и /var/lib/firewall)",
+                p.display()
+            ))
         }
     }
 }

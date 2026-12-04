@@ -22,6 +22,8 @@ pub struct BondHealthReport {
     pub bond_name: String,
     pub active_slaves: u8,
     pub min_links: u8,
+    #[serde(default)]
+    pub total_slaves: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,10 +109,10 @@ impl HaStateMachine {
             .bonds
             .iter()
             .find(|b| b.active_slaves < b.min_links.max(1));
-        let bond_degraded_ok = inputs
-            .bonds
-            .iter()
-            .find(|b| b.active_slaves >= b.min_links.max(1) && b.active_slaves <= b.min_links);
+        let bond_degraded_ok = inputs.bonds.iter().find(|b| {
+            let effective_total = b.total_slaves.max(b.min_links);
+            b.active_slaves >= b.min_links.max(1) && b.active_slaves < effective_total
+        });
 
         match self.state {
             HaNodeState::Active | HaNodeState::DegradedActive => {
@@ -131,15 +133,28 @@ impl HaStateMachine {
                     };
                 }
 
-                // 2. Потеря И peer, И witness -> защита от split-brain (`FencedStandby`)!
+                // 1б. Разрешение Active-Active split-brain: если peer утверждает Active,
+                // а у нас нет действующего lease от witness -> немедленный demote в Standby!
+                if inputs.peer_reachable
+                    && inputs.peer_claims_active
+                    && (!inputs.witness_reachable || !inputs.witness_grants_lease)
+                {
+                    self.state = HaNodeState::Standby;
+                    return HaTransitionAction::DemoteToStandby {
+                        fenced: false,
+                        reason: "обнаружен активный peer без нашего witness-lease (защита от Active-Active)"
+                            .to_owned(),
+                    };
+                }
+
+                // 2. Потеря peer без действующего witness-lease -> защита от split-brain (`FencedStandby`)!
                 if self.missed_peer_heartbeats >= self.failover_threshold
-                    && !inputs.witness_reachable
+                    && (!inputs.witness_reachable || !inputs.witness_grants_lease)
                 {
                     self.state = HaNodeState::FencedStandby;
                     return HaTransitionAction::DemoteToStandby {
                         fenced: true,
-                        reason: "двойной отказ (peer + witness недоступны): FencedStandby"
-                            .to_owned(),
+                        reason: "потеря peer без кворума witness: FencedStandby".to_owned(),
                     };
                 }
 

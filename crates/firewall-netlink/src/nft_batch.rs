@@ -144,6 +144,63 @@ impl NftNetlinkClient {
         self.sock.transact_ack(buf.as_slice(), &seqs)
     }
 
+    /// Инкрементально добавляет (`delete = false`) или удаляет (`delete = true`) интервальные элементы
+    /// в существующем наборе `set_name` без полного пересоздания таблицы (`DESTROYTABLE` + `NEWTABLE`).
+    pub fn update_set_interval_elements(
+        &mut self,
+        table_name: &str,
+        set_name: &str,
+        elems: &[crate::nft_compiler::SetElemSpec],
+        delete: bool,
+    ) -> Result<(), NetlinkError> {
+        if elems.is_empty() {
+            return Ok(());
+        }
+        let mut buf = NlBuf::new();
+        let mut seqs = Vec::new();
+        let s_begin = self.sock.next_seq();
+        push_batch_begin(&mut buf, s_begin);
+
+        let msg_type = if delete {
+            crate::uapi::NFT_MSG_DELSETELEM
+        } else {
+            NFT_MSG_NEWSETELEM
+        };
+        let extra_flags = if delete { 0 } else { NLM_F_CREATE };
+        for chunk in split_set_elem_chunks(elems, 128) {
+            let se = self.sock.next_seq();
+            seqs.push(se);
+            let me = buf.begin_nlmsg(
+                nfnl_msg_type(NFNL_SUBSYS_NFTABLES, msg_type),
+                ack_flags(extra_flags),
+                se,
+            );
+            buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+            buf.attr_str(NFTA_SET_ELEM_LIST_TABLE, table_name);
+            buf.attr_str(NFTA_SET_ELEM_LIST_SET, set_name);
+            buf.nested(NFTA_SET_ELEM_LIST_ELEMENTS, |el| {
+                for elem in chunk {
+                    el.nested(NFTA_LIST_ELEM, |e| {
+                        e.nested(NFTA_SET_ELEM_KEY, |k| {
+                            k.attr(NFTA_DATA_VALUE, &elem.key);
+                        });
+                        if elem.is_interval_end {
+                            e.attr_be32(
+                                NFTA_SET_ELEM_FLAGS,
+                                crate::uapi::NFTA_SET_ELEM_F_INTERVAL_END,
+                            );
+                        }
+                    });
+                }
+            });
+            buf.end_nlmsg(me);
+        }
+
+        let s_end = self.sock.next_seq();
+        push_batch_end(&mut buf, s_end);
+        self.sock.transact_ack(buf.as_slice(), &seqs)
+    }
+
     /// Собирает транзакционный батч без отправки (удобно для детерминированных unit-тестов и отладки).
     #[must_use]
     pub fn build_apply_batch(

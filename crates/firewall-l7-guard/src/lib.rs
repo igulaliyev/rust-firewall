@@ -172,31 +172,74 @@ impl L7GuardEngine {
         key: FlowTrackKey,
     ) -> L7VerdictDecision {
         if pkt.is_reply_dir {
-            // Ответный QUIC-пакет от сервера: подтверждаем двусторонний handshake, если ClientHello уже валидирован
+            // Ответный QUIC-пакет от сервера: принимаем только реальный QUIC Long Header Initial (>= 64B, type=Initial)
+            // чтобы произвольный 1-байтовый UDP-пакет не мог выдать `MARK_IPS_BYPASS`!
             let server_port = key.dst_port;
-            let (validated, alpn, sni, ja4) = {
+            let looks_like_quic_server_initial = pkt.payload.len() >= 64
+                && (pkt.payload[0] & 0xC0) == 0xC0
+                && matches!((pkt.payload[0] & 0x30) >> 4, 0 | 1);
+            let mut dropped_ctx: Option<(Option<String>, Option<String>, Option<String>)> = None;
+            let (validated, already_done, alpn, offered_alpns, sni, ja4) = {
                 let st = self.reassembly.get_or_insert(key, pkt.now_unix);
-                if st.client_hello_validated && !pkt.payload.is_empty() {
-                    st.server_hello_validated = true;
+                if st.dropped_permanently {
+                    dropped_ctx =
+                        Some((st.sni.clone(), st.negotiated_alpn.clone(), st.ja4.clone()));
+                    (false, false, None, Vec::new(), None, None)
+                } else {
+                    if st.client_hello_validated && looks_like_quic_server_initial {
+                        st.server_hello_validated = true;
+                    }
+                    (
+                        st.client_hello_validated && st.server_hello_validated,
+                        st.inspection_completed,
+                        st.negotiated_alpn.clone(),
+                        st.client_offered_alpns.clone(),
+                        st.sni.clone(),
+                        st.ja4.clone(),
+                    )
                 }
-                (
-                    st.client_hello_validated && st.server_hello_validated,
-                    st.negotiated_alpn.clone(),
-                    st.sni.clone(),
-                    st.ja4.clone(),
-                )
             };
+            if let Some((drop_sni, drop_alpn, drop_ja4)) = dropped_ctx {
+                return self.drop_with_event(
+                    pkt,
+                    "flow_previously_dropped",
+                    drop_sni,
+                    drop_alpn,
+                    drop_ja4,
+                    None,
+                    None,
+                );
+            }
+            if already_done {
+                return L7VerdictDecision {
+                    verdict: NfqVerdict::Accept,
+                    set_mark: None,
+                    event: None,
+                };
+            }
             if validated {
-                return self.finalize_bilateral_verdict(
+                let dec = self.finalize_bilateral_verdict(
                     pkt,
                     profile,
                     server_port,
                     alpn,
+                    &offered_alpns,
+                    false,
                     sni,
                     ja4,
                     None,
                     None,
                 );
+                let (old_b, new_b) = {
+                    let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+                    let ob = st.accounted_bytes();
+                    st.inspection_completed = true;
+                    st.quic_client_buf.clear();
+                    st.quic_client_buf.shrink_to_fit();
+                    (ob, st.accounted_bytes())
+                };
+                self.reassembly.account_delta_and_evict(&key, old_b, new_b);
+                return dec;
             }
             return L7VerdictDecision {
                 verdict: NfqVerdict::Accept,
@@ -219,6 +262,28 @@ impl L7GuardEngine {
         }
 
         let Some(qi) = decrypt_and_parse_quic_initial(pkt.payload) else {
+            // Поддержка фрагментированного 2-пакетного PQ QUIC Initial (ClientHello > 1200B):
+            let is_long_initial = pkt.payload.len() >= 128 && (pkt.payload[0] & 0xF0) == 0xC0;
+            if is_long_initial {
+                let (old_b, new_b, total_pkts) = {
+                    let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+                    let ob = st.accounted_bytes();
+                    if st.quic_client_buf.len() < 4096 {
+                        let take = (4096 - st.quic_client_buf.len()).min(pkt.payload.len());
+                        st.quic_client_buf.extend_from_slice(&pkt.payload[..take]);
+                    }
+                    let pkts = st.c2s.packets_seen().saturating_add(1);
+                    (ob, st.accounted_bytes(), pkts)
+                };
+                self.reassembly.account_delta_and_evict(&key, old_b, new_b);
+                if total_pkts <= 2 {
+                    return L7VerdictDecision {
+                        verdict: NfqVerdict::Accept,
+                        set_mark: None,
+                        event: None,
+                    };
+                }
+            }
             if profile.enforce_protocol_on_port && matches!(pkt.dst_port, 443 | 8443) {
                 return self.drop_with_event(
                     pkt,
@@ -255,11 +320,17 @@ impl L7GuardEngine {
             return drop_dec;
         }
 
-        let st = self.reassembly.get_or_insert(key, pkt.now_unix);
-        st.client_hello_validated = true;
-        st.sni = ch.sni;
-        st.ja4 = Some(ch.ja4);
-        st.negotiated_alpn = ch.alpns.first().cloned();
+        let (old_b, new_b) = {
+            let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+            let ob = st.accounted_bytes();
+            st.client_hello_validated = true;
+            st.sni = ch.sni;
+            st.ja4 = Some(ch.ja4);
+            st.client_offered_alpns = ch.alpns.clone();
+            st.negotiated_alpn = ch.alpns.first().cloned();
+            (ob, st.accounted_bytes())
+        };
+        self.reassembly.account_delta_and_evict(&key, old_b, new_b);
 
         // Никогда не выдаём Stream Bypass на одностороннем ClientHello! Ждём ответ сервера.
         L7VerdictDecision {
@@ -275,6 +346,43 @@ impl L7GuardEngine {
         profile: &IpsProfileConfig,
         key: FlowTrackKey,
     ) -> L7VerdictDecision {
+        // Проверяем терминальные состояния потока ДО ресборки (защита от обрыва `allow_no_bypass` на 12 КиБ
+        // и защита от обхода gap-insertion после `HandshakeSizeOverflow`!)
+        let mut dropped_ctx = None;
+        let mut already_done = false;
+        {
+            let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+            if st.dropped_permanently {
+                dropped_ctx = Some((
+                    st.sni.clone(),
+                    st.negotiated_alpn.clone(),
+                    st.ja4.clone(),
+                    st.ja4s.clone(),
+                    st.ja4x.clone(),
+                ));
+            } else if st.inspection_completed {
+                already_done = true;
+            }
+        }
+        if let Some((drop_sni, drop_alpn, drop_ja4, drop_ja4s, drop_ja4x)) = dropped_ctx {
+            return self.drop_with_event(
+                pkt,
+                "tcp_flow_permanently_dropped",
+                drop_sni,
+                drop_alpn,
+                drop_ja4,
+                drop_ja4s,
+                drop_ja4x,
+            );
+        }
+        if already_done {
+            return L7VerdictDecision {
+                verdict: NfqVerdict::Accept,
+                set_mark: None,
+                event: None,
+            };
+        }
+
         if pkt.payload.is_empty() {
             return L7VerdictDecision {
                 verdict: NfqVerdict::Accept,
@@ -283,9 +391,10 @@ impl L7GuardEngine {
             };
         }
 
-        let stream_res = {
+        let (stream_res, old_bytes, new_bytes) = {
             let st = self.reassembly.get_or_insert(key, pkt.now_unix);
-            if pkt.is_reply_dir {
+            let ob = st.accounted_bytes();
+            let res = if pkt.is_reply_dir {
                 match st.s2c.push_tcp_segment(pkt.tcp_seq, pkt.payload) {
                     Ok(_) => Ok(st.s2c.contiguous_prefix().to_vec()),
                     Err(e) => Err(e),
@@ -295,13 +404,26 @@ impl L7GuardEngine {
                     Ok(_) => Ok(st.c2s.contiguous_prefix().to_vec()),
                     Err(e) => Err(e),
                 }
-            }
+            };
+            let nb = st.accounted_bytes();
+            (res, ob, nb)
         };
+        self.reassembly
+            .account_delta_and_evict(&key, old_bytes, new_bytes);
 
         let assembled = match stream_res {
             Ok(b) => b,
             Err(ev) => {
-                self.reassembly.remove(&key);
+                // НЕ удаляем ключ (иначе следующие сегменты обойдут DPI): фиксируем `dropped_permanently` и чистим буферы!
+                let (ob, nb) = {
+                    let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+                    let ob = st.accounted_bytes();
+                    st.dropped_permanently = true;
+                    st.c2s.clear_buffers();
+                    st.s2c.clear_buffers();
+                    (ob, st.accounted_bytes())
+                };
+                self.reassembly.account_delta_and_evict(&key, ob, nb);
                 return self.drop_with_event(
                     pkt,
                     &format!("tcp_reassembly_evasion:{ev:?}"),
@@ -320,7 +442,15 @@ impl L7GuardEngine {
                 && matches!(pkt.dst_port, 443 | 8443)
                 && let Some(anom) = detect_non_tls_cleartext(&assembled)
             {
-                self.reassembly.remove(&key);
+                let (ob, nb) = {
+                    let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+                    let ob = st.accounted_bytes();
+                    st.dropped_permanently = true;
+                    st.c2s.clear_buffers();
+                    st.s2c.clear_buffers();
+                    (ob, st.accounted_bytes())
+                };
+                self.reassembly.account_delta_and_evict(&key, ob, nb);
                 return self.drop_with_event(
                     pkt,
                     &format!("protocol_port_mismatch:{anom:?}"),
@@ -334,16 +464,30 @@ impl L7GuardEngine {
 
             if let Some(ch) = parse_tls_record_client_hello(&assembled) {
                 if let Some(drop_dec) = self.check_client_hello_policy(pkt, profile, &ch) {
-                    self.reassembly.remove(&key);
+                    let (ob, nb) = {
+                        let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+                        let ob = st.accounted_bytes();
+                        st.dropped_permanently = true;
+                        st.c2s.clear_buffers();
+                        st.s2c.clear_buffers();
+                        (ob, st.accounted_bytes())
+                    };
+                    self.reassembly.account_delta_and_evict(&key, ob, nb);
                     return drop_dec;
                 }
-                let st = self.reassembly.get_or_insert(key, pkt.now_unix);
-                st.client_hello_validated = true;
-                st.sni = ch.sni;
-                st.ja4 = Some(ch.ja4);
-                if st.negotiated_alpn.is_none() {
-                    st.negotiated_alpn = ch.alpns.first().cloned();
-                }
+                let (ob, nb) = {
+                    let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+                    let ob = st.accounted_bytes();
+                    st.client_hello_validated = true;
+                    st.sni = ch.sni;
+                    st.ja4 = Some(ch.ja4);
+                    st.client_offered_alpns = ch.alpns.clone();
+                    if st.negotiated_alpn.is_none() {
+                        st.negotiated_alpn = ch.alpns.first().cloned();
+                    }
+                    (ob, st.accounted_bytes())
+                };
+                self.reassembly.account_delta_and_evict(&key, ob, nb);
             }
             return L7VerdictDecision {
                 verdict: NfqVerdict::Accept,
@@ -356,7 +500,15 @@ impl L7GuardEngine {
         let ja4x = compute_ja4x_from_tls12_certificate_record(&assembled);
         if let Some(sh) = parse_tls_record_server_hello(&assembled) {
             if sh.is_legacy_tls && profile.enforce_protocol_on_port {
-                self.reassembly.remove(&key);
+                let (ob, nb) = {
+                    let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+                    let ob = st.accounted_bytes();
+                    st.dropped_permanently = true;
+                    st.c2s.clear_buffers();
+                    st.s2c.clear_buffers();
+                    (ob, st.accounted_bytes())
+                };
+                self.reassembly.account_delta_and_evict(&key, ob, nb);
                 return self.drop_with_event(
                     pkt,
                     "legacy_tls_server_hello_blocked",
@@ -367,7 +519,8 @@ impl L7GuardEngine {
                     ja4x,
                 );
             }
-            let (client_ok, sni, ja4, alpn) = {
+            let server_alpn_encrypted = sh.chosen_alpn.is_none();
+            let (client_ok, sni, ja4, alpn, offered_alpns) = {
                 let st = self.reassembly.get_or_insert(key, pkt.now_unix);
                 st.server_hello_validated = true;
                 st.ja4s = Some(sh.ja4s.clone());
@@ -382,19 +535,34 @@ impl L7GuardEngine {
                     st.sni.clone(),
                     st.ja4.clone(),
                     st.negotiated_alpn.clone(),
+                    st.client_offered_alpns.clone(),
                 )
             };
             if client_ok {
-                return self.finalize_bilateral_verdict(
+                let dec = self.finalize_bilateral_verdict(
                     pkt,
                     profile,
                     key.dst_port,
                     alpn,
+                    &offered_alpns,
+                    server_alpn_encrypted,
                     sni,
                     ja4,
                     Some(sh.ja4s),
                     ja4x,
                 );
+                // Помечаем рукопожатие завершённым и освобождаем буферы — последующие >12 КиБ данные
+                // в режиме `allow_no_bypass` не будут оборваны!
+                let (ob, nb) = {
+                    let st = self.reassembly.get_or_insert(key, pkt.now_unix);
+                    let ob = st.accounted_bytes();
+                    st.inspection_completed = true;
+                    st.c2s.clear_buffers();
+                    st.s2c.clear_buffers();
+                    (ob, st.accounted_bytes())
+                };
+                self.reassembly.account_delta_and_evict(&key, ob, nb);
+                return dec;
             }
         }
 
@@ -467,21 +635,32 @@ impl L7GuardEngine {
         profile: &IpsProfileConfig,
         server_port: u16,
         alpn: Option<String>,
+        client_offered_alpns: &[String],
+        server_alpn_encrypted: bool,
         sni: Option<String>,
         ja4: Option<String>,
         ja4s: Option<String>,
         ja4x: Option<String>,
     ) -> L7VerdictDecision {
         // Строгий двусторонний Stream Bypass:
-        // НИКОГДА не выдаётся на never_bypass_ports, never_bypass_alpn, при force_no_fastpath,
+        // НИКОГДА не выдаётся на never_bypass_ports, never_bypass_alpn (включая ЛЮБОЙ предложенный клиентом
+        // запрещённый ALPN при зашифрованном TLS 1.3 EncryptedExtensions!), при force_no_fastpath,
         // MARK_IPS_NO_FASTPATH или MARK_IPS_DEEP_DPI_REQ!
         let port_forbidden = self.cfg.never_bypass_ports.contains(&server_port);
-        let alpn_forbidden = alpn.as_ref().is_some_and(|a| {
+        let chosen_alpn_forbidden = alpn.as_ref().is_some_and(|a| {
             self.cfg
                 .never_bypass_alpn
                 .iter()
                 .any(|f| f.eq_ignore_ascii_case(a))
         });
+        let offered_alpn_forbidden = server_alpn_encrypted
+            && client_offered_alpns.iter().any(|a| {
+                self.cfg
+                    .never_bypass_alpn
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(a))
+            });
+        let alpn_forbidden = chosen_alpn_forbidden || offered_alpn_forbidden;
         let alpn_allowed = alpn
             .as_ref()
             .is_some_and(|a| self.bypass_allowed_alpns.contains(a));
@@ -560,19 +739,26 @@ impl L7GuardEngine {
     }
 }
 
-/// Неблокирующий writer событий `L7GuardEvent` в `/run/firewall-telemetry/l7-guard.sock` (`unix_stream`).
-/// При переполнении сокета телеметрии событие отбрасывается БЕЗ блокировки inline data plane!
+/// Неблокирующий writer событий `L7GuardEvent` в `/run/firewall-telemetry/l7-guard.sock`.
+/// Сначала использует `UnixDatagram` (`SOCK_DGRAM` nonblocking, без блокирующего `connect()`),
+/// с fallback на `UnixStream` для совместимости с тестовыми слушателями.
 pub fn try_emit_event_nonblocking(sock_path: &Path, event: &L7GuardEvent) -> bool {
+    let Ok(mut line) = serde_json::to_string(event) else {
+        return false;
+    };
+    line.push('\n');
+    if let Ok(dgram) = std::os::unix::net::UnixDatagram::unbound()
+        && dgram.set_nonblocking(true).is_ok()
+        && dgram.send_to(line.as_bytes(), sock_path).is_ok()
+    {
+        return true;
+    }
     let Ok(mut stream) = UnixStream::connect(sock_path) else {
         return false;
     };
     if stream.set_nonblocking(true).is_err() {
         return false;
     }
-    let Ok(mut line) = serde_json::to_string(event) else {
-        return false;
-    };
-    line.push('\n');
     stream.write_all(line.as_bytes()).is_ok()
 }
 

@@ -111,6 +111,30 @@ pub fn parse_psi_some_avg10_x100(content: &str) -> u32 {
     0
 }
 
+/// Вычисляет мгновенную дельту `softirq%` (в десятых долях процента `x10`) по каждому ядру
+/// между двумя снимками `/proc/stat` вместо накопленного среднего с момента загрузки.
+#[must_use]
+pub fn compute_softirq_percent_delta(
+    prev: &[CoreSoftirqStat],
+    curr: &[CoreSoftirqStat],
+) -> Vec<(u32, u16)> {
+    let mut out = Vec::with_capacity(curr.len());
+    for c in curr {
+        let pct_x10 = if let Some(p) = prev.iter().find(|p| p.core_id == c.core_id) {
+            let dt_total = c.total_ticks.saturating_sub(p.total_ticks);
+            let dt_softirq = c.softirq_ticks.saturating_sub(p.softirq_ticks);
+            dt_softirq
+                .saturating_mul(1000)
+                .checked_div(dt_total)
+                .map_or(0, |v| u16::try_from(v).unwrap_or(1000))
+        } else {
+            c.softirq_pct_x10
+        };
+        out.push((c.core_id, pct_x10));
+    }
+    out
+}
+
 /// Собирает актуальный `SystemHealthSnapshot` с заданного корня `/proc` (обычно `Path::new("/proc")`).
 #[must_use]
 pub fn collect_system_health(

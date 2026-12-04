@@ -32,6 +32,10 @@ pub struct ConntrackEntrySummary {
     pub l4_proto: Option<u8>,
     pub src_ip: Option<IpAddr>,
     pub dst_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub reply_src_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub reply_dst_ip: Option<IpAddr>,
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
     pub tcp_state: Option<u8>,
@@ -107,19 +111,21 @@ impl CtNetlinkClient {
         })
     }
 
-    /// Удаляет активные сессии, чей `src_ip` или `dst_ip` попадает в `cidrs` (`EDL DENY` / `Posture Quarantine`).
+    /// Удаляет активные сессии, чей `orig` или `reply` IP (`src`/`dst`, включая DNAT-цели!) попадает в `cidrs`.
     pub fn delete_by_cidrs(&mut self, cidrs: &[IpNet]) -> Result<usize, NetlinkError> {
         if cidrs.is_empty() {
             return Ok(0);
         }
         self.delete_matching(|entry| {
-            let src_hit = entry
-                .src_ip
-                .is_some_and(|ip| cidrs.iter().any(|c| c.contains(&ip)));
-            let dst_hit = entry
-                .dst_ip
-                .is_some_and(|ip| cidrs.iter().any(|c| c.contains(&ip)));
-            src_hit || dst_hit
+            [
+                entry.src_ip,
+                entry.dst_ip,
+                entry.reply_src_ip,
+                entry.reply_dst_ip,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|ip| cidrs.iter().any(|c| c.contains(&ip)))
         })
     }
 
@@ -180,6 +186,8 @@ impl CtNetlinkClient {
 }
 
 /// Собирает бинарное сообщение `IPCTNL_MSG_CT_NEW` для HA promote (используется и в живом ядре, и в unit-тестах).
+/// Валидирует структуру сырых кортежей `CTA_TUPLE_ORIG` и `CTA_TUPLE_REPLY` на соответствие заявленным IP-адресам
+/// (исключает инъекцию произвольных Netlink-атрибутов в обход санитарного фильтра HA).
 pub fn build_ha_promote_ct_new_msg(
     entry: &ConntrackEntrySummary,
     sanitized_mark: u32,
@@ -189,6 +197,60 @@ pub fn build_ha_promote_ct_new_msg(
     if entry.tuple_orig_raw.is_empty() || entry.tuple_reply_raw.is_empty() {
         return Err(NetlinkError::CompileError(
             "HA promote требует оба кортежа CTA_TUPLE_ORIG и CTA_TUPLE_REPLY".to_owned(),
+        ));
+    }
+    let (mut raw_orig_src, mut raw_orig_dst, mut raw_orig_p, mut _p1, mut _p2) =
+        (None, None, None, None, None);
+    let (mut raw_rep_src, mut raw_rep_dst, mut _rp, mut _p3, mut _p4) =
+        (None, None, None, None, None);
+    if iter_nlas(&entry.tuple_orig_raw).is_err() || iter_nlas(&entry.tuple_reply_raw).is_err() {
+        return Err(NetlinkError::CompileError(
+            "повреждённые сырые NLA-кортежи в HA promote".to_owned(),
+        ));
+    }
+    parse_tuple_fields(
+        &entry.tuple_orig_raw,
+        &mut raw_orig_src,
+        &mut raw_orig_dst,
+        &mut raw_orig_p,
+        &mut _p1,
+        &mut _p2,
+    );
+    parse_tuple_fields(
+        &entry.tuple_reply_raw,
+        &mut raw_rep_src,
+        &mut raw_rep_dst,
+        &mut _rp,
+        &mut _p3,
+        &mut _p4,
+    );
+    // Если в сырых кортежах присутствуют IP, они обязаны совпадать с проверенными полями ConntrackEntrySummary
+    if let (Some(decl), Some(raw)) = (entry.src_ip, raw_orig_src)
+        && decl != raw
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение src_ip и сырого CTA_TUPLE_ORIG при HA promote".to_owned(),
+        ));
+    }
+    if let (Some(decl), Some(raw)) = (entry.dst_ip, raw_orig_dst)
+        && decl != raw
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение dst_ip и сырого CTA_TUPLE_ORIG при HA promote".to_owned(),
+        ));
+    }
+    if let (Some(decl), Some(raw)) = (entry.reply_src_ip, raw_rep_src)
+        && decl != raw
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение reply_src_ip и сырого CTA_TUPLE_REPLY при HA promote".to_owned(),
+        ));
+    }
+    if let (Some(decl), Some(raw)) = (entry.reply_dst_ip, raw_rep_dst)
+        && decl != raw
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение reply_dst_ip и сырого CTA_TUPLE_REPLY при HA promote".to_owned(),
         ));
     }
     let mut buf = NlBuf::new();
@@ -253,6 +315,8 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
     let mut l4_proto = None;
     let mut src_ip = None;
     let mut dst_ip = None;
+    let mut reply_src_ip = None;
+    let mut reply_dst_ip = None;
     let mut src_port = None;
     let mut dst_port = None;
     let mut tcp_state = None;
@@ -272,6 +336,17 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
             }
             CTA_TUPLE_REPLY => {
                 tuple_reply_raw = attr.payload.to_vec();
+                let mut _rep_proto = None;
+                let mut _rep_sp = None;
+                let mut _rep_dp = None;
+                parse_tuple_fields(
+                    attr.payload,
+                    &mut reply_src_ip,
+                    &mut reply_dst_ip,
+                    &mut _rep_proto,
+                    &mut _rep_sp,
+                    &mut _rep_dp,
+                );
             }
             CTA_ID if attr.payload.len() == 4 => {
                 ct_id = Some(u32::from_be_bytes([
@@ -343,6 +418,8 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
         l4_proto,
         src_ip,
         dst_ip,
+        reply_src_ip,
+        reply_dst_ip,
         src_port,
         dst_port,
         tcp_state,
@@ -350,6 +427,25 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
         tuple_reply_raw,
         zone_raw,
     })
+}
+
+/// Извлекает пару `(src_ip, dst_ip)` из сырого NLA-кортежа `CTA_TUPLE_ORIG` или `CTA_TUPLE_REPLY`.
+#[must_use]
+pub fn extract_tuple_ips(tuple_raw: &[u8]) -> (Option<IpAddr>, Option<IpAddr>) {
+    let mut src = None;
+    let mut dst = None;
+    let mut _proto = None;
+    let mut _sp = None;
+    let mut _dp = None;
+    parse_tuple_fields(
+        tuple_raw,
+        &mut src,
+        &mut dst,
+        &mut _proto,
+        &mut _sp,
+        &mut _dp,
+    );
+    (src, dst)
 }
 
 fn parse_tuple_fields(
