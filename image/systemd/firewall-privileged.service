@@ -1,13 +1,17 @@
 [Unit]
 Description=Rust Firewall Privileged Netlink & Sysctl Broker
 DefaultDependencies=no
+Conflicts=nftables.service
 Before=network-pre.target firewall-agent.service
 After=local-fs.target
 
 [Service]
-Type=simple
+Type=notify
+User=root
+Group=_fwctrl
+UMask=0007
 ExecStart=/usr/bin/firewall-privileged
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=yes
 ProtectSystem=strict

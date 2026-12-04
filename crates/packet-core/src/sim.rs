@@ -63,7 +63,7 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedPacket, ParseError> {
     let l2 = parse_ethernet(frame)?;
     let l3_slice = &frame[l2.header_len..];
 
-    let (l3, l3_len, l4_proto, is_fragment) = match l2.ether_type {
+    let (l3, l3_len, l3_packet_end, l4_proto, is_non_first_fragment) = match l2.ether_type {
         ETHERTYPE_ARP => {
             let arp = parse_arp(l3_slice)?;
             let total = l2.header_len + arp.header_len;
@@ -76,18 +76,22 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedPacket, ParseError> {
         }
         ETHERTYPE_IPV4 => {
             let v4 = parse_ipv4(l3_slice)?;
+            let end = (l2.header_len + usize::from(v4.total_len)).min(frame.len());
             (
                 NetworkLayer::Ipv4(v4),
                 v4.header_len,
+                end,
                 v4.protocol,
-                v4.is_fragment(),
+                v4.frag_offset_bytes > 0,
             )
         }
         ETHERTYPE_IPV6 => {
             let v6 = parse_ipv6(l3_slice)?;
+            let end = (l2.header_len + 40 + usize::from(v6.payload_len)).min(frame.len());
             (
                 NetworkLayer::Ipv6(v6),
                 v6.header_len,
+                end,
                 v6.upper_layer_proto,
                 v6.frag_offset_bytes > 0,
             )
@@ -103,16 +107,17 @@ pub fn parse_frame(frame: &[u8]) -> Result<ParsedPacket, ParseError> {
     };
 
     let l4_offset = l2.header_len + l3_len;
-    if is_fragment || l4_offset >= frame.len() {
+    if is_non_first_fragment || l4_offset >= l3_packet_end {
         return Ok(ParsedPacket {
             l2,
             l3,
             l4: TransportLayer::NoneOrFragment,
-            header_end_offset: l4_offset,
+            header_end_offset: l4_offset.min(l3_packet_end),
         });
     }
 
-    let l4_slice = &frame[l4_offset..];
+    // Ограничиваем L4-срез точной границей L3-пакета (исключая L2 Ethernet padding!)
+    let l4_slice = &frame[l4_offset..l3_packet_end];
     let (l4, l4_len) = match l4_proto {
         PROTO_TCP => {
             let tcp = parse_tcp(l4_slice)?;

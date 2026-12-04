@@ -6,12 +6,13 @@ OUT_DIR="${SCRIPT_DIR}/out"
 mkdir -p "${OUT_DIR}"
 
 echo "[kernel-build] Сборка кэшируемого .deb ядра Linux 6.12 с CONFIG_TCP_AO=y (Debian trixie)..."
-if [[ ! -d /usr/src/linux-source-6.12 ]]; then
-    echo "Требуется пакет linux-source-6.12 для полной офлайн пересборки ядра." >&2
+if [[ ! -f /usr/src/linux-source-6.12.tar.xz ]]; then
+    echo "Требуется архив /usr/src/linux-source-6.12.tar.xz (пакет linux-source-6.12) для полной офлайн пересборки ядра." >&2
     exit 1
 fi
 
 WORK_DIR="${OUT_DIR}/build"
+rm -rf "${WORK_DIR}"
 mkdir -p "${WORK_DIR}"
 tar -xf /usr/src/linux-source-6.12.tar.xz -C "${WORK_DIR}"
 cd "${WORK_DIR}/linux-source-6.12"

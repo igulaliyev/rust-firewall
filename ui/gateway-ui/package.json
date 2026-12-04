@@ -2,6 +2,8 @@
   "name": "gateway-ui",
   "version": "0.1.0",
   "private": true,
+  "license": "AGPL-3.0-only",
+  "author": "Gulaliyev Ilkin Ilyar oglu <igulaliyev@outlook.com>",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",

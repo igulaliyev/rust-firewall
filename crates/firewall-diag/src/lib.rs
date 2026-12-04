@@ -1,20 +1,45 @@
-//! Подсистема безопасной диагностики (`DIAG-01` Headers-Only PCAPNG + `DIAG-03` Secret Redaction).
+//! Подсистема безопасной диагностики (`DIAG-01` Headers-Only PCAPNG, `DIAG-03` Secret Redaction,
+//! Anti-SSRF, непривилегированные пробы `ping`/`tcping`, санитизированный `support-bundle` и `self-check`).
 
+pub mod anti_ssrf;
 pub mod pcapng_ring;
+pub mod probe;
 pub mod redactor;
+pub mod self_check;
+pub mod support_bundle;
 
+pub use anti_ssrf::{SsrfPolicy, resolve_and_pin_target, validate_probe_ip};
 pub use pcapng_ring::{
-    CapturedHeaderPacket, HeadersOnlyPcapRing, MAX_PCAP_RING_BYTES, MAX_PCAP_TTL_SECS,
+    CapturedHeaderPacket, HeadersOnlyPcapRing, MAX_PCAP_PACKETS, MAX_PCAP_RING_BYTES,
+    MAX_PCAP_TTL_SECS,
 };
-pub use redactor::{redact_diagnostic_value, redact_text_secrets};
+pub use probe::{ProbeResult, icmp_ping_unprivileged, tcping_pinned};
+pub use redactor::{
+    redact_diagnostic_value, redact_text_secrets, sanitize_ansi_and_control, sanitize_report_text,
+};
+pub use self_check::{SelfCheckItem, SelfCheckReport, run_sysctl_self_check};
+pub use support_bundle::{
+    SanitizedSupportBundle, SupportBundleFile, SupportBundleManifest, SupportBundleManifestEntry,
+    build_sanitized_support_bundle,
+};
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use firewall_crypto::CryptoPan;
+    use ipnet::IpNet;
+    use zeroize::Zeroizing;
+
     use super::*;
 
     #[test]
-    fn headers_only_pcapng_strips_l7_payload_and_respects_ttl() {
-        let mut ring = HeadersOnlyPcapRing::new(4096, 60);
+    fn headers_only_pcapng_strips_l7_anonymizes_ips_and_respects_ttl() {
+        let cpan = match CryptoPan::from_seed(Zeroizing::new([0x5Au8; 32])) {
+            Ok(c) => c,
+            Err(e) => panic!("CryptoPan init failed: {e}"),
+        };
+        let mut ring = HeadersOnlyPcapRing::new_anonymized(4096, 60, cpan);
         // Ethernet (14) + IPv4 (20) + UDP (8) + secret L7 payload ("TOPSECRET_HTTP_COOKIE")
         let l7 = b"TOPSECRET_HTTP_COOKIE";
         let mut frame = Vec::new();
@@ -23,14 +48,14 @@ mod tests {
         frame.extend_from_slice(&0x0800u16.to_be_bytes());
         let total_len = u16::try_from(20 + 8 + l7.len()).unwrap_or(28);
         let mut ip = [
-            0x45, 0x00, 0x00, 0x00, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 1, 1, 1, 1,
+            0x45, 0x00, 0x00, 0x00, 0, 1, 0, 0, 64, 17, 0x12, 0x34, 10, 0, 0, 2, 1, 1, 1, 1,
         ];
         ip[2..4].copy_from_slice(&total_len.to_be_bytes());
         frame.extend_from_slice(&ip);
         frame.extend_from_slice(&12345u16.to_be_bytes());
         frame.extend_from_slice(&53u16.to_be_bytes());
         frame.extend_from_slice(&u16::try_from(8 + l7.len()).unwrap_or(8).to_be_bytes());
-        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(&0xABCDu16.to_be_bytes());
         frame.extend_from_slice(l7);
 
         let kept = match ring.push_frame(&frame, 1000) {
@@ -39,6 +64,17 @@ mod tests {
         };
         assert_eq!(kept, 42); // Строго 14 + 20 + 8!
 
+        let stored = match ring.packets().front() {
+            Some(p) => p,
+            None => panic!("expected packet in ring"),
+        };
+        // Исходные IP 10.0.0.2 / 1.1.1.1 заменены Crypto-PAn, а checksums обнулены!
+        assert_ne!(&stored.headers_only[26..30], &[10, 0, 0, 2]);
+        assert_ne!(&stored.headers_only[30..34], &[1, 1, 1, 1]);
+        assert_eq!(&stored.headers_only[24..26], &[0, 0]);
+        assert_eq!(&stored.headers_only[40..42], &[0, 0]);
+        assert!(ring.current_bytes() >= std::mem::size_of::<CapturedHeaderPacket>() + 42);
+
         let pcapng = ring.export_pcapng_bytes(1010);
         assert!(pcapng.starts_with(&0x0A0D_0D0Au32.to_le_bytes()));
         assert!(!pcapng.windows(l7.len()).any(|w| w == l7));
@@ -46,15 +82,50 @@ mod tests {
         // Истечение TTL очищает кольцо
         let expired_export = ring.export_pcapng_bytes(1065);
         assert_eq!(ring.packet_count(), 0);
+        assert_eq!(ring.current_bytes(), 0);
         assert!(expired_export.len() < pcapng.len());
     }
 
     #[test]
-    fn diagnostic_redactor_scrubs_secrets_and_age_keys() {
+    fn diagnostic_redactor_scrubs_multiline_pem_jwt_cookie_and_lowercase_age_keys() {
+        let pem_and_tokens = "\
+line-ok
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0
+SECRET_KEY_BODY_LINE_2
+-----END OPENSSH PRIVATE KEY-----
+age-secret-key-pq-1lowercaseleak
+Authorization: Bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhZG1pbiJ9.signature123456
+Cookie: __Host-session=supersecretcookie
+after-ok
+";
+        let redacted = redact_text_secrets(pem_and_tokens);
+        assert!(!redacted.contains("SECRET_KEY_BODY_LINE_2"));
+        assert!(!redacted.contains("b3BlbnNza"));
+        assert!(!redacted.contains("age-secret-key-pq-1lowercaseleak"));
+        assert!(!redacted.contains("eyJhbGciOiJFZERTQSJ9"));
+        assert!(!redacted.contains("supersecretcookie"));
+        assert!(redacted.contains("line-ok"));
+        assert!(redacted.contains("after-ok"));
+
+        // PEM-маркер не в начале строки (например YAML/лог-префикс) также обязан редактироваться!
+        let prefixed_pem = "private_key: -----BEGIN PRIVATE KEY-----\nTOP_SECRET_PEM_BODY\n-----END PRIVATE KEY-----\nsafe-line\n";
+        let redacted_prefixed = redact_text_secrets(prefixed_pem);
+        assert!(!redacted_prefixed.contains("TOP_SECRET_PEM_BODY"));
+        assert!(!redacted_prefixed.contains("BEGIN PRIVATE KEY"));
+        assert!(redacted_prefixed.contains("safe-line"));
+
+        let ansi_xss = "\x1b[31m<script>alert(1)</script>\x1b[0m";
+        let safe = sanitize_report_text(ansi_xss);
+        assert!(!safe.contains('\x1b'));
+        assert!(!safe.contains("<script>"));
+        assert!(safe.contains("&lt;script&gt;"));
+
         let raw = serde_json::json!({
             "node_id": "fw-1",
             "admin_password_hash": "super-secret",
             "totp_secret": "JBSWY3DPEHPK3PXP",
+            "api_key": "k-999",
             "nested": {
                 "bootstrap_token": "tok-123",
                 "backup_line": "AGE-SECRET-KEY-PQ-1TESTSECRET"
@@ -64,8 +135,113 @@ mod tests {
         let serialized = clean.to_string();
         assert!(!serialized.contains("super-secret"));
         assert!(!serialized.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!serialized.contains("k-999"));
         assert!(!serialized.contains("tok-123"));
         assert!(!serialized.contains("AGE-SECRET-KEY-PQ-1TESTSECRET"));
         assert!(serialized.contains("fw-1"));
+    }
+
+    #[test]
+    fn anti_ssrf_blocks_loopback_metadata_cgnat_nat64_6to4_teredo_v4mapped_and_mgmt() {
+        let mgmt_net: IpNet = match "10.99.0.0/24".parse() {
+            Ok(n) => n,
+            Err(e) => panic!("bad ipnet: {e}"),
+        };
+        let policy = SsrfPolicy {
+            gateway_ips: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))],
+            vrf_mgmt_cidrs: vec![mgmt_net],
+            allow_rfc1918: false,
+        };
+
+        let forbidden: Vec<IpAddr> = vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 99, 0, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            match "::ffff:127.0.0.1".parse() {
+                Ok(a) => a,
+                Err(e) => panic!("{e}"),
+            },
+            match "::127.0.0.1".parse() {
+                Ok(a) => a,
+                Err(e) => panic!("{e}"),
+            },
+            match "64:ff9b::169.254.169.254".parse() {
+                Ok(a) => a,
+                Err(e) => panic!("{e}"),
+            },
+            match "2002:7f00:0001::1".parse() {
+                Ok(a) => a,
+                Err(e) => panic!("{e}"),
+            },
+            match "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse() {
+                Ok(a) => a,
+                Err(e) => panic!("{e}"),
+            },
+            match "fe80::1".parse() {
+                Ok(a) => a,
+                Err(e) => panic!("{e}"),
+            },
+            match "fd00::1".parse() {
+                Ok(a) => a,
+                Err(e) => panic!("{e}"),
+            },
+        ];
+
+        for ip in forbidden {
+            assert!(
+                validate_probe_ip(ip, &policy).is_err(),
+                "SSRF policy must block {ip}"
+            );
+        }
+
+        // Внешний публичный IP допускается
+        assert!(validate_probe_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), &policy).is_ok());
+        assert!(
+            resolve_and_pin_target("localhost", 443, &policy).is_err(),
+            "localhost must be blocked"
+        );
+        assert!(resolve_and_pin_target("localhost.", 443, &policy).is_err());
+        assert!(resolve_and_pin_target("db.corp.internal.", 443, &policy).is_err());
+        assert!(resolve_and_pin_target("printer.local.", 443, &policy).is_err());
+    }
+
+    #[test]
+    fn support_bundle_anonymizes_and_produces_sha256_manifest() {
+        let cpan = match CryptoPan::from_seed(Zeroizing::new([0x33u8; 32])) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        };
+        let doc = serde_json::json!({
+            "client_ip": "192.0.2.44",
+            "totp_secret": "SHOULD_VANISH",
+            "expr": "a < b && c > d"
+        });
+        let bundle = build_sanitized_support_bundle(
+            "2026-12-04T00:00:00Z",
+            &[("status.json", &doc)],
+            &[(
+                "journal.log",
+                "src=192.0.2.44\nAuthorization: Bearer topsecret\n",
+            )],
+            Some(&cpan),
+        );
+        assert_eq!(bundle.manifest.files.len(), 2);
+        assert!(bundle.manifest.privacy_anonymized);
+        // JSON-файл сохраняет `<` и `>` без HTML-экранирования и валидно парсится
+        let parsed_json: serde_json::Value = match serde_json::from_str(&bundle.files[0].content) {
+            Ok(v) => v,
+            Err(e) => panic!("support bundle JSON corrupted: {e}"),
+        };
+        assert_eq!(parsed_json["expr"], "a < b && c > d");
+        for f in &bundle.files {
+            assert_eq!(f.sha256_hex.len(), 64);
+            assert!(!f.content.contains("192.0.2.44"));
+            assert!(!f.content.contains("SHOULD_VANISH"));
+            assert!(!f.content.contains("topsecret"));
+        }
     }
 }

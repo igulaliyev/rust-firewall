@@ -143,12 +143,12 @@ fn parse_tcp_mss_option(options: &[u8]) -> Result<Option<u16>, ParseError> {
     Ok(mss)
 }
 
-/// Эталонная семантика `NFT_RT_TCPMSS`: ограничивает MSS по MTU маршрута (`MTU - 40` для IPv4,
-/// `MTU - 60` для IPv6), никогда не увеличивая уже меньший клиентский MSS.
+/// Эталонная семантика `NFT_RT_TCPMSS`: ограничивает MSS по MTU маршрута (`MTU - 40` для IPv4
+/// с полом 536, `MTU - 60` для IPv6 с полом 1220), никогда не увеличивая уже меньший клиентский MSS.
 #[must_use]
 pub fn clamp_tcp_mss(current_mss: Option<u16>, path_mtu: u16, is_ipv6: bool) -> Option<u16> {
-    let ip_tcp_overhead: u16 = if is_ipv6 { 60 } else { 40 };
-    let target_max_mss = path_mtu.saturating_sub(ip_tcp_overhead);
+    let (ip_tcp_overhead, min_mss): (u16, u16) = if is_ipv6 { (60, 1220) } else { (40, 536) };
+    let target_max_mss = path_mtu.saturating_sub(ip_tcp_overhead).max(min_mss);
     current_mss.map(|cur| cur.min(target_max_mss))
 }
 
@@ -293,6 +293,8 @@ mod tests {
         assert_eq!(clamp_tcp_mss(Some(1460), 1400, false), Some(1360));
         assert_eq!(clamp_tcp_mss(Some(1200), 1400, false), Some(1200));
         assert_eq!(clamp_tcp_mss(Some(1440), 1400, true), Some(1340));
+        assert_eq!(clamp_tcp_mss(Some(1460), 300, false), Some(536));
+        assert_eq!(clamp_tcp_mss(Some(1440), 500, true), Some(1220));
         assert_eq!(clamp_tcp_mss(None, 1400, false), None);
     }
 

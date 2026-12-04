@@ -28,6 +28,11 @@ pub enum ValidationCode {
     ErrMgmtPortCollision,
     ErrDuplicateRuleId,
     ErrInvalidRuleSpec,
+    ErrInvalidConfigVersion,
+    ErrDuplicateObjectId,
+    ErrInvalidSysctlTuning,
+    ErrInvalidBackupConfig,
+    ErrInvalidSshKey,
 }
 
 impl ValidationCode {
@@ -57,6 +62,11 @@ impl ValidationCode {
             Self::ErrMgmtPortCollision => "ERR_MGMT_PORT_COLLISION",
             Self::ErrDuplicateRuleId => "ERR_DUPLICATE_RULE_ID",
             Self::ErrInvalidRuleSpec => "ERR_INVALID_RULE_SPEC",
+            Self::ErrInvalidConfigVersion => "ERR_INVALID_CONFIG_VERSION",
+            Self::ErrDuplicateObjectId => "ERR_DUPLICATE_OBJECT_ID",
+            Self::ErrInvalidSysctlTuning => "ERR_INVALID_SYSCTL_TUNING",
+            Self::ErrInvalidBackupConfig => "ERR_INVALID_BACKUP_CONFIG",
+            Self::ErrInvalidSshKey => "ERR_INVALID_SSH_KEY",
         }
     }
 }

@@ -4,11 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Headers-only PCAPNG кольцевой буфер в tmpfs (<= 32 МБ, 0 байт L7) и санитайзер секретов диагностических бандлов"
+description = "Headers-only PCAPNG кольцевой буфер в tmpfs (<= 32 МБ, 0 байт L7), anti-SSRF пробы, санитайзер секретов и support-bundle"
 
 [dependencies]
+aws-lc-rs.workspace = true
+firewall-crypto.workspace = true
+hex.workspace = true
+ipnet.workspace = true
 packet-core.workspace = true
+rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

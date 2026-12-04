@@ -10,14 +10,17 @@
   <div id="commit-confirm-banner" class="banner hidden">
     <span>Ожидает подтверждения коммит <strong id="pending-id"></strong> (осталось <strong id="pending-ttl"></strong> с)</span>
     <div class="banner-actions">
-      <button id="btn-confirm" class="btn-primary">Подтвердить</button>
-      <button id="btn-rollback" class="btn-danger">Откатить</button>
+      <button id="btn-confirm" type="button" class="btn-primary">Подтвердить</button>
+      <button id="btn-rollback" type="button" class="btn-danger">Откатить</button>
     </div>
   </div>
 
   <header class="topbar">
     <h1>Rust XDP/NFT Firewall (P0 Appliance)</h1>
-    <div id="auth-status" class="badge">Не авторизован</div>
+    <div class="topbar-actions">
+      <div id="auth-status" class="badge">Не авторизован</div>
+      <button id="btn-logout" type="button" class="btn-secondary hidden">Выйти</button>
+    </div>
   </header>
 
   <main class="container">
@@ -43,23 +46,38 @@
 
     <section id="console-panel" class="hidden">
       <nav class="tabs">
-        <button data-tab="dashboard" class="tab active">Дашборд</button>
-        <button data-tab="policy" class="tab">Политика и NAT</button>
-        <button data-tab="simulator" class="tab">Симулятор</button>
-        <button data-tab="diag" class="tab">Диагностика и Бэкап</button>
+        <button data-tab="dashboard" type="button" class="tab active">Дашборд</button>
+        <button data-tab="policy" type="button" class="tab">Политика и NAT</button>
+        <button data-tab="simulator" type="button" class="tab">Симулятор</button>
+        <button data-tab="diag" type="button" class="tab">Диагностика и Бэкап</button>
       </nav>
 
       <div id="tab-dashboard" class="card tab-content">
         <h2>Состояние узла</h2>
         <pre id="status-json"></pre>
-        <button id="btn-refresh" class="btn-secondary">Обновить</button>
+        <button id="btn-refresh" type="button" class="btn-secondary">Обновить</button>
+        <h3>Поток событий (SSE)</h3>
+        <div id="sse-status" class="muted">Отключён</div>
+        <pre id="sse-log"></pre>
       </div>
 
       <div id="tab-policy" class="card tab-content hidden">
-        <h2>Правила и мгновенный отзыв (CtRuleLabel)</h2>
+        <h2>Постановка кандидата конфигурации (Commit-Confirm)</h2>
+        <form id="stage-form">
+          <label>Кандидат FirewallConfig (JSON):
+            <textarea id="stage-json" rows="8" placeholder='{"version":1,...}' required></textarea>
+          </label>
+          <label>Окно подтверждения (сек):
+            <input id="stage-ttl" type="number" min="5" max="3600" value="120" required />
+          </label>
+          <button type="submit" class="btn-primary">Применить с Commit-Confirm</button>
+        </form>
+        <h2>Мгновенный отзыв (CtRuleLabel / CIDR / Субъект)</h2>
         <form id="revoke-form" class="inline-form">
-          <input id="revoke-uid" type="number" placeholder="rule_uid" required />
-          <input id="revoke-gen" type="number" placeholder="rule_gen" required />
+          <input id="revoke-uid" type="number" min="0" placeholder="rule_uid (опц.)" />
+          <input id="revoke-gen" type="number" min="1" placeholder="rule_gen (опц.)" />
+          <input id="revoke-cidr" type="text" placeholder="CIDR (напр. 203.0.113.5/32)" />
+          <input id="revoke-subject" type="text" placeholder="subject (напр. admin2)" />
           <button type="submit" class="btn-danger">Отозвать немедленно</button>
         </form>
         <pre id="policy-msg"></pre>
@@ -68,10 +86,10 @@
       <div id="tab-simulator" class="card tab-content hidden">
         <h2>Packet Flow Simulator</h2>
         <form id="sim-form" class="grid-2">
-          <label>Src IP: <input id="sim-src" value="10.0.0.10" /></label>
-          <label>Dst IP: <input id="sim-dst" value="198.51.100.100" /></label>
-          <label>Dst Port: <input id="sim-dport" type="number" value="443" /></label>
-          <label>Ingress iface: <input id="sim-iif" value="lan0" /></label>
+          <label>Src IP: <input id="sim-src" value="10.0.0.10" required /></label>
+          <label>Dst IP: <input id="sim-dst" value="198.51.100.100" required /></label>
+          <label>Dst Port: <input id="sim-dport" type="number" min="1" max="65535" value="443" /></label>
+          <label>Ingress iface: <input id="sim-iif" value="lan0" required /></label>
           <button type="submit" class="btn-primary">Симулировать</button>
         </form>
         <pre id="sim-out"></pre>
@@ -79,8 +97,14 @@
 
       <div id="tab-diag" class="card tab-content hidden">
         <h2>Диагностика (Headers-Only PCAP) и PQC DR Бэкап</h2>
-        <button id="btn-diag" class="btn-secondary">Запросить санитизированный Diag Bundle</button>
+        <button id="btn-diag" type="button" class="btn-secondary">Запросить санитизированный Diag Bundle</button>
         <pre id="diag-out"></pre>
+        <h3>Экспорт постквантового DR-бэкапа (age1pq1)</h3>
+        <form id="backup-form" class="inline-form">
+          <input id="backup-recipient" type="text" placeholder="age1pq1..." required />
+          <button type="submit" class="btn-primary">Экспортировать PQC DR-бэкап</button>
+        </form>
+        <pre id="backup-out"></pre>
       </div>
     </section>
   </main>

@@ -8,7 +8,7 @@ pub use canary::{
 };
 pub use evaluator::{
     DecisionStage, EvaluationTrace, RuntimeEvaluationEnv, Verdict, evaluate_output_packet,
-    evaluate_packet,
+    evaluate_output_packet_with_env, evaluate_packet,
 };
 
 #[cfg(test)]
@@ -40,6 +40,7 @@ mod tests {
 
     fn base_lab_config() -> FirewallConfig {
         let mut cfg = empty_test_config("lab-fw", "cluster-1");
+        cfg.cluster_shared.management_auth.listen_vrf = "vrf-mgmt".to_owned();
         cfg.cluster_shared.zones = vec![
             ZoneConfig {
                 name: "wan".to_owned(),
@@ -467,7 +468,7 @@ mod tests {
         );
 
         // 6. RULE-08: отзыв активной ESTABLISHED-сессии по CtRuleLabel (uid=101, gen=1)
-        let mut est = p443;
+        let mut est = p443.clone();
         est.conn_state = SimulatedConnState::Established;
         est.ct_rule_uid = Some(101);
         est.ct_rule_gen = Some(1);
@@ -505,6 +506,163 @@ mod tests {
         );
         assert_eq!(
             evaluate_packet(&ir, &env, &mgmt_to_portal).verdict,
+            Verdict::Allow
+        );
+
+        // 8. SSH fail-closed когда ssh.allowed_cidrs пуст (даже если web_portal.allowed_cidrs заполнен!)
+        let mgmt_to_ssh = pkt_tcp(
+            "mgmt0",
+            IpAddr::V4(Ipv4Addr::new(10, 250, 10, 5)),
+            IpAddr::V4(Ipv4Addr::new(10, 250, 10, 1)),
+            55557,
+            22,
+            SimulatedConnState::New,
+        );
+        assert_eq!(
+            evaluate_packet(&ir, &env, &mgmt_to_ssh).verdict,
+            Verdict::Drop
+        );
+
+        // 9. Локально исходящий трафик ("self") маршрутизируется через evaluate_output, не через forward!
+        let mut self_ra_wan = pkt_tcp(
+            "self",
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0100, 0, 0, 0, 0, 0x0099)),
+            0,
+            0,
+            SimulatedConnState::Untracked,
+        );
+        self_ra_wan.proto = PROTO_ICMPV6;
+        self_ra_wan.icmp_type = Some(134);
+        self_ra_wan.icmp_code = Some(0);
+        self_ra_wan.hoplimit_or_ttl = 255;
+        let t_ra = evaluate_packet(&ir, &env, &self_ra_wan);
+        assert_eq!(t_ra.verdict, Verdict::Drop);
+        assert_eq!(t_ra.stage, DecisionStage::FilterOutputPrologue);
+
+        // 10. Проверка истечения срока expires_at_unix в RevocationOverlay и блокировки dst_ip в EDL
+        let mut env_edl = RuntimeEvaluationEnv {
+            now_unix: Some(2000),
+            ..Default::default()
+        };
+        env_edl
+            .revocation_overlay
+            .revoked_cidrs
+            .push(firewall_config::RevokedCidrEntry {
+                cidr: net("192.0.2.10/32"),
+                reason: "expired-temp-block".to_owned(),
+                expires_at_unix: Some(1500),
+            });
+        // Просроченная запись НЕ блокирует
+        assert_eq!(
+            evaluate_packet(&ir, &env_edl, &p443).verdict,
+            Verdict::Allow
+        );
+        // Активная запись на dst_ip БЛОКИРУЕТ на raw_prerouting
+        env_edl.revocation_overlay.revoked_cidrs[0].expires_at_unix = Some(3000);
+        let t_edl = evaluate_packet(&ir, &env_edl, &p443);
+        assert_eq!(t_edl.verdict, Verdict::Drop);
+        assert_eq!(t_edl.stage, DecisionStage::RawPreroutingEdlOrRevoke);
+
+        // 11. EDL в raw_output блокирует исходящий трафик ДО NDP/MLD (и ::ffff:1.2.3.4 блокируется как v4-mapped)
+        let mut ndp_out = pkt_tcp(
+            "self",
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0100, 0, 0, 0, 0, 0x0077)),
+            0,
+            0,
+            SimulatedConnState::Untracked,
+        );
+        ndp_out.proto = PROTO_ICMPV6;
+        ndp_out.icmp_type = Some(135);
+        ndp_out.icmp_code = Some(0);
+        ndp_out.hoplimit_or_ttl = 255;
+        let mut env_out_edl = RuntimeEvaluationEnv::default();
+        env_out_edl
+            .emergency_edl_deny
+            .push(net("2001:db8:100::77/128"));
+        assert_eq!(
+            evaluate_output_packet_with_env(&ir, &env_out_edl, &ndp_out, "wan0").verdict,
+            Verdict::Drop
+        );
+
+        let v4_mapped_pkt = pkt_tcp(
+            "wan0",
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0102, 0x0304)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0100, 0, 0, 0, 0, 2)),
+            50000,
+            443,
+            SimulatedConnState::New,
+        );
+        assert_eq!(
+            evaluate_packet(&ir, &env, &v4_mapped_pkt).stage,
+            DecisionStage::RawPreroutingAntiSpoof
+        );
+
+        // 12. Динамический IPv6 `prefix_from_interface`: fail-closed без префикса и Allow при совпадении!
+        let mut cfg_v6 = base_lab_config();
+        cfg_v6.cluster_shared.rules.push(RuleConfig {
+            id: "v6-prefix-rule".to_owned(),
+            uid: Some(201),
+            chain: RuleChain::Forward,
+            family: AddressFamily::Ipv6,
+            ingress_zone: "wan".to_owned(),
+            ingress_interface: None,
+            egress_zone: "dmz".to_owned(),
+            egress_interface: None,
+            nat_mode: NatMode::Routed,
+            dnat_ref: None,
+            source: EndpointMatch::Any,
+            destination: EndpointMatch::Any,
+            destination_ipv6_suffix: Some(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0x99)),
+            prefix_from_interface: Some("dmz0".to_owned()),
+            service_ref: None,
+            protocol: Some(L4Proto::Tcp),
+            destination_ports: vec![PortRange::single(443)],
+            syn_protection: Default::default(),
+            action: RuleAction::Allow,
+            ips_profile: None,
+            schedule_ref: None,
+            revoke_mode: RevokeMode::Immediate,
+            log_enabled: false,
+        });
+        cfg_v6
+            .node_local
+            .static_routes
+            .push(firewall_config::StaticRouteConfig {
+                destination: net("2001:db8:300::/64"),
+                gateway: None,
+                interface: "dmz0".to_owned(),
+                metric: 10,
+                table_id: Some(254),
+            });
+        let ir_v6 = match compile_policy(&cfg_v6, &CompileContext::default()) {
+            Ok(i) => i,
+            Err(e) => panic!("invalid v6 cfg: {e:?}"),
+        };
+        let pkt_v6_host = pkt_tcp(
+            "wan0",
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0100, 0, 0, 0, 0, 0x55)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0300, 0, 0, 0, 0, 0x99)),
+            44444,
+            443,
+            SimulatedConnState::New,
+        );
+        // Без динамического префикса dmz0 — fail-closed Drop!
+        assert_eq!(
+            evaluate_packet(&ir_v6, &RuntimeEvaluationEnv::default(), &pkt_v6_host).verdict,
+            Verdict::Drop
+        );
+        // С динамическим префиксом 2001:db8:300::/64 — Allow!
+        let mut env_v6 = RuntimeEvaluationEnv::default();
+        env_v6.dynamic_iface_ips.insert(
+            "dmz0".to_owned(),
+            vec![IpAddr::V6(Ipv6Addr::new(
+                0x2001, 0x0db8, 0x0300, 0, 0, 0, 0, 1,
+            ))],
+        );
+        assert_eq!(
+            evaluate_packet(&ir_v6, &env_v6, &pkt_v6_host).verdict,
             Verdict::Allow
         );
     }

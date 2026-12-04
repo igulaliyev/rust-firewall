@@ -1,6 +1,7 @@
-//! Подписчики `NFNL_SUBSYS_ULOG` (`nflog`) и `NFT_MSG_TRACE` (`nftrace`) с обязательным усечением заголовка на границе L4.
+//! Подписчики `NFNL_SUBSYS_ULOG` (`nflog`) и `NFT_MSG_TRACE` (`nftrace`) с обязательным усечением
+//! строго по границе заголовка L4 (`0` байт L7-полезной нагрузки даже на усечённых буферах ядра).
 
-use packet_core::{HEADERS_ONLY_MAX_CAP, compute_l2_l3_l4_slice, parse_ipv4, parse_ipv6};
+use packet_core::{HEADERS_ONLY_MAX_CAP, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 use serde::{Deserialize, Serialize};
 
 use crate::nl_wire::iter_nlas;
@@ -56,6 +57,8 @@ pub fn decode_nflog_packet(payload_after_nfgenmsg: &[u8]) -> Option<NflogEvent> 
 }
 
 /// Разбирает payload `NFT_MSG_TRACE` без L7-полезной нагрузки.
+///
+/// Примечание по Linux ABI: `NFTA_TRACE_ID` кодируется ядром в host byte order (`u32::from_ne_bytes`).
 pub fn decode_nftrace_event(payload_after_nfgenmsg: &[u8]) -> Option<NftraceEvent> {
     let nlas = iter_nlas(payload_after_nfgenmsg).ok()?;
     let mut trace_id = 0u32;
@@ -72,7 +75,7 @@ pub fn decode_nftrace_event(payload_after_nfgenmsg: &[u8]) -> Option<NftraceEven
     for attr in nlas {
         match attr.attr_type {
             NFTA_TRACE_ID if attr.payload.len() == 4 => {
-                trace_id = u32::from_be_bytes([
+                trace_id = u32::from_ne_bytes([
                     attr.payload[0],
                     attr.payload[1],
                     attr.payload[2],
@@ -139,10 +142,10 @@ pub fn decode_nftrace_event(payload_after_nfgenmsg: &[u8]) -> Option<NftraceEven
         }
     }
 
-    let mut combined = Vec::with_capacity(net_hdr.len() + tr_hdr.len());
-    combined.extend_from_slice(net_hdr);
-    combined.extend_from_slice(tr_hdr);
-    let hdr_only = truncate_ip_l3_l4(&combined);
+    // Разбираем NFTA_TRACE_NETWORK_HEADER и NFTA_TRACE_TRANSPORT_HEADER независимо!
+    // Ядро Linux ограничивает их раздельно (40 Б и 20 Б), поэтому их склейка при IPv6 Extension Headers
+    // или IPv4 options привела бы к ложному разбору L4-заголовка как продолжения L3 и утечке L7!
+    let hdr_only = truncate_nftrace_headers(net_hdr, tr_hdr);
 
     Some(NftraceEvent {
         trace_id,
@@ -156,23 +159,300 @@ pub fn decode_nftrace_event(payload_after_nfgenmsg: &[u8]) -> Option<NftraceEven
     })
 }
 
-fn truncate_ip_l3_l4(raw_ip_pkt: &[u8]) -> Vec<u8> {
+/// Независимо усекает отдельные буферы `NFTA_TRACE_NETWORK_HEADER` и `NFTA_TRACE_TRANSPORT_HEADER`
+/// (fail-closed: если ядро усекло L3 до достижения протокола L4, `tr_hdr` отбрасывается целиком).
+pub fn truncate_nftrace_headers(net_hdr: &[u8], tr_hdr: &[u8]) -> Vec<u8> {
+    if net_hdr.is_empty() {
+        return Vec::new();
+    }
+    match net_hdr[0] >> 4 {
+        4 => {
+            if net_hdr.len() < 20 {
+                return Vec::new();
+            }
+            let ihl = usize::from(net_hdr[0] & 0x0F) * 4;
+            if ihl < 20 {
+                return Vec::new();
+            }
+            let clean_net_len = ihl.min(net_hdr.len()).min(HEADERS_ONLY_MAX_CAP);
+            let frag_off = (u16::from_be_bytes([net_hdr[6], net_hdr[7]]) & 0x1FFF) * 8;
+            // Если IPv4 options были усечены ядром (ihl > net_hdr.len()) или это не первый фрагмент -> 0 байт L4!
+            if ihl > net_hdr.len() || frag_off > 0 {
+                return net_hdr[..clean_net_len].to_vec();
+            }
+            let proto = net_hdr[9];
+            let clean_tr_len = compute_l4_header_len(proto, tr_hdr);
+            let total_cap = (clean_net_len + clean_tr_len).min(HEADERS_ONLY_MAX_CAP);
+            let tr_take = total_cap.saturating_sub(clean_net_len);
+            let mut out = Vec::with_capacity(clean_net_len + tr_take);
+            out.extend_from_slice(&net_hdr[..clean_net_len]);
+            out.extend_from_slice(&tr_hdr[..tr_take]);
+            out
+        }
+        6 => {
+            if net_hdr.len() < 40 {
+                return Vec::new();
+            }
+            let mut next_hdr = net_hdr[6];
+            let mut offset = 40usize;
+            let mut reached_l4 = true;
+            let mut is_non_first_frag = false;
+
+            for _ in 0..8 {
+                match next_hdr {
+                    // Hop-by-Hop (0), Routing (43), Dest Opts (60), Mobility (135), Shim6 (140)
+                    0 | 43 | 60 | 135 | 140 => {
+                        if offset + 2 > net_hdr.len() {
+                            reached_l4 = false;
+                            break;
+                        }
+                        let ext_len = (usize::from(net_hdr[offset + 1]) + 1) * 8;
+                        if offset + ext_len > net_hdr.len() {
+                            reached_l4 = false;
+                            break;
+                        }
+                        next_hdr = net_hdr[offset];
+                        offset += ext_len;
+                    }
+                    // Authentication Header (51): длина в 4-байтных словах минус 2
+                    51 => {
+                        if offset + 2 > net_hdr.len() {
+                            reached_l4 = false;
+                            break;
+                        }
+                        let ext_len = (usize::from(net_hdr[offset + 1]) + 2) * 4;
+                        if offset + ext_len > net_hdr.len() {
+                            reached_l4 = false;
+                            break;
+                        }
+                        next_hdr = net_hdr[offset];
+                        offset += ext_len;
+                    }
+                    // Fragment Header (44)
+                    44 => {
+                        if offset + 8 > net_hdr.len() {
+                            reached_l4 = false;
+                            break;
+                        }
+                        let frag_field =
+                            u16::from_be_bytes([net_hdr[offset + 2], net_hdr[offset + 3]]);
+                        let frag_off = (frag_field >> 3) * 8;
+                        next_hdr = net_hdr[offset];
+                        offset += 8;
+                        if frag_off > 0 {
+                            is_non_first_frag = true;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if matches!(next_hdr, 0 | 43 | 44 | 51 | 60 | 135 | 140) {
+                reached_l4 = false;
+            }
+            let clean_net_len = offset.min(HEADERS_ONLY_MAX_CAP);
+            if !reached_l4 || is_non_first_frag {
+                return net_hdr[..clean_net_len].to_vec();
+            }
+            let clean_tr_len = compute_l4_header_len(next_hdr, tr_hdr);
+            let total_cap = (clean_net_len + clean_tr_len).min(HEADERS_ONLY_MAX_CAP);
+            let tr_take = total_cap.saturating_sub(clean_net_len);
+            let mut out = Vec::with_capacity(clean_net_len + tr_take);
+            out.extend_from_slice(&net_hdr[..clean_net_len]);
+            out.extend_from_slice(&tr_hdr[..tr_take]);
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Безопасно усекает сырой IPv4/IPv6 пакет (включая уже усечённые ядром буферы `NFT_MSG_TRACE`,
+/// где `raw.len() < ip.total_len`) строго на границе `L3 + L4`, гарантируя `0` байт L7-payload.
+///
+/// При повреждённом/нераспознанном заголовке возвращает пустой вектор (fail-closed, без утечки L7).
+pub fn truncate_ip_l3_l4(raw_ip_pkt: &[u8]) -> Vec<u8> {
     if raw_ip_pkt.is_empty() {
         return Vec::new();
     }
     let ver = raw_ip_pkt[0] >> 4;
-    // Если пакет уже без Ethernet-заголовка, собираем минимальный 14-байтный L2 префикс для slice_up_to_l4_header.
-    let ethertype = match ver {
-        4 if parse_ipv4(raw_ip_pkt).is_ok() => 0x0800u16,
-        6 if parse_ipv6(raw_ip_pkt).is_ok() => 0x86DDu16,
-        _ => return raw_ip_pkt[..raw_ip_pkt.len().min(60)].to_vec(),
+    match ver {
+        4 => truncate_ipv4_l3_l4(raw_ip_pkt),
+        6 => truncate_ipv6_l3_l4(raw_ip_pkt),
+        _ => Vec::new(),
+    }
+}
+
+fn truncate_ipv4_l3_l4(buf: &[u8]) -> Vec<u8> {
+    if buf.len() < 20 {
+        return Vec::new();
+    }
+    let ihl = usize::from(buf[0] & 0x0F) * 4;
+    if ihl < 20 || ihl > buf.len() {
+        return Vec::new();
+    }
+    let total_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+    let effective_end = if total_len >= ihl {
+        total_len.min(buf.len())
+    } else {
+        buf.len()
     };
-    let mut eth = Vec::with_capacity(14 + raw_ip_pkt.len());
-    eth.extend_from_slice(&[0u8; 12]);
-    eth.extend_from_slice(&ethertype.to_be_bytes());
-    eth.extend_from_slice(raw_ip_pkt);
-    match compute_l2_l3_l4_slice(&eth, HEADERS_ONLY_MAX_CAP) {
-        Ok(sl) if sl.clamped_len >= 14 => eth[14..sl.clamped_len].to_vec(),
-        _ => raw_ip_pkt[..raw_ip_pkt.len().min(60)].to_vec(),
+    let frag_off = (u16::from_be_bytes([buf[6], buf[7]]) & 0x1FFF) * 8;
+    if frag_off > 0 || ihl >= effective_end {
+        return buf[..ihl.min(HEADERS_ONLY_MAX_CAP)].to_vec();
+    }
+
+    let proto = buf[9];
+    let l4_len = compute_l4_header_len(proto, &buf[ihl..effective_end]);
+    let cut = (ihl + l4_len).min(effective_end).min(HEADERS_ONLY_MAX_CAP);
+    buf[..cut].to_vec()
+}
+
+fn truncate_ipv6_l3_l4(buf: &[u8]) -> Vec<u8> {
+    if buf.len() < 40 {
+        return Vec::new();
+    }
+    let payload_len = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
+    let effective_end = (40usize.saturating_add(payload_len)).min(buf.len());
+
+    let mut next_hdr = buf[6];
+    let mut offset = 40usize;
+    let mut is_non_first_frag = false;
+
+    for _ in 0..8 {
+        match next_hdr {
+            // Hop-by-Hop (0), Routing (43), Destination Options (60), Mobility (135), Shim6 (140)
+            0 | 43 | 60 | 135 | 140 => {
+                if offset + 2 > effective_end {
+                    return buf[..offset.min(HEADERS_ONLY_MAX_CAP)].to_vec();
+                }
+                let ext_len = (usize::from(buf[offset + 1]) + 1) * 8;
+                if offset + ext_len > effective_end {
+                    return buf[..offset.min(HEADERS_ONLY_MAX_CAP)].to_vec();
+                }
+                next_hdr = buf[offset];
+                offset += ext_len;
+            }
+            // Authentication Header (51)
+            51 => {
+                if offset + 2 > effective_end {
+                    return buf[..offset.min(HEADERS_ONLY_MAX_CAP)].to_vec();
+                }
+                let ext_len = (usize::from(buf[offset + 1]) + 2) * 4;
+                if offset + ext_len > effective_end {
+                    return buf[..offset.min(HEADERS_ONLY_MAX_CAP)].to_vec();
+                }
+                next_hdr = buf[offset];
+                offset += ext_len;
+            }
+            // Fragment Header (44)
+            44 => {
+                if offset + 8 > effective_end {
+                    return buf[..offset.min(HEADERS_ONLY_MAX_CAP)].to_vec();
+                }
+                let frag_field = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
+                let frag_off = (frag_field >> 3) * 8;
+                next_hdr = buf[offset];
+                offset += 8;
+                if frag_off > 0 {
+                    is_non_first_frag = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if is_non_first_frag
+        || offset >= effective_end
+        || matches!(next_hdr, 0 | 43 | 44 | 51 | 60 | 135 | 140)
+    {
+        return buf[..offset.min(HEADERS_ONLY_MAX_CAP)].to_vec();
+    }
+
+    let l4_len = compute_l4_header_len(next_hdr, &buf[offset..effective_end]);
+    let cut = (offset + l4_len)
+        .min(effective_end)
+        .min(HEADERS_ONLY_MAX_CAP);
+    buf[..cut].to_vec()
+}
+
+fn compute_l4_header_len(proto: u8, l4: &[u8]) -> usize {
+    match proto {
+        PROTO_TCP => {
+            if l4.len() < 20 {
+                return 0;
+            }
+            let doff = usize::from(l4[12] >> 4) * 4;
+            if !(20..=60).contains(&doff) {
+                // Повреждённый/поддельный data offset (< 20 или > 60) -> fail-closed 0 байт!
+                return 0;
+            }
+            if doff <= l4.len() { doff } else { 20 }
+        }
+        PROTO_UDP => {
+            if l4.len() >= 8 {
+                8
+            } else {
+                0
+            }
+        }
+        PROTO_ICMP | PROTO_ICMPV6 => {
+            if l4.len() >= 8 {
+                8
+            } else if l4.len() >= 4 {
+                4
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_kernel_nftrace_udp_without_leaking_l7() {
+        // Имитация пакета, где ip.total_len = 200, но ядро прислало в буфере 20 (IPv4) + 8 (UDP) + 12 (L7) = 40 байт!
+        let mut pkt = vec![
+            0x45, 0x00, 0x00, 0xC8, // total_len = 200 (> buf.len())
+            0, 1, 0, 0, 64, PROTO_UDP, 0, 0, 10, 0, 0, 2, 1, 1, 1, 1,
+        ];
+        pkt.extend_from_slice(&[0xc0, 0x00, 0x00, 0x35, 0x00, 0xB4, 0, 0]);
+        pkt.extend_from_slice(b"SECRET_L7!!!");
+
+        let cut = truncate_ip_l3_l4(&pkt);
+        assert_eq!(cut.len(), 28); // строго 20 + 8, 0 байт L7!
+        assert!(!cut.windows(6).any(|w| w == b"SECRET"));
+
+        // Мусорные байты не утекают
+        assert!(truncate_ip_l3_l4(b"NOT_AN_IP_PACKET_WITH_SECRETS").is_empty());
+
+        // Критический тест: ядро Linux обрезало NFTA_TRACE_NETWORK_HEADER до 40 Б при IPv6 next_hdr=60 (Dest Opts),
+        // а в NFTA_TRACE_TRANSPORT_HEADER попали байты UDP+TOPSECRET_L7. Нельзя склеивать их и утекать L7!
+        let mut net_v6 = vec![0u8; 40];
+        net_v6[0] = 0x60;
+        net_v6[4..6].copy_from_slice(&64u16.to_be_bytes());
+        net_v6[6] = 60; // Destination Options extension header (отсутствует в 40-байтном net_hdr!)
+        net_v6[7] = 64;
+        let mut tr_udp_l7 = vec![0x00, 0x35, 0x00, 0x35, 0x00, 0x14, 0x00, 0x00];
+        tr_udp_l7.extend_from_slice(b"TOPSECRET_L7");
+        let safe_nftrace = truncate_nftrace_headers(&net_v6, &tr_udp_l7);
+        assert_eq!(safe_nftrace.len(), 40);
+        assert!(!safe_nftrace.windows(9).any(|w| w == b"TOPSECRET"));
+
+        // Повреждённый TCP doff < 20 обязан возвращать 0 байт L4 (fail-closed)
+        let mut bad_tcp_pkt = vec![
+            0x45, 0x00, 0x00, 0x30, 0, 1, 0, 0, 64, PROTO_TCP, 0, 0, 10, 0, 0, 2, 1, 1, 1, 1,
+        ];
+        let mut bad_tcp = vec![0u8; 20];
+        bad_tcp[12] = 0x20; // doff = 2 * 4 = 8 (< 20!)
+        bad_tcp[8..20].copy_from_slice(b"LEAKED_SECRT");
+        bad_tcp_pkt.extend_from_slice(&bad_tcp);
+        let cut_bad_tcp = truncate_ip_l3_l4(&bad_tcp_pkt);
+        assert_eq!(cut_bad_tcp.len(), 20);
+        assert!(!cut_bad_tcp.windows(6).any(|w| w == b"LEAKED"));
     }
 }

@@ -1,17 +1,24 @@
 //! Кольцевые журналы аудита и событий безопасности (`Zero-SQLite`):
-//! `CRC32C` целостность записей + прямая `HMAC-SHA256` ratchet-цепочка + `Crypto-PAn` (`OBS-05`).
+//! `CRC32C` целостность записей + прямая `HMAC-SHA256` ratchet-цепочка + `AuditChainAnchor` + `Crypto-PAn` (`OBS-05`).
 
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write as _;
 use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use firewall_crypto::{AuditChainEntry, AuditRatchet, CryptoError, CryptoPan, to_canonical_bytes};
+use firewall_crypto::{
+    AuditChainAnchor, AuditChainEntry, AuditRatchet, AuditVerifySummary, CryptoError, CryptoPan,
+    to_canonical_bytes, verify_audit_chain_from_seq,
+};
+use packet_core::{DEFAULT_COMMUNITY_ID_SEED, community_id_v1};
+use rustix::fs::{CWD, Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::crc32c::crc32c;
+use crate::spsc_queue::BoundedTelemetryQueue;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,29 +29,36 @@ pub enum PrivacyMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditRingRecord {
     pub crc32c: u32,
     pub entry: AuditChainEntry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityEvent {
     pub timestamp_utc_ms: u64,
     pub src_ip: IpAddr,
     pub dst_ip: IpAddr,
     pub proto: u8,
+    #[serde(default)]
+    pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
     pub community_id: String,
     pub verdict: String,
     pub rule_id: Option<String>,
 }
 
-/// Персистентное кольцо аудита (в памяти + опционально дозапись JSONL на диск) с `CRC32C` и `HMAC-SHA256` ратчетом.
+/// Персистентное кольцо аудита (в памяти + опционально `0o600` дозапись JSONL без симлинков)
+/// с `CRC32C`, `HMAC-SHA256` ратчетом и якорным состоянием `AuditChainAnchor` при вытеснении.
 pub struct AuditRing {
     max_entries: usize,
     ratchet: AuditRatchet,
+    anchor: AuditChainAnchor,
     records: VecDeque<AuditRingRecord>,
     backing_path: Option<PathBuf>,
+    total_appended: u64,
 }
 
 impl AuditRing {
@@ -58,15 +72,22 @@ impl AuditRing {
         Self {
             max_entries: max_entries.max(8),
             ratchet: AuditRatchet::new(boot_epoch, initial_key),
+            anchor: AuditChainAnchor {
+                boot_epoch,
+                start_seq: 0,
+                expected_first_prev_hash: [0u8; 32],
+            },
             records: VecDeque::new(),
             backing_path,
+            total_appended: 0,
         }
     }
 
+    /// Фиксирует новую запись аудита с дельтой отброшенных событий `dropped_delta` (не накопительной суммой!).
     pub fn append_event(
         &mut self,
         timestamp_utc_ms: u64,
-        dropped_count: u64,
+        dropped_delta: u64,
         event_kind: impl Into<String>,
         actor: impl Into<String>,
         payload: &impl Serialize,
@@ -74,7 +95,7 @@ impl AuditRing {
         let jcs = to_canonical_bytes(payload)?;
         let entry = self
             .ratchet
-            .append(timestamp_utc_ms, dropped_count, event_kind, actor, jcs)?;
+            .append(timestamp_utc_ms, dropped_delta, event_kind, actor, jcs)?;
         let seq = entry.seq;
         let entry_bytes =
             serde_json::to_vec(&entry).map_err(|e| CryptoError::AuditChainBroken {
@@ -85,19 +106,16 @@ impl AuditRing {
         let rec = AuditRingRecord { crc32c: sum, entry };
 
         if let Some(p) = &self.backing_path {
-            if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-                let mut line = serde_json::to_vec(&rec).unwrap_or_default();
-                line.push(b'\n');
-                let _ = f.write_all(&line);
-            }
+            append_record_0600_no_symlink(p, &rec, seq)?;
         }
 
-        if self.records.len() >= self.max_entries {
-            self.records.pop_front();
+        if self.records.len() >= self.max_entries
+            && let Some(evicted) = self.records.pop_front()
+        {
+            self.anchor.start_seq = evicted.entry.seq.saturating_add(1);
+            self.anchor.expected_first_prev_hash = evicted.entry.entry_hash;
         }
+        self.total_appended = self.total_appended.saturating_add(1);
         self.records.push_back(rec);
         self.records
             .back()
@@ -105,6 +123,19 @@ impl AuditRing {
                 seq,
                 reason: "audit ring пуст после добавления".to_owned(),
             })
+    }
+
+    /// Удобная обёртка: забирает точную дельту отброшенных событий (`take_dropped_delta()`) из очереди.
+    pub fn append_event_with_queue_delta<T>(
+        &mut self,
+        timestamp_utc_ms: u64,
+        queue: &BoundedTelemetryQueue<T>,
+        event_kind: impl Into<String>,
+        actor: impl Into<String>,
+        payload: &impl Serialize,
+    ) -> Result<&AuditRingRecord, CryptoError> {
+        let delta = queue.take_dropped_delta();
+        self.append_event(timestamp_utc_ms, delta, event_kind, actor, payload)
     }
 
     #[must_use]
@@ -116,13 +147,81 @@ impl AuditRing {
         })
     }
 
+    /// Проверяет криптографическую целостность всех находящихся в кольце записей,
+    /// корректно учитывая `AuditChainAnchor` даже после вытеснения старых записей!
+    pub fn verify_ring_chain(
+        &self,
+        initial_key: &[u8; 32],
+    ) -> Result<AuditVerifySummary, CryptoError> {
+        let entries: Vec<AuditChainEntry> = self.records.iter().map(|r| r.entry.clone()).collect();
+        verify_audit_chain_from_seq(
+            initial_key,
+            self.anchor.boot_epoch,
+            self.anchor.start_seq,
+            self.anchor.expected_first_prev_hash,
+            &entries,
+        )
+    }
+
+    #[must_use]
+    pub fn chain_anchor(&self) -> &AuditChainAnchor {
+        &self.anchor
+    }
+
+    #[must_use]
+    pub fn total_appended(&self) -> u64 {
+        self.total_appended
+    }
+
     #[must_use]
     pub fn entries(&self) -> &VecDeque<AuditRingRecord> {
         &self.records
     }
 }
 
-/// Кольцевой буфер сетевых событий с поддержкой `PrivacyMode::Anonymized` через `Crypto-PAn` (`OBS-05`).
+fn append_record_0600_no_symlink(
+    path: &Path,
+    rec: &AuditRingRecord,
+    seq: u64,
+) -> Result<(), CryptoError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| CryptoError::AuditChainBroken {
+            seq,
+            reason: format!("create audit parent dir: {e}"),
+        })?;
+    }
+    // Атомарное открытие с явным `O_NOFOLLOW | O_CLOEXEC | O_APPEND | O_CREAT` (без TOCTOU-гонки симлинков!).
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| CryptoError::AuditChainBroken {
+        seq,
+        reason: format!("openat(O_NOFOLLOW) audit log {}: {e}", path.display()),
+    })?;
+    let mut f = File::from(fd);
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| CryptoError::AuditChainBroken {
+            seq,
+            reason: format!("chmod 0600 audit log {}: {e}", path.display()),
+        })?;
+    let mut line = serde_json::to_vec(rec).map_err(|e| CryptoError::AuditChainBroken {
+        seq,
+        reason: format!("encode audit record: {e}"),
+    })?;
+    line.push(b'\n');
+    f.write_all(&line)
+        .and_then(|()| f.sync_data())
+        .map_err(|e| CryptoError::AuditChainBroken {
+            seq,
+            reason: format!("write/sync_data audit log {}: {e}", path.display()),
+        })
+}
+
+/// Кольцевой буфер сетевых событий с поддержкой `PrivacyMode::Anonymized` через `Crypto-PAn` (`OBS-05`),
+/// включая пересчёт `community_id` строго поверх анонимизированных IP!
 pub struct SecurityEventRing {
     max_events: usize,
     privacy: PrivacyMode,
@@ -148,6 +247,16 @@ impl SecurityEventRing {
         if let (PrivacyMode::Anonymized, Some(cpan)) = (self.privacy, &self.crypto_pan) {
             ev.src_ip = cpan.anonymize_ip(ev.src_ip)?;
             ev.dst_ip = cpan.anonymize_ip(ev.dst_ip)?;
+            // Пересчитываем Community ID v1 строго поверх анонимизированных IP,
+            // чтобы исключить деанонимизацию по исходному хэшу 5-кортежа!
+            ev.community_id = community_id_v1(
+                DEFAULT_COMMUNITY_ID_SEED,
+                ev.src_ip,
+                ev.dst_ip,
+                ev.proto,
+                ev.src_port,
+                ev.dst_port,
+            );
         }
         if self.events.len() >= self.max_events {
             self.events.pop_front();
@@ -162,8 +271,16 @@ impl SecurityEventRing {
     }
 }
 
-/// Вспомогательное чтение и CRC32C-проверка JSONL-файла аудита с диска.
+/// Вспомогательное чтение и CRC32C-проверка JSONL-файла аудита с диска (без перехода по симлинкам).
 pub fn load_verified_audit_jsonl(path: &Path) -> Result<Vec<AuditRingRecord>, String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "запрещено чтение аудита по симлинку {}",
+            path.display()
+        ));
+    }
     let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut out = Vec::new();
     for (idx, line) in raw.lines().enumerate() {

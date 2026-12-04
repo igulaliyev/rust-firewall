@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rust Firewall — Локальная консоль управления</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="commit-confirm-banner" class="banner hidden">
+    <span>Ожидает подтверждения коммит <strong id="pending-id"></strong> (осталось <strong id="pending-ttl"></strong> с)</span>
+    <div class="banner-actions">
+      <button id="btn-confirm" type="button" class="btn-primary">Подтвердить</button>
+      <button id="btn-rollback" type="button" class="btn-danger">Откатить</button>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <h1>Rust XDP/NFT Firewall (P0 Appliance)</h1>
+    <div class="topbar-actions">
+      <div id="auth-status" class="badge">Не авторизован</div>
+      <button id="btn-logout" type="button" class="btn-secondary hidden">Выйти</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="auth-panel" class="card">
+      <h2>Вход / Первичная инициализация (OOBE + MFA)</h2>
+      <div class="grid-2">
+        <form id="bootstrap-form">
+          <h3>OOBE Bootstrap (одноразовый токен)</h3>
+          <label>Bootstrap токен: <input id="boot-token" type="password" required /></label>
+          <label>Новый пароль (мин. 12 симв.): <input id="boot-pass" type="password" required /></label>
+          <button type="submit" class="btn-primary">Инициализировать узел</button>
+        </form>
+        <form id="login-form">
+          <h3>Вход администратора (Пароль + TOTP)</h3>
+          <label>Пользователь: <input id="login-user" type="text" value="admin" required /></label>
+          <label>Пароль: <input id="login-pass" type="password" required /></label>
+          <label>Код TOTP (6 цифр): <input id="login-totp" type="text" pattern="[0-9]{6}" required /></label>
+          <button type="submit" class="btn-primary">Войти</button>
+        </form>
+      </div>
+      <p id="auth-msg" class="muted"></p>
+    </section>
+
+    <section id="console-panel" class="hidden">
+      <nav class="tabs">
+        <button data-tab="dashboard" type="button" class="tab active">Дашборд</button>
+        <button data-tab="policy" type="button" class="tab">Политика и NAT</button>
+        <button data-tab="simulator" type="button" class="tab">Симулятор</button>
+        <button data-tab="diag" type="button" class="tab">Диагностика и Бэкап</button>
+      </nav>
+
+      <div id="tab-dashboard" class="card tab-content">
+        <h2>Состояние узла</h2>
+        <pre id="status-json"></pre>
+        <button id="btn-refresh" type="button" class="btn-secondary">Обновить</button>
+        <h3>Поток событий (SSE)</h3>
+        <div id="sse-status" class="muted">Отключён</div>
+        <pre id="sse-log"></pre>
+      </div>
+
+      <div id="tab-policy" class="card tab-content hidden">
+        <h2>Постановка кандидата конфигурации (Commit-Confirm)</h2>
+        <form id="stage-form">
+          <label>Кандидат FirewallConfig (JSON):
+            <textarea id="stage-json" rows="8" placeholder='{"version":1,...}' required></textarea>
+          </label>
+          <label>Окно подтверждения (сек):
+            <input id="stage-ttl" type="number" min="5" max="3600" value="120" required />
+          </label>
+          <button type="submit" class="btn-primary">Применить с Commit-Confirm</button>
+        </form>
+        <h2>Мгновенный отзыв (CtRuleLabel / CIDR / Субъект)</h2>
+        <form id="revoke-form" class="inline-form">
+          <input id="revoke-uid" type="number" min="0" placeholder="rule_uid (опц.)" />
+          <input id="revoke-gen" type="number" min="1" placeholder="rule_gen (опц.)" />
+          <input id="revoke-cidr" type="text" placeholder="CIDR (напр. 203.0.113.5/32)" />
+          <input id="revoke-subject" type="text" placeholder="subject (напр. admin2)" />
+          <button type="submit" class="btn-danger">Отозвать немедленно</button>
+        </form>
+        <pre id="policy-msg"></pre>
+      </div>
+
+      <div id="tab-simulator" class="card tab-content hidden">
+        <h2>Packet Flow Simulator</h2>
+        <form id="sim-form" class="grid-2">
+          <label>Src IP: <input id="sim-src" value="10.0.0.10" required /></label>
+          <label>Dst IP: <input id="sim-dst" value="198.51.100.100" required /></label>
+          <label>Dst Port: <input id="sim-dport" type="number" min="1" max="65535" value="443" /></label>
+          <label>Ingress iface: <input id="sim-iif" value="lan0" required /></label>
+          <button type="submit" class="btn-primary">Симулировать</button>
+        </form>
+        <pre id="sim-out"></pre>
+      </div>
+
+      <div id="tab-diag" class="card tab-content hidden">
+        <h2>Диагностика (Headers-Only PCAP) и PQC DR Бэкап</h2>
+        <button id="btn-diag" type="button" class="btn-secondary">Запросить санитизированный Diag Bundle</button>
+        <pre id="diag-out"></pre>
+        <h3>Экспорт постквантового DR-бэкапа (age1pq1)</h3>
+        <form id="backup-form" class="inline-form">
+          <input id="backup-recipient" type="text" placeholder="age1pq1..." required />
+          <button type="submit" class="btn-primary">Экспортировать PQC DR-бэкап</button>
+        </form>
+        <pre id="backup-out"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

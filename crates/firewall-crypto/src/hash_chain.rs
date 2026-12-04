@@ -8,6 +8,7 @@
 
 use aws_lc_rs::{digest, hmac};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
@@ -15,8 +16,20 @@ use crate::error::CryptoError;
 /// Длина ключа и тега HMAC-SHA256.
 pub const HASH_CHAIN_TAG_LEN: usize = 32;
 
+/// Якорь для верификации хвоста кольцевого буфера аудита после вытеснения старых записей.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditChainAnchor {
+    pub boot_epoch: u64,
+    /// Номер первой сохранившейся в буфере записи (`evicted_count`).
+    pub start_seq: u64,
+    /// `entry_hash` последней вытесненной записи (`[0u8; 32]`, если вытеснений не было).
+    pub expected_first_prev_hash: [u8; 32],
+}
+
 /// Запись аудита, защищённая цепочкой хэшей с прямой секретностью.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditChainEntry {
     pub boot_epoch: u64,
     pub seq: u64,
@@ -75,6 +88,13 @@ impl AuditRatchet {
         payload_jcs: Vec<u8>,
     ) -> Result<AuditChainEntry, CryptoError> {
         let seq = self.next_seq;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::AuditChainBroken {
+                seq,
+                reason: "переполнение счётчика seq (u64::MAX): требуется ротация boot_epoch"
+                    .to_owned(),
+            })?;
         let event_kind = event_kind.into();
         let actor = actor.into();
         let prev_entry_hash = self.prev_hash;
@@ -91,12 +111,16 @@ impl AuditRatchet {
         )?;
 
         let mac_tag = compute_mac_with_domain(&self.current_key, 0x01, &entry_hash);
-        let next_key = compute_mac_with_domain(&self.current_key, 0x02, &seq.to_be_bytes());
+        let next_key = Zeroizing::new(compute_mac_with_domain(
+            &self.current_key,
+            0x02,
+            &seq.to_be_bytes(),
+        ));
 
         // Затирание старого ключа и сдвиг состояния ратчета.
-        *self.current_key = next_key;
+        *self.current_key = *next_key;
         self.prev_hash = entry_hash;
-        self.next_seq = seq.saturating_add(1);
+        self.next_seq = next_seq;
 
         Ok(AuditChainEntry {
             boot_epoch: self.boot_epoch,
@@ -113,19 +137,43 @@ impl AuditRatchet {
     }
 }
 
-/// Проверяет непрерывную цепочку записей аудита от начального ключа `initial_key`.
+/// Проверяет непрерывную цепочку записей аудита от начального ключа `initial_key` начиная с `seq = 0`.
 pub fn verify_audit_chain(
     initial_key: &[u8; 32],
     expected_boot_epoch: u64,
     entries: &[AuditChainEntry],
 ) -> Result<AuditVerifySummary, CryptoError> {
+    verify_audit_chain_from_seq(initial_key, expected_boot_epoch, 0, [0u8; 32], entries)
+}
+
+/// Проверяет непрерывный хвост цепочки аудита начиная с `start_seq` и `expected_first_prev_hash`,
+/// предварительно прокручивая корневой ключ `initial_key` на `start_seq` шагов (например, после
+/// вытеснения старых записей из RAM-кольца `AuditRing`).
+pub fn verify_audit_chain_from_seq(
+    initial_key: &[u8; 32],
+    expected_boot_epoch: u64,
+    start_seq: u64,
+    expected_first_prev_hash: [u8; 32],
+    entries: &[AuditChainEntry],
+) -> Result<AuditVerifySummary, CryptoError> {
     let mut key = Zeroizing::new(*initial_key);
-    let mut expected_prev_hash = [0u8; 32];
+    for seq in 0..start_seq {
+        let next_key = Zeroizing::new(compute_mac_with_domain(&key, 0x02, &seq.to_be_bytes()));
+        *key = *next_key;
+    }
+
+    let mut expected_prev_hash = expected_first_prev_hash;
     let mut total_dropped_reported = 0u64;
     let mut last_seq = None;
 
     for (idx, entry) in entries.iter().enumerate() {
-        let expected_seq = idx as u64;
+        let expected_seq =
+            start_seq
+                .checked_add(idx as u64)
+                .ok_or_else(|| CryptoError::AuditChainBroken {
+                    seq: entry.seq,
+                    reason: "переполнение ожидаемого seq при проверке цепочки".to_owned(),
+                })?;
         if entry.boot_epoch != expected_boot_epoch {
             return Err(CryptoError::AuditChainBroken {
                 seq: entry.seq,
@@ -166,14 +214,19 @@ pub fn verify_audit_chain(
         }
 
         let expected_mac = compute_mac_with_domain(&key, 0x01, &entry.entry_hash);
-        if !constant_time_eq(&expected_mac, &entry.mac_tag) {
+        if !bool::from(expected_mac.ct_eq(&entry.mac_tag)) {
             return Err(CryptoError::AuditChainBroken {
                 seq: entry.seq,
                 reason: "подделка или повреждение mac_tag (HMAC-SHA256)".to_owned(),
             });
         }
 
-        *key = compute_mac_with_domain(&key, 0x02, &entry.seq.to_be_bytes());
+        let next_key = Zeroizing::new(compute_mac_with_domain(
+            &key,
+            0x02,
+            &entry.seq.to_be_bytes(),
+        ));
+        *key = *next_key;
         expected_prev_hash = entry.entry_hash;
         total_dropped_reported = total_dropped_reported.saturating_add(entry.dropped_count);
         last_seq = Some(entry.seq);
@@ -233,20 +286,13 @@ fn compute_mac_with_domain(key_bytes: &[u8; 32], domain_byte: u8, data: &[u8]) -
     out
 }
 
-fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn forward_secure_ratchet_detects_tampering_and_cannot_forge_past() -> Result<(), CryptoError> {
+    fn forward_secure_ratchet_detects_tampering_and_verifies_anchored_suffix()
+    -> Result<(), CryptoError> {
         let initial = Zeroizing::new([0x7Au8; 32]);
         let mut ratchet = AuditRatchet::new(11, initial.clone());
 
@@ -273,6 +319,12 @@ mod tests {
         assert_eq!(summary.verified_entries, 3);
         assert_eq!(summary.last_seq, Some(2));
         assert_eq!(summary.total_dropped_reported, 3);
+
+        // Верификация хвоста [e1, e2] после вытеснения e0 с использованием якоря e0.entry_hash
+        let suffix =
+            verify_audit_chain_from_seq(&initial, 11, 1, e0.entry_hash, &[e1.clone(), e2.clone()])?;
+        assert_eq!(suffix.verified_entries, 2);
+        assert_eq!(suffix.last_seq, Some(2));
 
         // Модификация payload прошлой записи обнаруживается сразу на e1
         let mut tampered_e1 = e1.clone();

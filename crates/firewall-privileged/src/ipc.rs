@@ -1,17 +1,22 @@
-//! Безопасный Unix Domain Socket RPC с обязательной проверкой `SO_PEERCRED` (`rustix`).
+//! Безопасный Unix Domain Socket RPC с обязательной проверкой `SO_PEERCRED` (`rustix`),
+//! ограниченным размером кадров (`<= 8 МиБ`), таймаутом I/O (`15 с`), лимитом подключений (`32`)
+//! и строгой сериализацией всех Netlink / sysctl транзакций.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use firewall_netlink::{
-    CtNetlinkClient, NftCompileEnv, NftNetlinkClient, RtNetlinkClient, compile_policy_to_nft,
+    CtNetlinkClient, NftCompileEnv, NftNetlinkClient, NftraceFilter, RtNetlinkClient,
+    build_bootstrap_lockdown_table, compile_arp_table, compile_policy_to_nft,
 };
+use firewall_telemetry::sd_notify;
 use policy_ir::{CtRuleLabel, PolicyIr};
 use rustix::net::sockopt::socket_peercred;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::error::PrivilegedError;
 use crate::sysctl::{
@@ -19,11 +24,24 @@ use crate::sysctl::{
 };
 use crate::trace_watchdog::{SharedDataplaneState, TraceWatchdog};
 
+/// Максимальный размер одного JSON-кадра IPC (8 МиБ).
+pub const MAX_IPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Таймаут чтения/записи IPC-кадра (15 с).
+pub const IPC_IO_TIMEOUT_SECS: u64 = 15;
+/// Максимум одновременных клиентских соединений к брокеру.
+pub const MAX_CONCURRENT_IPC_CONNS: usize = 32;
+/// Минимальный интервал между вызовами `FlushConntrack` (защита от DoS conntrack).
+pub const FLUSH_CONNTRACK_COOLDOWN_SECS: u64 = 10;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PrivilegedRequest {
     Ping,
-    SetBootLockdown,
+    GetStatus,
+    SetBootLockdown {
+        #[serde(default = "default_table_name")]
+        table_name: String,
+    },
     ApplyDataplane {
         ir: Box<PolicyIr>,
         env: Box<NftCompileEnv>,
@@ -39,10 +57,18 @@ pub enum PrivilegedRequest {
         table_name: String,
         labels: Vec<CtRuleLabel>,
     },
+    FlushConntrack {
+        labels: Vec<CtRuleLabel>,
+    },
     EnableNftrace {
         ttl_secs: u64,
+        filter: NftraceFilter,
     },
     DisableNftrace,
+    CryptoShred {
+        #[serde(default)]
+        luks2_header_path: Option<String>,
+    },
 }
 
 fn default_table_name() -> String {
@@ -60,82 +86,176 @@ pub enum PrivilegedResponse {
         detail: String,
         #[serde(default)]
         ct_deleted: usize,
+        #[serde(default)]
+        boot_lockdown: bool,
+        #[serde(default)]
+        nftrace_active: bool,
+        #[serde(default)]
+        has_active_policy: bool,
     },
     Error {
         message: String,
     },
 }
 
-/// Проверяет UID клиента на сокете `UnixStream` через `SO_PEERCRED` (100% без `unsafe`).
-pub fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<u32, PrivilegedError> {
+/// Проверяет UID клиента на сокете `UnixStream` по списку `allowed_uids` через `SO_PEERCRED` (100% без `unsafe`).
+pub fn verify_peer_uid(stream: &UnixStream, allowed_uids: &[u32]) -> Result<u32, PrivilegedError> {
     let ucred = socket_peercred(stream).map_err(std::io::Error::from)?;
     let uid = ucred.uid.as_raw();
-    if uid != expected_uid {
+    if !allowed_uids.contains(&uid) {
         return Err(PrivilegedError::UnauthorizedPeer {
             uid,
-            expected: expected_uid,
+            allowed: allowed_uids.to_vec(),
         });
     }
     Ok(uid)
 }
 
+/// Чисто-Rust разрешение списка допустимых UID по `/etc/passwd` (Zero-Shell, без `libc`),
+/// со статическими fallback-UID из `sysusers.d` и автодобавлением текущего `geteuid()` в не-root тестах.
+#[must_use]
+pub fn resolve_allowed_uids(usernames: &[&str], fallback_uids: &[u32]) -> Vec<u32> {
+    let mut uids = Vec::new();
+    let passwd_text = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+
+    for (idx, &uname) in usernames.iter().enumerate() {
+        let mut found = None;
+        for line in passwd_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut fields = trimmed.split(':');
+            if let (Some(name), Some(_pw), Some(uid_str)) =
+                (fields.next(), fields.next(), fields.next())
+                && name == uname
+                && let Ok(uid) = uid_str.parse::<u32>()
+            {
+                found = Some(uid);
+                break;
+            }
+        }
+        if let Some(uid) = found {
+            uids.push(uid);
+        } else if let Some(&fb) = fallback_uids.get(idx) {
+            uids.push(fb);
+        }
+    }
+
+    let current_euid = rustix::process::geteuid().as_raw();
+    if current_euid != 0 && !uids.contains(&current_euid) {
+        uids.push(current_euid);
+    }
+    uids.sort_unstable();
+    uids.dedup();
+    uids
+}
+
 pub struct BrokerConfig {
     pub socket_path: PathBuf,
-    pub allowed_uid: u32,
+    pub allowed_uids: Vec<u32>,
     pub proc_sys_root: PathBuf,
 }
 
-/// Запускает сервер брокера `firewall-privileged` (принимает построчный JSON по UDS).
+/// Запускает сервер брокера `firewall-privileged` (принимает ограниченный построчный JSON по UDS).
 pub async fn run_broker_server(cfg: BrokerConfig) -> Result<(), PrivilegedError> {
-    if cfg.socket_path.exists() {
-        let _ = std::fs::remove_file(&cfg.socket_path);
-    }
     if let Some(parent) = cfg.socket_path.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&cfg.socket_path) {
+        if meta.file_type().is_symlink() {
+            return Err(PrivilegedError::InvalidRequest(format!(
+                "запрещено связывать UDS поверх симлинка {}",
+                cfg.socket_path.display()
+            )));
+        }
+        let _ = std::fs::remove_file(&cfg.socket_path);
     }
 
     let listener = UnixListener::bind(&cfg.socket_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o660));
+        std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o660))?;
     }
+
+    // Уведомляем systemd о готовности сокета (Type=notify)
+    let _ = sd_notify("READY=1");
 
     let dp_state = Arc::new(Mutex::new(SharedDataplaneState::default()));
     let watchdog = Arc::new(Mutex::new(TraceWatchdog::new(Arc::clone(&dp_state))));
     let proc_root = Arc::new(cfg.proc_sys_root);
+    let allowed_uids = Arc::new(cfg.allowed_uids);
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
 
     loop {
+        let permit = Arc::clone(&conn_sem)
+            .acquire_owned()
+            .await
+            .map_err(|e| PrivilegedError::Io(std::io::Error::other(e.to_string())))?;
         let (stream, _) = listener.accept().await?;
-        let allowed_uid = cfg.allowed_uid;
+        let uids_clone = Arc::clone(&allowed_uids);
         let dp_clone = Arc::clone(&dp_state);
         let wd_clone = Arc::clone(&watchdog);
         let root_clone = Arc::clone(&proc_root);
 
         tokio::spawn(async move {
-            let _ = handle_client(stream, allowed_uid, dp_clone, wd_clone, root_clone).await;
+            let _permit = permit;
+            let _ = handle_client(stream, &uids_clone, dp_clone, wd_clone, root_clone).await;
         });
     }
 }
 
 async fn handle_client(
     stream: UnixStream,
-    allowed_uid: u32,
+    allowed_uids: &[u32],
     dp_state: Arc<Mutex<SharedDataplaneState>>,
     watchdog: Arc<Mutex<TraceWatchdog>>,
     proc_sys_root: Arc<PathBuf>,
 ) -> Result<(), PrivilegedError> {
-    verify_peer_uid(&stream, allowed_uid)?;
+    verify_peer_uid(&stream, allowed_uids)?;
     let (rd, mut wr) = stream.into_split();
     let mut reader = BufReader::new(rd);
-    let mut line = String::new();
+    let io_timeout = Duration::from_secs(IPC_IO_TIMEOUT_SECS);
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let mut raw_buf = Vec::new();
+        let read_res = tokio::time::timeout(
+            io_timeout,
+            (&mut reader)
+                .take((MAX_IPC_FRAME_BYTES + 1) as u64)
+                .read_until(b'\n', &mut raw_buf),
+        )
+        .await;
+
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(PrivilegedError::Io(e)),
+            Err(_) => {
+                let err_resp = PrivilegedResponse::Error {
+                    message: "IPC read timeout".to_owned(),
+                };
+                let _ = write_json_line(&mut wr, &err_resp, io_timeout).await;
+                break;
+            }
+        };
         if n == 0 {
             break;
         }
+        if raw_buf.len() > MAX_IPC_FRAME_BYTES {
+            let err_resp = PrivilegedResponse::Error {
+                message: format!("превышен лимит размера IPC кадра ({MAX_IPC_FRAME_BYTES} Б)"),
+            };
+            let _ = write_json_line(&mut wr, &err_resp, io_timeout).await;
+            break;
+        }
+        let Ok(line) = String::from_utf8(raw_buf) else {
+            let err_resp = PrivilegedResponse::Error {
+                message: "некорректный UTF-8 в RPC кадре".to_owned(),
+            };
+            write_json_line(&mut wr, &err_resp, io_timeout).await?;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -146,13 +266,31 @@ async fn handle_client(
                 message: format!("ошибка разбора RPC JSON: {e}"),
             },
         };
-        let mut out = serde_json::to_string(&resp)
-            .unwrap_or_else(|e| format!("{{\"status\":\"error\",\"message\":\"{e}\"}}"));
-        out.push('\n');
-        wr.write_all(out.as_bytes()).await?;
-        wr.flush().await?;
+        write_json_line(&mut wr, &resp, io_timeout).await?;
     }
 
+    Ok(())
+}
+
+async fn write_json_line(
+    wr: &mut tokio::net::unix::OwnedWriteHalf,
+    resp: &PrivilegedResponse,
+    timeout: Duration,
+) -> Result<(), PrivilegedError> {
+    let mut out = serde_json::to_string(resp)
+        .unwrap_or_else(|e| format!("{{\"status\":\"error\",\"message\":\"{e}\"}}"));
+    out.push('\n');
+    tokio::time::timeout(timeout, async {
+        wr.write_all(out.as_bytes()).await?;
+        wr.flush().await
+    })
+    .await
+    .map_err(|_| {
+        PrivilegedError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "IPC write timeout",
+        ))
+    })??;
     Ok(())
 }
 
@@ -163,19 +301,68 @@ pub async fn process_request(
     proc_sys_root: &Path,
 ) -> PrivilegedResponse {
     match req {
-        PrivilegedRequest::Ping => PrivilegedResponse::Ok {
-            detail: "pong".to_owned(),
-            ct_deleted: 0,
-        },
-        PrivilegedRequest::SetBootLockdown => {
-            let plan = plan_boot_lockdown();
-            match apply_sysctl_plan(proc_sys_root, &plan, false) {
-                Ok(n) => PrivilegedResponse::Ok {
-                    detail: format!("boot lockdown applied ({n} sysctls)"),
-                    ct_deleted: 0,
-                },
+        PrivilegedRequest::Ping => {
+            let st = dp_state.lock().await;
+            PrivilegedResponse::Ok {
+                detail: "pong".to_owned(),
+                ct_deleted: 0,
+                boot_lockdown: st.boot_lockdown_active,
+                nftrace_active: st.nftrace_active,
+                has_active_policy: st.last_ir.is_some(),
+            }
+        }
+        PrivilegedRequest::GetStatus => {
+            let st = dp_state.lock().await;
+            PrivilegedResponse::Ok {
+                detail: format!(
+                    "table={} lockdown={} nftrace={} active_policy={}",
+                    st.table_name,
+                    st.boot_lockdown_active,
+                    st.nftrace_active,
+                    st.last_ir.is_some()
+                ),
+                ct_deleted: 0,
+                boot_lockdown: st.boot_lockdown_active,
+                nftrace_active: st.nftrace_active,
+                has_active_policy: st.last_ir.is_some(),
+            }
+        }
+        PrivilegedRequest::SetBootLockdown { table_name } => {
+            // Удерживаем async-мьютекс dp_state на всё время Netlink/sysctl транзакции (исключает TOCTOU-гонки!).
+            let mut st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let root_owned = proc_sys_root.to_path_buf();
+            let lockdown_tbl = build_bootstrap_lockdown_table(&table_name);
+            let res = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let n = apply_sysctl_plan(&root_owned, &plan_boot_lockdown(), false)
+                    .map_err(|e| format!("boot lockdown sysctl: {e}"))?;
+                let mut nft = NftNetlinkClient::open().map_err(|e| format!("nft open: {e}"))?;
+                nft.apply_atomic(&lockdown_tbl)
+                    .map_err(|e| format!("nft lockdown apply: {e}"))?;
+                Ok(n)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(n)) => {
+                    st.boot_lockdown_active = true;
+                    st.table_name = table_name;
+                    PrivilegedResponse::Ok {
+                        detail: format!(
+                            "boot lockdown applied ({n} sysctls + fail-closed DROP table)"
+                        ),
+                        ct_deleted: 0,
+                        boot_lockdown: true,
+                        nftrace_active: st.nftrace_active,
+                        has_active_policy: st.last_ir.is_some(),
+                    }
+                }
+                Ok(Err(e)) => PrivilegedResponse::Error { message: e },
                 Err(e) => PrivilegedResponse::Error {
-                    message: e.to_string(),
+                    message: format!("spawn_blocking error: {e}"),
                 },
             }
         }
@@ -186,10 +373,23 @@ pub async fn process_request(
             reconcile_routes,
             apply_sysctls,
         } => {
-            let trace_on = dp_state.lock().await.nftrace_active;
-            env.enable_nftrace = env.enable_nftrace || trace_on;
+            let mut st = dp_state.lock().await;
+            if st.nftrace_active {
+                env.enable_nftrace = true;
+                env.nftrace_filter = st.nftrace_filter.clone();
+            }
+            if env.enable_nftrace
+                && !env
+                    .nftrace_filter
+                    .as_ref()
+                    .is_some_and(NftraceFilter::has_any_selector)
+            {
+                return PrivilegedResponse::Error {
+                    message: "запрещён nftrace без узкого NftraceFilter".to_owned(),
+                };
+            }
 
-            let compiled = match compile_policy_to_nft(&ir, &env, &table_name) {
+            let compiled_inet = match compile_policy_to_nft(&ir, &env, &table_name) {
                 Ok(c) => c,
                 Err(e) => {
                     return PrivilegedResponse::Error {
@@ -197,20 +397,31 @@ pub async fn process_request(
                     };
                 }
             };
+            let compiled_arp = compile_arp_table(&ir, &table_name);
 
+            let nl_lock = Arc::clone(&st.netlink_lock);
             let ir_for_sys = ir.clone();
             let root_owned = proc_sys_root.to_path_buf();
+            // Строгий порядок под удержанным dp_state lock:
+            // shadow_dry_run(inet + arp) -> apply_atomic(inet + arp) -> rt.reconcile -> sysctl
             let dp_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut nft = NftNetlinkClient::open().map_err(|e| format!("nft open: {e}"))?;
+                nft.shadow_dry_run(&compiled_inet)
+                    .map_err(|e| format!("nft inet shadow_dry_run: {e}"))?;
+                nft.shadow_dry_run(&compiled_arp)
+                    .map_err(|e| format!("nft arp shadow_dry_run: {e}"))?;
+                nft.apply_atomic(&compiled_inet)
+                    .map_err(|e| format!("nft inet apply_atomic: {e}"))?;
+                nft.apply_atomic(&compiled_arp)
+                    .map_err(|e| format!("nft arp apply_atomic: {e}"))?;
                 if reconcile_routes {
                     let mut rt = RtNetlinkClient::open().map_err(|e| format!("rt open: {e}"))?;
                     rt.reconcile(&ir_for_sys.network)
                         .map_err(|e| format!("rt reconcile: {e}"))?;
                 }
-                let mut nft = NftNetlinkClient::open().map_err(|e| format!("nft open: {e}"))?;
-                nft.shadow_dry_run(&compiled)
-                    .map_err(|e| format!("nft shadow_dry_run: {e}"))?;
-                nft.apply_atomic(&compiled)
-                    .map_err(|e| format!("nft apply_atomic: {e}"))?;
                 if apply_sysctls {
                     let sys_plan = plan_policy_sysctls(&ir_for_sys, read_total_ram_mb());
                     apply_sysctl_plan(&root_owned, &sys_plan, false)
@@ -222,13 +433,17 @@ pub async fn process_request(
 
             match dp_res {
                 Ok(Ok(())) => {
-                    let mut st = dp_state.lock().await;
                     st.last_ir = Some(*ir);
                     st.last_env = Some(*env);
                     st.table_name = table_name;
+                    st.boot_lockdown_active = false;
                     PrivilegedResponse::Ok {
-                        detail: "dataplane updated atomically".to_owned(),
+                        detail: "dataplane updated atomically (inet + arp + routes + sysctl)"
+                            .to_owned(),
                         ct_deleted: 0,
+                        boot_lockdown: false,
+                        nftrace_active: st.nftrace_active,
+                        has_active_policy: true,
                     }
                 }
                 Ok(Err(e)) => PrivilegedResponse::Error { message: e },
@@ -238,7 +453,12 @@ pub async fn process_request(
             }
         }
         PrivilegedRequest::RevokeImmediate { table_name, labels } => {
+            let st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
             let res = tokio::task::spawn_blocking(move || -> Result<usize, PrivilegedError> {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut nft = NftNetlinkClient::open()?;
                 for l in &labels {
                     nft.add_revoked_ct_label(&table_name, *l)?;
@@ -253,6 +473,9 @@ pub async fn process_request(
                 Ok(Ok(deleted)) => PrivilegedResponse::Ok {
                     detail: "revocation enforced in @revoked_rule_gens + ctnetlink".to_owned(),
                     ct_deleted: deleted,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
                 },
                 Ok(Err(e)) => PrivilegedResponse::Error {
                     message: e.to_string(),
@@ -262,13 +485,56 @@ pub async fn process_request(
                 },
             }
         }
-        PrivilegedRequest::EnableNftrace { ttl_secs } => {
-            let mut wd = watchdog.lock().await;
-            match wd.enable(ttl_secs).await {
-                Ok(actual) => PrivilegedResponse::Ok {
-                    detail: format!("nftrace enabled for {actual}s"),
-                    ct_deleted: 0,
+        PrivilegedRequest::FlushConntrack { labels } => {
+            let mut st = dp_state.lock().await;
+            if let Some(last) = st.last_flush_at
+                && last.elapsed() < Duration::from_secs(FLUSH_CONNTRACK_COOLDOWN_SECS)
+            {
+                return PrivilegedResponse::Error {
+                    message: format!(
+                        "FlushConntrack ограничен по частоте (минимум раз в {FLUSH_CONNTRACK_COOLDOWN_SECS}с)"
+                    ),
+                };
+            }
+            st.last_flush_at = Some(Instant::now());
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let res = tokio::task::spawn_blocking(move || -> Result<usize, PrivilegedError> {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut ct = CtNetlinkClient::open()?;
+                Ok(ct.delete_by_ct_labels(&labels)?)
+            })
+            .await;
+            match res {
+                Ok(Ok(deleted)) => PrivilegedResponse::Ok {
+                    detail: "conntrack flushed by labels".to_owned(),
+                    ct_deleted: deleted,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
                 },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::EnableNftrace { ttl_secs, filter } => {
+            let mut wd = watchdog.lock().await;
+            match wd.enable(ttl_secs, filter).await {
+                Ok(actual) => {
+                    let st = dp_state.lock().await;
+                    PrivilegedResponse::Ok {
+                        detail: format!("nftrace enabled for {actual}s"),
+                        ct_deleted: 0,
+                        boot_lockdown: st.boot_lockdown_active,
+                        nftrace_active: true,
+                        has_active_policy: st.last_ir.is_some(),
+                    }
+                }
                 Err(e) => PrivilegedResponse::Error {
                     message: e.to_string(),
                 },
@@ -277,13 +543,64 @@ pub async fn process_request(
         PrivilegedRequest::DisableNftrace => {
             let mut wd = watchdog.lock().await;
             match wd.disable().await {
-                Ok(()) => PrivilegedResponse::Ok {
-                    detail: "nftrace disabled".to_owned(),
-                    ct_deleted: 0,
-                },
+                Ok(()) => {
+                    let st = dp_state.lock().await;
+                    PrivilegedResponse::Ok {
+                        detail: "nftrace disabled".to_owned(),
+                        ct_deleted: 0,
+                        boot_lockdown: st.boot_lockdown_active,
+                        nftrace_active: false,
+                        has_active_policy: st.last_ir.is_some(),
+                    }
+                }
                 Err(e) => PrivilegedResponse::Error {
                     message: e.to_string(),
                 },
+            }
+        }
+        PrivilegedRequest::CryptoShred { luks2_header_path } => {
+            let st = dp_state.lock().await;
+            if let Some(raw_path) = luks2_header_path {
+                let p = PathBuf::from(&raw_path);
+                if !p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return PrivilegedResponse::Error {
+                        message: "luks2_header_path обязан быть абсолютным путём без '..'"
+                            .to_owned(),
+                    };
+                }
+                let nl_lock = Arc::clone(&st.netlink_lock);
+                let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let _guard = nl_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    firewall_crypto::wipe_luks2_header_area(&p)
+                        .map_err(|e| format!("wipe LUKS2 header {}: {e}", p.display()))
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => PrivilegedResponse::Ok {
+                        detail: format!("LUKS2 header area securely wiped ({raw_path})"),
+                        ct_deleted: 0,
+                        boot_lockdown: st.boot_lockdown_active,
+                        nftrace_active: st.nftrace_active,
+                        has_active_policy: st.last_ir.is_some(),
+                    },
+                    Ok(Err(e)) => PrivilegedResponse::Error { message: e },
+                    Err(e) => PrivilegedResponse::Error {
+                        message: format!("spawn_blocking error: {e}"),
+                    },
+                }
+            } else {
+                PrivilegedResponse::Ok {
+                    detail: "no LUKS2 header path specified; broker shred noop".to_owned(),
+                    ct_deleted: 0,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                }
             }
         }
     }

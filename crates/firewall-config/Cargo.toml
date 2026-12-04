@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "Декларативная схема (cluster_shared/node_local), строгий YAML/JSON парсер, кольца ревизий и Revocation Overlay v1"
 
+[features]
+default = []
+appliance-release = ["firewall-crypto/appliance-release"]
+
 [dependencies]
 ayaml.workspace = true
 firewall-crypto = { workspace = true, default-features = false }

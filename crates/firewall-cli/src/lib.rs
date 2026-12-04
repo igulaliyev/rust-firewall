@@ -1,27 +1,38 @@
-//! Консольный интерфейс администратора `firewall-cli` (`validate`/`diff`/`simulate`/`apply`/`confirm`/`rollback`/`revoke`/`backup`/`--ssh-dispatch`).
+//! Консольный интерфейс администратора `firewall-cli`
+//! (`validate`/`diff`/`simulate`/`apply`/`confirm`/`rollback`/`revoke`/`crypto-shred`/`backup`/`update-health-check`/`--ssh-dispatch`).
 
 pub mod ssh_dispatch;
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use firewall_agent::send_broker_rpc;
-use firewall_config::{FirewallConfig, parse_strict_yaml};
-use firewall_crypto::{
-    HybridKeyPair, HybridPublicKey, RestoreBundleHeader, RestoreBundlePayload,
-    decrypt_age_layer_offline, seal_dr_backup, verify_and_open_restore_bundle,
+use firewall_agent::{
+    AgentRequest, AgentResponse, current_unix_sec, send_agent_rpc_blocking, send_broker_rpc,
 };
-use firewall_privileged::PrivilegedRequest;
+use firewall_config::{FirewallConfig, MAX_CONFIG_BYTES, parse_strict_json, parse_strict_yaml};
+use firewall_crypto::{
+    HybridKeyMaterial, HybridKeyPair, HybridPublicKey, RestoreBundleHeader, RestoreBundlePayload,
+    RestoreVerifyPolicy, decrypt_age_layer_offline, seal_dr_backup,
+    verify_and_open_restore_bundle_with_policy,
+};
+use firewall_privileged::{PrivilegedRequest, PrivilegedResponse};
+use firewall_update::SlotManager;
 use packet_core::{
     FlowDirection, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, SimulatedConnState,
     SimulatedPacket, TcpFlags,
 };
 use policy_core::{RuntimeEvaluationEnv, evaluate_packet};
 use policy_ir::{CompileContext, CtRuleLabel, compile_policy, compute_semantic_diff};
+use zeroize::Zeroizing;
 
 use crate::ssh_dispatch::parse_ssh_dispatch_args;
+
+/// Максимальный размер считываемого ключа / бэкапа в CLI (16 МиБ).
+const MAX_CLI_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,8 +45,15 @@ pub struct Cli {
     #[arg(long = "ssh-dispatch")]
     pub ssh_dispatch: bool,
 
+    /// Явный break-glass/lab режим прямого обращения к `firewall-privileged` (запрещён в `--ssh-dispatch`!).
+    #[arg(long = "direct-broker", default_value_t = false)]
+    pub direct_broker: bool,
+
     #[arg(long = "broker-sock", default_value = "/run/firewall/privileged.sock")]
     pub broker_sock: PathBuf,
+
+    #[arg(long = "agent-sock", default_value = "/run/firewall/agent.sock")]
+    pub agent_sock: PathBuf,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -66,15 +84,33 @@ pub enum Commands {
         #[arg(long = "iif", default_value = "lan0")]
         ingress_iface: String,
     },
-    /// Применение конфигурации через `firewall-privileged`.
+    /// Применение конфигурации через `firewall-agent` (commit-confirm) или напрямую через брокер при `--direct-broker`.
     Apply {
         file: PathBuf,
         #[arg(long = "table", default_value = "firewall")]
         table_name: String,
+        #[arg(long = "ttl", default_value_t = 120)]
+        confirm_ttl_secs: u64,
+        #[arg(long = "base-rev")]
+        expected_base_rev_id: Option<u64>,
     },
-    /// Статус брокера / активного датаплейна.
+    /// Подтверждение ожидающего commit-confirm коммита.
+    Confirm {
+        #[arg(long = "golden", default_value_t = false)]
+        golden: bool,
+    },
+    /// Немедленный откат ожидающего commit-confirm коммита.
+    Rollback,
+    /// Проверка здоровья после A/B обновления (`firewall-update-health.service`) и фиксация слота.
+    UpdateHealthCheck {
+        #[arg(long = "state-dir", default_value = "/var/lib/firewall")]
+        state_dir: PathBuf,
+        #[arg(long = "esp-loader-dir")]
+        esp_loader_dir: Option<PathBuf>,
+    },
+    /// Статус оркестратора (или брокера при `--direct-broker`).
     Status,
-    /// Отзыв активного правила по 128-бит CtRuleLabel.
+    /// Отзыв активного правила по 128-бит CtRuleLabel (с сохранением в RevocationOverlayV1 через agent).
     Revoke {
         #[arg(long = "rule-uid")]
         rule_uid: u32,
@@ -82,6 +118,11 @@ pub enum Commands {
         rule_gen: u32,
         #[arg(long = "table", default_value = "firewall")]
         table_name: String,
+    },
+    /// Необратимое аппаратное криптографическое уничтожение (`TPM Crypto-Shred` + затирание LUKS2 header).
+    CryptoShred {
+        #[arg(long = "luks2-header")]
+        luks2_header_path: Option<PathBuf>,
     },
     /// Офлайн зашифрованный DR-бэкап (`age1pq1...`).
     Backup {
@@ -92,7 +133,7 @@ pub enum Commands {
 
 #[derive(Subcommand, Debug)]
 pub enum BackupCommands {
-    /// Создаёт PQ age1pq1 DR-архив конфигурации.
+    /// Создаёт PQ age1pq1 DR-архив провалидированной конфигурации.
     Encrypt {
         #[arg(long = "in")]
         input: PathBuf,
@@ -102,8 +143,14 @@ pub enum BackupCommands {
         recipient_age1pq: String,
         #[arg(long = "epoch", default_value_t = 1)]
         epoch: u64,
+        /// Путь к JSON-файлу гибридного ключа подписи (`HybridKeyMaterial`).
+        #[arg(long = "signing-key-file")]
+        signing_key_file: Option<PathBuf>,
+        /// Если `--signing-key-file` не задан, сгенерировать ключ и сохранить публичную часть (`HybridPublicKey`) сюда.
+        #[arg(long = "keygen-out")]
+        keygen_out: Option<PathBuf>,
     },
-    /// Расшифровывает и проверяет подпись DR-архива (offline break-glass).
+    /// Расшифровывает и проверяет подпись DR-архива (offline break-glass), сохраняя результат с правами `0o600`.
     Decrypt {
         #[arg(long = "in")]
         input: PathBuf,
@@ -115,13 +162,20 @@ pub enum BackupCommands {
         pubkey_file: PathBuf,
         #[arg(long = "min-epoch", default_value_t = 0)]
         min_epoch: u64,
+        #[arg(long = "cluster-id")]
+        expected_cluster_id: Option<String>,
+        #[arg(long = "node-id")]
+        expected_node_id: Option<String>,
     },
 }
 
-pub fn load_config_from_file(path: &PathBuf) -> Result<FirewallConfig, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+/// Читает и строго парсит конфигурацию (с защитой от симлинков, спецфайлов, OOM и дубликатов JSON/YAML ключей).
+pub fn load_config_from_file(path: &Path) -> Result<FirewallConfig, String> {
+    let raw_bytes = read_bounded_no_symlink(path, MAX_CONFIG_BYTES as u64)?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("некорректный UTF-8 в {}: {e}", path.display()))?;
     if path.extension().and_then(|s| s.to_str()) == Some("json") {
-        serde_json::from_str(&raw).map_err(|e| format!("json parse: {e}"))
+        parse_strict_json(raw.as_bytes()).map_err(|e| e.to_string())
     } else {
         parse_strict_yaml(&raw).map_err(|e| e.to_string())
     }
@@ -129,15 +183,134 @@ pub fn load_config_from_file(path: &PathBuf) -> Result<FirewallConfig, String> {
 
 pub async fn execute_cli(cli: Cli) -> Result<String, String> {
     if cli.ssh_dispatch {
+        let admin_id = std::env::var("FW_ADMIN_ID").map_err(|_| {
+            "SSH ForceCommand требует установленной переменной FW_ADMIN_ID".to_owned()
+        })?;
+        if admin_id.trim().is_empty() {
+            return Err("пустой FW_ADMIN_ID".to_owned());
+        }
         let orig = std::env::var("SSH_ORIGINAL_COMMAND")
             .map_err(|_| "SSH_ORIGINAL_COMMAND не задана".to_owned())?;
         let args = parse_ssh_dispatch_args(&orig).map_err(|e| e.to_string())?;
         let mut full_argv = vec!["firewall-cli".to_owned()];
         full_argv.extend(args);
-        let parsed = Cli::try_parse_from(full_argv).map_err(|e| e.to_string())?;
+        let mut parsed = Cli::try_parse_from(full_argv).map_err(|e| e.to_string())?;
+        // Принудительно фиксируем доверенные пути сокетов и отключаем --direct-broker!
+        parsed.broker_sock = cli.broker_sock;
+        parsed.agent_sock = cli.agent_sock;
+        parsed.ssh_dispatch = true;
+        parsed.direct_broker = false;
+
+        let ssh_conn = std::env::var("SSH_CONNECTION").map_err(|_| {
+            "SSH ForceCommand требует установленной переменной SSH_CONNECTION (fail-closed)"
+                .to_owned()
+        })?;
+        enforce_ssh_dispatch_policy(
+            &parsed.agent_sock,
+            &admin_id,
+            &ssh_conn,
+            parsed.command.as_ref(),
+        )?;
         return Box::pin(execute_cli_command(parsed)).await;
     }
     execute_cli_command(cli).await
+}
+
+/// Fail-closed авторизация SSH ForceCommand строго через `firewall-agent` (`AgentRequest::AuthorizeSshCommand`)
+/// с обязательным `SSH_CONNECTION` и белым списком директорий (`/etc/firewall`, `/var/lib/firewall/staging`).
+pub fn enforce_ssh_dispatch_policy(
+    agent_sock: &Path,
+    admin_id: &str,
+    ssh_connection: &str,
+    cmd: Option<&Commands>,
+) -> Result<(), String> {
+    let Some(cmd) = cmd else {
+        return Err("не указана подкоманда".to_owned());
+    };
+
+    let peer_ip = ssh_connection
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| "пустая переменная SSH_CONNECTION".to_owned())?
+        .parse::<IpAddr>()
+        .map_err(|e| format!("некорректный IP клиента в SSH_CONNECTION: {e}"))?;
+
+    // В режиме --ssh-dispatch запрещаем чтение файлов вне белых директорий конфигурации
+    let check_ssh_path = |p: &Path| -> Result<(), String> {
+        let canonical =
+            fs::canonicalize(p).map_err(|e| format!("недоступный путь {}: {e}", p.display()))?;
+        let allowed = canonical.starts_with("/etc/firewall")
+            || canonical.starts_with("/var/lib/firewall/staging");
+        if !allowed {
+            return Err(format!(
+                "SSH ForceCommand запрещает чтение произвольных путей ОС: {}",
+                p.display()
+            ));
+        }
+        Ok(())
+    };
+
+    let (subcommand, is_emergency_revoke) = match cmd {
+        Commands::Validate { file } => {
+            check_ssh_path(file)?;
+            ("validate", false)
+        }
+        Commands::Simulate { file, .. } => {
+            check_ssh_path(file)?;
+            ("simulate", false)
+        }
+        Commands::Diff { old_file, new_file } => {
+            check_ssh_path(old_file)?;
+            check_ssh_path(new_file)?;
+            ("diff", false)
+        }
+        Commands::Status => ("status", false),
+        Commands::Confirm { .. } => ("confirm", false),
+        Commands::Rollback => ("rollback", false),
+        Commands::Revoke { .. } => ("revoke", true),
+        Commands::CryptoShred { luks2_header_path } => {
+            if luks2_header_path.is_some() {
+                return Err(
+                    "переопределение --luks2-header запрещено в режиме --ssh-dispatch".to_owned(),
+                );
+            }
+            ("crypto-shred", false)
+        }
+        Commands::Apply { .. } | Commands::Backup { .. } | Commands::UpdateHealthCheck { .. } => {
+            return Err("подкоманда запрещена в режиме --ssh-dispatch".to_owned());
+        }
+    };
+
+    // Fail-closed RPC к единому владельцу активной политики и RevocationOverlayV1 (`firewall-agent`)
+    let auth_req = AgentRequest::AuthorizeSshCommand {
+        peer_ip,
+        username: admin_id.to_owned(),
+        subcommand: subcommand.to_owned(),
+        is_emergency_revoke,
+    };
+    match send_agent_rpc_blocking(agent_sock, &auth_req) {
+        Ok(AgentResponse::Ok { .. }) => Ok(()),
+        Ok(AgentResponse::Error { message }) => Err(message),
+        Err(e) => Err(format!(
+            "авторизация SSH ForceCommand отклонена (fail-closed, agent.sock недоступен): {e}"
+        )),
+    }
+}
+
+fn format_agent_response(resp: AgentResponse) -> Result<String, String> {
+    match resp {
+        AgentResponse::Ok { .. } => serde_json::to_string_pretty(&resp).map_err(|e| e.to_string()),
+        AgentResponse::Error { message } => Err(message),
+    }
+}
+
+fn format_broker_response(resp: PrivilegedResponse) -> Result<String, String> {
+    match resp {
+        PrivilegedResponse::Ok { .. } => {
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+        }
+        PrivilegedResponse::Error { message } => Err(message),
+    }
 }
 
 async fn execute_cli_command(cli: Cli) -> Result<String, String> {
@@ -219,8 +392,25 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
             let trace = evaluate_packet(&ir, &RuntimeEvaluationEnv::default(), &pkt);
             serde_json::to_string_pretty(&trace).map_err(|e| e.to_string())
         }
-        Commands::Apply { file, table_name } => {
+        Commands::Apply {
+            file,
+            table_name,
+            confirm_ttl_secs,
+            expected_base_rev_id,
+        } => {
             let cfg = load_config_from_file(&file)?;
+            // Без явного `--direct-broker` всегда идём строго через `firewall-agent` (никакого тихого fallback!)
+            if !cli.direct_broker {
+                let req = AgentRequest::StageCommitConfirm {
+                    config: Box::new(cfg),
+                    expected_base_rev_id,
+                    admin_source_ip: None,
+                    confirm_ttl_secs,
+                };
+                let resp =
+                    send_agent_rpc_blocking(&cli.agent_sock, &req).map_err(|e| e.to_string())?;
+                return format_agent_response(resp);
+            }
             let ir =
                 compile_policy(&cfg, &CompileContext::default()).map_err(|e| format!("{e:?}"))?;
             let req = PrivilegedRequest::ApplyDataplane {
@@ -233,27 +423,122 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
             let resp = send_broker_rpc(&cli.broker_sock, &req)
                 .await
                 .map_err(|e| e.to_string())?;
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+            format_broker_response(resp)
+        }
+        Commands::Confirm { golden } => {
+            let resp = send_agent_rpc_blocking(
+                &cli.agent_sock,
+                &AgentRequest::ConfirmPending {
+                    mark_as_golden: golden,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            format_agent_response(resp)
+        }
+        Commands::Rollback => {
+            let resp = send_agent_rpc_blocking(&cli.agent_sock, &AgentRequest::RollbackPending)
+                .map_err(|e| e.to_string())?;
+            format_agent_response(resp)
+        }
+        Commands::UpdateHealthCheck {
+            state_dir,
+            esp_loader_dir,
+        } => {
+            let mgr = match esp_loader_dir {
+                Some(esp) => SlotManager::with_esp_loader_dir(&state_dir, esp),
+                None => SlotManager::new(&state_dir),
+            };
+            let agent_ok = matches!(
+                send_agent_rpc_blocking(&cli.agent_sock, &AgentRequest::HealthCheck),
+                Ok(AgentResponse::Ok { .. })
+            );
+            // Различаем настроенный узел (есть revisions/index.json -> политика обязана быть активна без Boot Lockdown)
+            // и первичный OOBE-запуск (политик нет -> брокер обязан держать Boot Lockdown активным).
+            let has_configured_revisions = state_dir.join("revisions/index.json").exists();
+            let broker_ok =
+                match send_broker_rpc(&cli.broker_sock, &PrivilegedRequest::GetStatus).await {
+                    Ok(PrivilegedResponse::Ok {
+                        boot_lockdown,
+                        has_active_policy,
+                        ..
+                    }) => {
+                        if has_configured_revisions {
+                            !boot_lockdown && has_active_policy
+                        } else {
+                            boot_lockdown
+                        }
+                    }
+                    _ => false,
+                };
+            let healthy = agent_ok && broker_ok;
+            let action = mgr
+                .evaluate_boot_attempt(healthy)
+                .map_err(|e| e.to_string())?;
+            if !healthy {
+                return Err(format!(
+                    "health check failed (agent_ok={agent_ok}, broker_ok={broker_ok}, configured={has_configured_revisions}): action={action:?}"
+                ));
+            }
+            let st = mgr.load().map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&serde_json::json!({
+                "action": format!("{action:?}"),
+                "slot_state": st,
+            }))
+            .map_err(|e| e.to_string())
         }
         Commands::Status => {
-            let resp = send_broker_rpc(&cli.broker_sock, &PrivilegedRequest::Ping)
+            if !cli.direct_broker {
+                let resp = send_agent_rpc_blocking(&cli.agent_sock, &AgentRequest::GetStatus)
+                    .map_err(|e| e.to_string())?;
+                return format_agent_response(resp);
+            }
+            let resp = send_broker_rpc(&cli.broker_sock, &PrivilegedRequest::GetStatus)
                 .await
                 .map_err(|e| e.to_string())?;
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+            format_broker_response(resp)
         }
         Commands::Revoke {
             rule_uid,
             rule_gen,
             table_name,
         } => {
+            let label = CtRuleLabel::new(rule_uid, rule_gen);
+            if !cli.direct_broker {
+                let req = AgentRequest::EmergencyRevoke {
+                    cidr: None,
+                    label: Some(label),
+                    subject: None,
+                };
+                let resp =
+                    send_agent_rpc_blocking(&cli.agent_sock, &req).map_err(|e| e.to_string())?;
+                return format_agent_response(resp);
+            }
             let req = PrivilegedRequest::RevokeImmediate {
                 table_name,
-                labels: vec![CtRuleLabel::new(rule_uid, rule_gen)],
+                labels: vec![label],
             };
             let resp = send_broker_rpc(&cli.broker_sock, &req)
                 .await
                 .map_err(|e| e.to_string())?;
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+            format_broker_response(resp)
+        }
+        Commands::CryptoShred { luks2_header_path } => {
+            let path_str = luks2_header_path.map(|p| p.to_string_lossy().into_owned());
+            if !cli.direct_broker {
+                let req = AgentRequest::CryptoShred {
+                    luks2_header_path: path_str,
+                };
+                let resp =
+                    send_agent_rpc_blocking(&cli.agent_sock, &req).map_err(|e| e.to_string())?;
+                return format_agent_response(resp);
+            }
+            let req = PrivilegedRequest::CryptoShred {
+                luks2_header_path: path_str,
+            };
+            let resp = send_broker_rpc(&cli.broker_sock, &req)
+                .await
+                .map_err(|e| e.to_string())?;
+            format_broker_response(resp)
         }
         Commands::Backup { action } => match action {
             BackupCommands::Encrypt {
@@ -261,16 +546,39 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                 output,
                 recipient_age1pq,
                 epoch,
+                signing_key_file,
+                keygen_out,
             } => {
                 let cfg = load_config_from_file(&input)?;
-                let kp = HybridKeyPair::generate().map_err(|e| e.to_string())?;
+                // Обязательная кросс-валидация политики ДО создания DR-архива!
+                compile_policy(&cfg, &CompileContext::default())
+                    .map_err(|errs| format!("конфигурация невалидна для бэкапа: {errs:?}"))?;
+
+                let kp = if let Some(key_path) = signing_key_file {
+                    let raw = Zeroizing::new(read_bounded_no_symlink(&key_path, 1024 * 1024)?);
+                    let mat: HybridKeyMaterial = serde_json::from_slice(&raw)
+                        .map_err(|e| format!("signing key JSON: {e}"))?;
+                    HybridKeyPair::from_material(&mat).map_err(|e| e.to_string())?
+                } else if let Some(pub_out) = keygen_out {
+                    let generated = HybridKeyPair::generate().map_err(|e| e.to_string())?;
+                    let pub_bytes = serde_json::to_vec_pretty(&generated.public_key())
+                        .map_err(|e| e.to_string())?;
+                    write_file_0600_no_symlink(&pub_out, &pub_bytes)?;
+                    generated
+                } else {
+                    return Err(
+                        "укажите --signing-key-file <path> или --keygen-out <pubkey.json> (эфемерный ключ без сохранения публичной части запрещён)"
+                            .to_owned(),
+                    );
+                };
+
                 let header = RestoreBundleHeader {
                     cluster_id: cfg.cluster_shared.cluster_id.clone(),
                     node_id: cfg.node_local.node_id.clone(),
                     security_epoch: epoch,
                     backup_generation: epoch,
                     schema_version: cfg.version,
-                    created_at_utc: "unix:0".to_owned(),
+                    created_at_utc: format!("unix:{}", current_unix_sec()),
                 };
                 let payload = RestoreBundlePayload {
                     core_config_json: serde_json::to_value(&cfg).map_err(|e| e.to_string())?,
@@ -278,7 +586,7 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                 };
                 let ciphertext = seal_dr_backup(&kp, &header, &payload, &[recipient_age1pq])
                     .map_err(|e| e.to_string())?;
-                fs::write(&output, ciphertext).map_err(|e| e.to_string())?;
+                write_file_0600_no_symlink(&output, &ciphertext)?;
                 Ok(format!(
                     "DR backup encrypted -> {} (epoch={epoch})",
                     output.display()
@@ -290,20 +598,29 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                 identity_file,
                 pubkey_file,
                 min_epoch,
+                expected_cluster_id,
+                expected_node_id,
             } => {
-                let ciphertext = fs::read(&input).map_err(|e| e.to_string())?;
-                let id_str = fs::read_to_string(&identity_file).map_err(|e| e.to_string())?;
-                let pk_bytes = fs::read(&pubkey_file).map_err(|e| e.to_string())?;
+                let ciphertext = read_bounded_no_symlink(&input, MAX_CLI_FILE_BYTES)?;
+                let id_bytes =
+                    Zeroizing::new(read_bounded_no_symlink(&identity_file, 1024 * 1024)?);
+                let id_str = Zeroizing::new(
+                    String::from_utf8(id_bytes.to_vec()).map_err(|e| e.to_string())?,
+                );
+                let pk_bytes = read_bounded_no_symlink(&pubkey_file, 1024 * 1024)?;
                 let pubkey: HybridPublicKey =
                     serde_json::from_slice(&pk_bytes).map_err(|e| e.to_string())?;
                 let inner_json =
                     decrypt_age_layer_offline(&ciphertext, &id_str).map_err(|e| e.to_string())?;
+                let mut policy = RestoreVerifyPolicy::with_min_epoch(min_epoch);
+                policy.expected_cluster_id = expected_cluster_id;
+                policy.expected_node_id = expected_node_id;
                 let (hdr, payload) =
-                    verify_and_open_restore_bundle(&inner_json, &pubkey, min_epoch)
+                    verify_and_open_restore_bundle_with_policy(&inner_json, &pubkey, &policy)
                         .map_err(|e| e.to_string())?;
                 let out_json = serde_json::to_vec_pretty(&payload.core_config_json)
                     .map_err(|e| e.to_string())?;
-                fs::write(&output, &out_json).map_err(|e| e.to_string())?;
+                write_file_0600_no_symlink(&output, &out_json)?;
                 Ok(format!(
                     "DR backup decrypted -> {} (epoch={})",
                     output.display(),
@@ -314,13 +631,78 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
     }
 }
 
+fn read_bounded_no_symlink(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "запрещено чтение симлинка или не-обычного файла {}",
+            path.display()
+        ));
+    }
+    let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "файл {} превышает допустимый лимит {max_bytes} байт",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn write_file_0600_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("некорректное имя файла {}", path.display()))?;
+    let tmp = parent.join(format!(".{file_name}.tmp"));
+
+    for p in [&tmp, path] {
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("запрещена запись через симлинк {}", p.display()));
+        }
+    }
+
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open {} for write: {e}", tmp.display()))?;
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename -> {}: {e}", path.display()))?;
+    let dir_fd = File::open(parent).map_err(|e| e.to_string())?;
+    dir_fd.sync_all().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use age::secrecy::ExposeSecret as _;
+    use firewall_config::empty_test_config;
+
     use super::*;
     use crate::ssh_dispatch::SshDispatchError;
 
     #[test]
-    fn ssh_dispatch_rejects_shell_injections_and_allows_whitelisted_commands() {
+    fn ssh_dispatch_rejects_shell_injections_socket_overrides_direct_broker_and_traversal() {
         assert_eq!(
             parse_ssh_dispatch_args("status; rm -rf /"),
             Err(SshDispatchError::ForbiddenMetacharacter(';'))
@@ -333,6 +715,36 @@ mod tests {
             parse_ssh_dispatch_args("bash -i"),
             Err(SshDispatchError::SubcommandNotAllowed("bash".to_owned()))
         );
+        assert_eq!(
+            parse_ssh_dispatch_args("status --broker-sock /tmp/evil.sock"),
+            Err(SshDispatchError::ForbiddenArgument(
+                "--broker-sock".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("status --direct-broker"),
+            Err(SshDispatchError::ForbiddenArgument(
+                "--direct-broker".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("crypto-shred --luks2-header=/dev/sda"),
+            Err(SshDispatchError::ForbiddenArgument(
+                "--luks2-header=/dev/sda".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("confirm --agent-sock=/tmp/evil.sock"),
+            Err(SshDispatchError::ForbiddenArgument(
+                "--agent-sock=/tmp/evil.sock".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("validate ../etc/shadow"),
+            Err(SshDispatchError::ForbiddenArgument(
+                "../etc/shadow".to_owned()
+            ))
+        );
         let ok = parse_ssh_dispatch_args("revoke --rule-uid 10 --rule-gen 2");
         assert_eq!(
             ok,
@@ -344,5 +756,112 @@ mod tests {
                 "2".to_owned()
             ])
         );
+    }
+
+    #[test]
+    fn ssh_dispatch_policy_is_fail_closed_and_agent_error_returns_err() {
+        // Невалидный SSH_CONNECTION обязан отклоняться fail-closed
+        assert!(
+            enforce_ssh_dispatch_policy(
+                Path::new("/nonexistent/agent.sock"),
+                "admin",
+                "not-an-ip 1234 10.0.0.1 22",
+                Some(&Commands::Status),
+            )
+            .is_err()
+        );
+        // При недоступном agent.sock авторизация обязана быть fail-closed!
+        assert!(
+            enforce_ssh_dispatch_policy(
+                Path::new("/nonexistent/agent.sock"),
+                "admin",
+                "10.99.0.50 51234 10.99.0.1 22",
+                Some(&Commands::Status),
+            )
+            .is_err()
+        );
+        // AgentResponse::Error обязан возвращать Err (код возврата процесса != 0)!
+        assert!(
+            format_agent_response(AgentResponse::Error {
+                message: "denied".to_owned()
+            })
+            .is_err()
+        );
+        assert!(
+            format_broker_response(PrivilegedResponse::Error {
+                message: "denied".to_owned()
+            })
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_rejects_duplicate_json_keys_and_roundtrips_pq_backup_0600() {
+        let dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(e) => panic!("tempdir: {e}"),
+        };
+
+        // Дубликат ключа в .json обязан отклоняться parse_strict_json!
+        let dup_json = dir.path().join("dup.json");
+        let _ = fs::write(&dup_json, r#"{"version": 1, "version": 2}"#);
+        assert!(load_config_from_file(&dup_json).is_err());
+
+        // Валидный DR-бэкап encrypt -> decrypt round-trip с --keygen-out и правами 0o600
+        let cfg = empty_test_config("fw-cli-1", "cl-cli-1");
+        let cfg_path = dir.path().join("cfg.json");
+        let _ = fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap_or_default());
+
+        let pq_id = age::pq::Identity::generate();
+        let recip_str = pq_id.to_public().to_string();
+        let id_path = dir.path().join("id.txt");
+        let _ = fs::write(&id_path, pq_id.to_string().expose_secret().as_bytes());
+        let enc_path = dir.path().join("backup.age");
+        let pub_path = dir.path().join("backup.pub.json");
+        let dec_path = dir.path().join("restored.json");
+
+        let enc_res = execute_cli(Cli {
+            ssh_dispatch: false,
+            direct_broker: false,
+            broker_sock: PathBuf::from("/nonexistent/broker.sock"),
+            agent_sock: PathBuf::from("/nonexistent/agent.sock"),
+            command: Some(Commands::Backup {
+                action: BackupCommands::Encrypt {
+                    input: cfg_path,
+                    output: enc_path.clone(),
+                    recipient_age1pq: recip_str,
+                    epoch: 5,
+                    signing_key_file: None,
+                    keygen_out: Some(pub_path.clone()),
+                },
+            }),
+        })
+        .await;
+        assert!(enc_res.is_ok(), "encrypt failed: {enc_res:?}");
+
+        let dec_res = execute_cli(Cli {
+            ssh_dispatch: false,
+            direct_broker: false,
+            broker_sock: PathBuf::from("/nonexistent/broker.sock"),
+            agent_sock: PathBuf::from("/nonexistent/agent.sock"),
+            command: Some(Commands::Backup {
+                action: BackupCommands::Decrypt {
+                    input: enc_path,
+                    output: dec_path.clone(),
+                    identity_file: id_path,
+                    pubkey_file: pub_path,
+                    min_epoch: 5,
+                    expected_cluster_id: Some("cl-cli-1".to_owned()),
+                    expected_node_id: Some("fw-cli-1".to_owned()),
+                },
+            }),
+        })
+        .await;
+        assert!(dec_res.is_ok(), "decrypt failed: {dec_res:?}");
+        let mode = match fs::metadata(&dec_path) {
+            Ok(m) => m.permissions().mode() & 0o777,
+            Err(e) => panic!("stat restored: {e}"),
+        };
+        assert_eq!(mode, 0o600);
     }
 }

@@ -1,6 +1,5 @@
 //! Декларативная схема конфигурации с HA-ready разделением `cluster_shared` и `node_local`.
 
-use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
@@ -40,6 +39,7 @@ impl HardwareProfile {
 
 /// Корневой документ декларативной конфигурации шлюза (версия 1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallConfig {
     #[serde(default = "default_schema_version")]
     pub version: u32,
@@ -55,6 +55,7 @@ const fn default_schema_version() -> u32 {
 
 /// Узкоспециализированная конфигурация конкретного физического/виртуального узла (`node_local`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeLocalConfig {
     pub node_id: String,
     pub hostname: String,
@@ -68,6 +69,7 @@ pub struct NodeLocalConfig {
 
 /// Кластерная политика, общая для Active и Passive узлов (`cluster_shared`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterSharedConfig {
     pub cluster_id: String,
     #[serde(default)]
@@ -122,6 +124,7 @@ pub enum VipInputPolicy {
 
 /// Адрес, принадлежащий конкретному узлу (`node_addresses`), или кластерный плавающий VIP (`floating_vips`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FloatingVipConfig {
     pub address: IpNet,
     #[serde(default)]
@@ -130,6 +133,7 @@ pub struct FloatingVipConfig {
 
 /// Описание интерфейса в декларативном `Interface DAG`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
     pub name: String,
     pub kind: InterfaceKind,
@@ -175,6 +179,7 @@ const fn default_mtu() -> u16 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticRouteConfig {
     pub destination: IpNet,
     pub gateway: Option<IpAddr>,
@@ -209,6 +214,7 @@ pub enum BogonsFilterMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZoneConfig {
     pub name: String,
     pub role: ZoneRole,
@@ -235,6 +241,7 @@ pub enum ObjectKind {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObjectsCatalog {
     #[serde(default)]
     pub addresses: Vec<AddressObjectConfig>,
@@ -251,6 +258,7 @@ pub struct ObjectsCatalog {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AddressObjectConfig {
     pub id: String,
     #[serde(default)]
@@ -277,6 +285,7 @@ pub enum L4Proto {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PortRange {
     pub start: u16,
     pub end: u16,
@@ -298,6 +307,7 @@ impl PortRange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceObjectConfig {
     pub id: String,
     pub protocol: L4Proto,
@@ -310,6 +320,7 @@ pub struct ServiceObjectConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DomainObjectConfig {
     pub id: String,
     #[serde(default)]
@@ -317,6 +328,7 @@ pub struct DomainObjectConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UrlObjectConfig {
     pub id: String,
     #[serde(default)]
@@ -324,6 +336,7 @@ pub struct UrlObjectConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityObjectConfig {
     pub id: String,
     #[serde(default)]
@@ -331,6 +344,7 @@ pub struct IdentityObjectConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleObjectConfig {
     pub id: String,
     pub active: bool,
@@ -344,6 +358,7 @@ const fn default_revoke_mode_immediate() -> RevokeMode {
 
 /// Однородная группа объектов (`Object DAG`, глубина `<= 4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObjectGroupConfig {
     pub id: String,
     pub kind: ObjectKind,
@@ -353,6 +368,7 @@ pub struct ObjectGroupConfig {
 
 /// Маршрутизируемый NAT-пул на WAN (`routed_nat_pools` — не входит в `local`/`INPUT`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutedNatPoolConfig {
     pub id: String,
     pub interface: String,
@@ -360,6 +376,7 @@ pub struct RoutedNatPoolConfig {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NatConfig {
     #[serde(default)]
     pub dnat: Vec<DnatRuleConfig>,
@@ -392,6 +409,7 @@ pub enum CrossVlanHairpinSnat {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HairpinConfig {
     #[serde(default)]
     pub zones: Vec<String>,
@@ -400,6 +418,7 @@ pub struct HairpinConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnatRuleConfig {
     pub id: String,
     pub ingress_zone: String,
@@ -416,6 +435,7 @@ pub struct DnatRuleConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OneToOneNatConfig {
     pub id: String,
     pub external_interface: String,
@@ -435,6 +455,7 @@ pub enum SnatMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnatRuleConfig {
     pub id: String,
     #[serde(default)]
@@ -474,6 +495,7 @@ pub enum SynProtectionMode {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SynProtectionConfig {
     #[serde(default)]
     pub mode: SynProtectionMode,
@@ -512,6 +534,7 @@ pub enum EndpointMatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleConfig {
     pub id: String,
     /// Стабильный числовой UID правила для 128-бит `ct label`.
@@ -596,6 +619,7 @@ pub enum AuthChannel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminUserConfig {
     pub id: String,
     pub role: AdminRole,
@@ -610,6 +634,7 @@ pub struct AdminUserConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebPortalConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -637,6 +662,7 @@ impl Default for WebPortalConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SshPortalConfig {
     #[serde(default)]
     pub mode: SshMode,
@@ -667,6 +693,7 @@ impl Default for SshPortalConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManagementAuthConfig {
     #[serde(default = "default_vrf_mgmt")]
     pub listen_vrf: String,
@@ -700,6 +727,7 @@ impl Default for ManagementAuthConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebGuiConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -723,7 +751,8 @@ impl Default for WebGuiConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackupConfig {
     #[serde(default = "default_true")]
     pub pqc_recipients_only: bool,
@@ -731,8 +760,19 @@ pub struct BackupConfig {
     pub recipient_public_keys: Vec<String>,
 }
 
-/// Разрешённый к настройке профиль параметров `sysctl` Класса C (в пределах жёстких min/max).
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            pqc_recipients_only: true,
+            recipient_public_keys: Vec::new(),
+        }
+    }
+}
+
+/// Разрешённый к настройке строго типизированный профиль параметров `sysctl` Класса C (в пределах жёстких min/max).
+/// Произвольные пары `key=value` строго запрещены спецификацией (раздел 15.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SysctlClassCTuning {
     /// None = авторасчёт `clamp(RAM_MB * 64, 65536, 4194304)` в пределах `<= 25%` ОЗУ.
     #[serde(default)]
@@ -744,7 +784,11 @@ pub struct SysctlClassCTuning {
     #[serde(default = "default_udp_timeout")]
     pub udp_timeout_sec: u32,
     #[serde(default)]
-    pub extra_safe_limits: BTreeMap<String, u32>,
+    pub tcp_timeout_fin_wait_sec: Option<u32>,
+    #[serde(default)]
+    pub udp_timeout_stream_sec: Option<u32>,
+    #[serde(default)]
+    pub icmp_timeout_sec: Option<u32>,
 }
 
 const fn default_tcp_established_timeout() -> u32 {
@@ -756,7 +800,7 @@ const fn default_tcp_syn_recv_timeout() -> u32 {
 }
 
 const fn default_udp_timeout() -> u32 {
-    60
+    30
 }
 
 impl Default for SysctlClassCTuning {
@@ -766,7 +810,9 @@ impl Default for SysctlClassCTuning {
             tcp_timeout_established_sec: default_tcp_established_timeout(),
             tcp_timeout_syn_recv_sec: default_tcp_syn_recv_timeout(),
             udp_timeout_sec: default_udp_timeout(),
-            extra_safe_limits: BTreeMap::new(),
+            tcp_timeout_fin_wait_sec: None,
+            udp_timeout_stream_sec: None,
+            icmp_timeout_sec: None,
         }
     }
 }
@@ -793,7 +839,10 @@ pub fn empty_test_config(node_id: &str, cluster_id: &str) -> FirewallConfig {
             routed_nat_pools: Vec::new(),
             nat: NatConfig::default(),
             rules: Vec::new(),
-            management_auth: ManagementAuthConfig::default(),
+            management_auth: ManagementAuthConfig {
+                listen_vrf: "in-band".to_owned(),
+                ..ManagementAuthConfig::default()
+            },
             web_gui: WebGuiConfig::default(),
             backup: BackupConfig::default(),
             sysctl_tuning: SysctlClassCTuning::default(),

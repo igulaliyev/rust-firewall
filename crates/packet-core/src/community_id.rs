@@ -122,6 +122,8 @@ const fn icmp4_bidirectional_counterpart(icmp_type: u16) -> Option<u16> {
     match icmp_type {
         0 => Some(8),
         8 => Some(0),
+        9 => Some(10),
+        10 => Some(9),
         13 => Some(14),
         14 => Some(13),
         15 => Some(16),
@@ -138,10 +140,15 @@ const fn icmp6_bidirectional_counterpart(icmp_type: u16) -> Option<u16> {
         129 => Some(128),
         130 => Some(131),
         131 => Some(130),
+        132 => Some(130),
         133 => Some(134),
         134 => Some(133),
         135 => Some(136),
         136 => Some(135),
+        139 => Some(140),
+        140 => Some(139),
+        144 => Some(145),
+        145 => Some(144),
         _ => None,
     }
 }

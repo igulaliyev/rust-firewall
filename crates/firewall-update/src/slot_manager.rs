@@ -1,6 +1,9 @@
-//! Оркестратор A/B слотов (`systemd-sysupdate` логика переключения и автооткат `boot-complete`).
+//! Оркестратор A/B слотов (`systemd-sysupdate` логика переключения, краш-консистентный `fsync`
+//! и управление boot-counting файлами `systemd-boot` для автоотката `boot-complete`).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Error, ErrorKind, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use firewall_config::SystemSlot;
@@ -9,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_PENDING_BOOT_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BootSlotState {
     pub active_slot: SystemSlot,
     pub fallback_slot: SystemSlot,
@@ -40,6 +44,7 @@ pub enum BootHealthAction {
 
 pub struct SlotManager {
     state_path: PathBuf,
+    esp_loader_dir: Option<PathBuf>,
 }
 
 impl SlotManager {
@@ -47,32 +52,118 @@ impl SlotManager {
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
         Self {
             state_path: state_dir.as_ref().join("ab_slot_state.json"),
+            esp_loader_dir: None,
         }
     }
 
-    pub fn load(&self) -> Result<BootSlotState, std::io::Error> {
-        if !self.state_path.exists() {
-            return Ok(BootSlotState::default());
+    /// Создаёт `SlotManager` с привязкой к каталогу записей `systemd-boot` (например, `/efi/loader/entries`).
+    #[must_use]
+    pub fn with_esp_loader_dir(
+        state_dir: impl AsRef<Path>,
+        esp_loader_dir: impl AsRef<Path>,
+    ) -> Self {
+        Self {
+            state_path: state_dir.as_ref().join("ab_slot_state.json"),
+            esp_loader_dir: Some(esp_loader_dir.as_ref().to_path_buf()),
+        }
+    }
+
+    pub fn load(&self) -> Result<BootSlotState, Error> {
+        match fs::symlink_metadata(&self.state_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "ab_slot_state.json не может быть симлинком",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BootSlotState::default()),
+            Err(e) => return Err(e),
         }
         let raw = fs::read(&self.state_path)?;
-        serde_json::from_slice(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        serde_json::from_slice(&raw).map_err(|e| Error::new(ErrorKind::InvalidData, e))
     }
 
-    pub fn save(&self, st: &BootSlotState) -> Result<(), std::io::Error> {
-        if let Some(p) = self.state_path.parent() {
-            fs::create_dir_all(p)?;
-        }
-        let data = serde_json::to_vec_pretty(st)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    pub fn save(&self, st: &BootSlotState) -> Result<(), Error> {
+        let parent = self
+            .state_path
+            .parent()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing parent dir"))?;
+        fs::create_dir_all(parent)?;
+
         let tmp = self.state_path.with_extension("json.tmp");
-        fs::write(&tmp, &data)?;
-        fs::rename(&tmp, &self.state_path)
+        for p in [&tmp, &self.state_path] {
+            if let Ok(meta) = fs::symlink_metadata(p)
+                && meta.file_type().is_symlink()
+            {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "запрещена запись поверх симлинка ab_slot_state",
+                ));
+            }
+        }
+
+        let data =
+            serde_json::to_vec_pretty(st).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+        drop(f);
+
+        fs::rename(&tmp, &self.state_path)?;
+        let dir_fd = fs::File::open(parent)?;
+        dir_fd.sync_all()?;
+        Ok(())
     }
 
     /// Переключает следующий слот как активный с 3 попытками загрузки (`pending_upgrade = true`).
-    pub fn stage_next_slot(&self, new_version: &str) -> Result<BootSlotState, std::io::Error> {
+    /// Запрещает повторный `stage_next_slot`, пока предыдущее обновление не подтверждено (`pending_upgrade == true`),
+    /// чтобы не затереть рабочий fallback-слот.
+    pub fn stage_next_slot(&self, new_version: &str) -> Result<BootSlotState, Error> {
         let cur = self.load()?;
+        if cur.pending_upgrade {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "предыдущее A/B обновление ещё не подтверждено (pending_upgrade = true): отказ во избежание затирания fallback-слота",
+            ));
+        }
+        let new_ver = semver::Version::parse(new_version).map_err(|e| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("некорректная SemVer версия '{new_version}': {e}"),
+            )
+        })?;
+        if !new_ver.build.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "SemVer build-метаданные (+{}) запрещены в stage_next_slot",
+                    new_ver.build
+                ),
+            ));
+        }
+        let cur_ver = semver::Version::parse(&cur.active_version).map_err(|e| {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "некорректная активная SemVer версия '{}': {e}",
+                    cur.active_version
+                ),
+            )
+        })?;
+        if new_ver < cur_ver {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("обнаружен даунгрейд A/B слота: {new_ver} < {cur_ver}"),
+            ));
+        }
+
         let next = BootSlotState {
             active_slot: cur.fallback_slot,
             fallback_slot: cur.active_slot,
@@ -82,39 +173,143 @@ impl SlotManager {
             fallback_version: cur.active_version,
         };
         self.save(&next)?;
+        self.sync_boot_counting_entry(
+            next.active_slot,
+            &next.active_version,
+            Some(next.tries_remaining),
+        )?;
         Ok(next)
     }
 
     /// Проверяет состояние при старте или по итогам health-check (`boot-complete`).
-    pub fn evaluate_boot_attempt(
-        &self,
-        system_healthy: bool,
-    ) -> Result<BootHealthAction, std::io::Error> {
+    pub fn evaluate_boot_attempt(&self, system_healthy: bool) -> Result<BootHealthAction, Error> {
         let mut st = self.load()?;
         if !st.pending_upgrade {
             return Ok(BootHealthAction::HealthyConfirmed);
         }
         if system_healthy {
+            let slot = st.active_slot;
+            let ver = st.active_version.clone();
             st.pending_upgrade = false;
             st.tries_remaining = MAX_PENDING_BOOT_ATTEMPTS;
             self.save(&st)?;
+            // Убираем суффикс +tries в systemd-boot -> слот признан здоровым (boot-complete).
+            self.sync_boot_counting_entry(slot, &ver, None)?;
             return Ok(BootHealthAction::HealthyConfirmed);
         }
         if st.tries_remaining <= 1 {
+            let failed_slot = st.active_slot;
+            let failed_ver = st.active_version.clone();
             let target_fb = st.fallback_slot;
             let rolled = BootSlotState {
                 active_slot: target_fb,
-                fallback_slot: st.active_slot,
+                fallback_slot: failed_slot,
                 pending_upgrade: false,
                 tries_remaining: MAX_PENDING_BOOT_ATTEMPTS,
                 active_version: st.fallback_version,
-                fallback_version: st.active_version,
+                fallback_version: failed_ver.clone(),
             };
             self.save(&rolled)?;
+            self.remove_slot_boot_entries(failed_slot, &failed_ver)?;
             return Ok(BootHealthAction::RollbackToFallback(target_fb));
         }
         st.tries_remaining -= 1;
         self.save(&st)?;
+        self.sync_boot_counting_entry(
+            st.active_slot,
+            &st.active_version,
+            Some(st.tries_remaining),
+        )?;
         Ok(BootHealthAction::WaitForHealthCheck)
+    }
+
+    fn sync_boot_counting_entry(
+        &self,
+        slot: SystemSlot,
+        version: &str,
+        tries_left: Option<u32>,
+    ) -> Result<(), Error> {
+        let Some(loader_dir) = &self.esp_loader_dir else {
+            return Ok(());
+        };
+        fs::create_dir_all(loader_dir)?;
+
+        let slot_name = slot.dir_name();
+        let slot_param = match slot {
+            SystemSlot::SlotA => "a",
+            SystemSlot::SlotB => "b",
+        };
+        let target_file_name = match tries_left {
+            Some(tries) => format!("firewall-{slot_name}-{version}+{tries}.conf"),
+            None => format!("firewall-{slot_name}-{version}.conf"),
+        };
+        let target_path = loader_dir.join(&target_file_name);
+        let tmp_path = loader_dir.join(".firewall-entry.tmp");
+        for p in [&tmp_path, &target_path] {
+            if let Ok(meta) = fs::symlink_metadata(p)
+                && meta.file_type().is_symlink()
+            {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "запрещена запись поверх симлинка boot entry: {}",
+                        p.display()
+                    ),
+                ));
+            }
+        }
+
+        let content = format!(
+            "title Rust Firewall ({slot_name} {version})\nefi /EFI/Linux/firewall-{slot_name}-{version}.efi\noptions fw.slot={slot_param}\n"
+        );
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+
+        // Краш-безопасный порядок: сначала атомарно публикуем новую запись, затем удаляем устаревшие!
+        fs::rename(&tmp_path, &target_path)?;
+
+        let slot_prefix = format!("firewall-{slot_name}-");
+        for entry in fs::read_dir(loader_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s != target_file_name
+                && s.starts_with(&slot_prefix)
+                && s.ends_with(".conf")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let dir_fd = fs::File::open(loader_dir)?;
+        dir_fd.sync_all()?;
+        Ok(())
+    }
+
+    fn remove_slot_boot_entries(&self, slot: SystemSlot, version: &str) -> Result<(), Error> {
+        let Some(loader_dir) = &self.esp_loader_dir else {
+            return Ok(());
+        };
+        if !loader_dir.exists() {
+            return Ok(());
+        }
+        let prefix = format!("firewall-{}-{version}", slot.dir_name());
+        for entry in fs::read_dir(loader_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s.starts_with(&prefix)
+                && s.ends_with(".conf")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
     }
 }

@@ -2,36 +2,80 @@
 //!
 //! Гарантирует инвариант `DIAG-03`: для любых двух адресов с общим префиксом длины `k`
 //! их псевдонимизированные образы также имеют общий префикс длины `>= k`.
+//!
+//! Ключи и pad-векторы для IPv4 и IPv6 разделены через `HKDF-SHA256`, а IPv4-mapped
+//! адреса `::ffff:a.b.c.d` псевдонимизируются консистентно с `a.b.c.d`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use aws_lc_rs::cipher::{AES_128, EncryptingKey, UnboundCipherKey};
+use aws_lc_rs::hkdf;
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
 
-/// Контекст псевдонимизации Crypto-PAn на одноразовом ключе AES-128.
+/// Контекст псевдонимизации Crypto-PAn на разделённых по HKDF одноразовых ключах AES-128.
 pub struct CryptoPan {
-    aes_key: EncryptingKey,
-    pad: [u8; 16],
+    aes_v4: EncryptingKey,
+    pad_v4: Zeroizing<[u8; 16]>,
+    aes_v6: EncryptingKey,
+    pad_v6: Zeroizing<[u8; 16]>,
+}
+
+struct KeyLen16;
+
+impl hkdf::KeyType for KeyLen16 {
+    fn len(&self) -> usize {
+        16
+    }
+}
+
+fn hkdf_derive_16(prk: &hkdf::Prk, info: &[u8]) -> Result<Zeroizing<[u8; 16]>, CryptoError> {
+    let info_slices = [info];
+    let okm = prk
+        .expand(&info_slices, KeyLen16)
+        .map_err(|_| CryptoError::HsmError("сбой HKDF expand для Crypto-PAn".to_owned()))?;
+    let mut out = Zeroizing::new([0u8; 16]);
+    okm.fill(&mut out[..])
+        .map_err(|_| CryptoError::HsmError("сбой HKDF fill для Crypto-PAn".to_owned()))?;
+    Ok(out)
 }
 
 impl CryptoPan {
-    /// Создаёт контекст из 32-байтного секретного зерна (16 байт ключ AES-128 + 16 байт pad).
+    /// Создаёт контекст из 32-байтного секретного зерна, выводя независимые ключи и pad для IPv4/IPv6.
     pub fn from_seed(seed: Zeroizing<[u8; 32]>) -> Result<Self, CryptoError> {
-        let unbound = UnboundCipherKey::new(&AES_128, &seed[0..16]).map_err(|_| {
-            CryptoError::HsmError("ошибка инициализации ключа Crypto-PAn".to_owned())
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"FW-CRYPTOPAN-V2");
+        let prk = salt.extract(&seed[..]);
+
+        let key_v4 = hkdf_derive_16(&prk, b"v4-key")?;
+        let mut pad_v4 = hkdf_derive_16(&prk, b"v4-pad")?;
+        let key_v6 = hkdf_derive_16(&prk, b"v6-key")?;
+        let mut pad_v6 = hkdf_derive_16(&prk, b"v6-pad")?;
+
+        let unbound_v4 = UnboundCipherKey::new(&AES_128, &key_v4[..]).map_err(|_| {
+            CryptoError::HsmError("ошибка инициализации ключа Crypto-PAn v4".to_owned())
         })?;
-        let aes_key = EncryptingKey::ecb(unbound)
-            .map_err(|_| CryptoError::HsmError("ошибка AES-128 ECB Crypto-PAn".to_owned()))?;
+        let aes_v4 = EncryptingKey::ecb(unbound_v4)
+            .map_err(|_| CryptoError::HsmError("ошибка AES-128 ECB Crypto-PAn v4".to_owned()))?;
+        aes_v4
+            .encrypt(&mut pad_v4[..])
+            .map_err(|_| CryptoError::HsmError("ошибка шифрования pad Crypto-PAn v4".to_owned()))?;
 
-        let mut pad = [0u8; 16];
-        pad.copy_from_slice(&seed[16..32]);
-        aes_key
-            .encrypt(&mut pad)
-            .map_err(|_| CryptoError::HsmError("ошибка шифрования pad Crypto-PAn".to_owned()))?;
+        let unbound_v6 = UnboundCipherKey::new(&AES_128, &key_v6[..]).map_err(|_| {
+            CryptoError::HsmError("ошибка инициализации ключа Crypto-PAn v6".to_owned())
+        })?;
+        let aes_v6 = EncryptingKey::ecb(unbound_v6)
+            .map_err(|_| CryptoError::HsmError("ошибка AES-128 ECB Crypto-PAn v6".to_owned()))?;
+        aes_v6
+            .encrypt(&mut pad_v6[..])
+            .map_err(|_| CryptoError::HsmError("ошибка шифрования pad Crypto-PAn v6".to_owned()))?;
 
-        Ok(Self { aes_key, pad })
+        Ok(Self {
+            aes_v4,
+            pad_v4,
+            aes_v6,
+            pad_v6,
+        })
     }
 
     /// Создаёт контекст с новым одноразовым криптостойким ключом.
@@ -50,28 +94,28 @@ impl CryptoPan {
         }
     }
 
-    /// Псевдонимизирует IPv4-адрес (32 раунда по 1 биту с сохранением префиксов).
+    /// Псевдонимизирует IPv4-адрес (32 раунда по 1 биту с сохранением префиксов, стандарт Fan et al.).
     pub fn anonymize_v4(&self, ip: Ipv4Addr) -> Result<Ipv4Addr, CryptoError> {
         let orig = u32::from(ip);
+        let pad_first = u32::from_be_bytes([
+            self.pad_v4[0],
+            self.pad_v4[1],
+            self.pad_v4[2],
+            self.pad_v4[3],
+        ]);
         let mut result: u32 = 0;
 
         for bit_pos in 0..32u32 {
-            let mut block = self.pad;
-            // Маска старших `bit_pos` бит (для bit_pos=0 маска равна 0)
+            let mut block = *self.pad_v4;
             let prefix_mask: u32 = if bit_pos == 0 {
                 0
             } else {
                 u32::MAX << (32 - bit_pos)
             };
-            let prefix_bits = orig & prefix_mask;
-            // Записываем префикс в первые 4 байта поверх pad для этой длины префикса
-            let pad_first =
-                u32::from_be_bytes([self.pad[0], self.pad[1], self.pad[2], self.pad[3]]);
-            let mixed = prefix_bits | (pad_first & !prefix_mask);
+            let mixed = (orig & prefix_mask) | (pad_first & !prefix_mask);
             block[0..4].copy_from_slice(&mixed.to_be_bytes());
-            block[15] ^= bit_pos as u8;
 
-            self.aes_key
+            self.aes_v4
                 .encrypt(&mut block)
                 .map_err(|_| CryptoError::HsmError("сбой AES в Crypto-PAn v4".to_owned()))?;
 
@@ -85,9 +129,14 @@ impl CryptoPan {
     }
 
     /// Псевдонимизирует IPv6-адрес (128 раундов с сохранением префиксов).
+    /// Для IPv4-mapped адресов (`::ffff:a.b.c.d`) сохраняется соответствие с `anonymize_v4(a.b.c.d)`.
     pub fn anonymize_v6(&self, ip: Ipv6Addr) -> Result<Ipv6Addr, CryptoError> {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return Ok(self.anonymize_v4(v4)?.to_ipv6_mapped());
+        }
+
         let orig = u128::from(ip);
-        let pad_u128 = u128::from_be_bytes(self.pad);
+        let pad_u128 = u128::from_be_bytes(*self.pad_v6);
         let mut result: u128 = 0;
 
         for bit_pos in 0..128u32 {
@@ -98,9 +147,8 @@ impl CryptoPan {
             };
             let mixed = (orig & prefix_mask) | (pad_u128 & !prefix_mask);
             let mut block = mixed.to_be_bytes();
-            block[15] ^= bit_pos as u8;
 
-            self.aes_key
+            self.aes_v6
                 .encrypt(&mut block)
                 .map_err(|_| CryptoError::HsmError("сбой AES в Crypto-PAn v6".to_owned()))?;
 
@@ -119,7 +167,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preserves_ipv4_and_ipv6_prefix_hierarchy() -> Result<(), CryptoError> {
+    fn preserves_ipv4_ipv6_and_v4_mapped_prefix_hierarchy() -> Result<(), CryptoError> {
         let cp = CryptoPan::from_seed(Zeroizing::new([0x42u8; 32]))?;
 
         let a1 = Ipv4Addr::new(10, 20, 30, 5);
@@ -130,9 +178,16 @@ mod tests {
         let p_a2 = u32::from(cp.anonymize_v4(a2)?);
         let p_b = u32::from(cp.anonymize_v4(b)?);
 
-        assert_eq!(p_a1 >> 8, p_a2 >> 8); // общий /24 сохранён
-        assert_eq!(p_a1 >> 24, p_b >> 24); // общий /8 сохранён
-        assert_ne!(p_a1 >> 16, p_b >> 16); // различие во 2-м октете сохранено
+        assert_eq!(p_a1 >> 8, p_a2 >> 8);
+        assert_eq!(p_a1 >> 24, p_b >> 24);
+        assert_ne!(p_a1 >> 16, p_b >> 16);
+
+        // IPv4-mapped IPv6 согласован с IPv4
+        let mapped_a1 = a1.to_ipv6_mapped();
+        assert_eq!(
+            cp.anonymize_v6(mapped_a1)?,
+            Ipv4Addr::from(p_a1).to_ipv6_mapped()
+        );
 
         let v6_1: Ipv6Addr = "2001:db8:1234:5600::1"
             .parse()
@@ -142,7 +197,7 @@ mod tests {
             .map_err(|_| CryptoError::HsmError("bad v6".to_owned()))?;
         let av6_1 = u128::from(cp.anonymize_v6(v6_1)?);
         let av6_2 = u128::from(cp.anonymize_v6(v6_2)?);
-        assert_eq!(av6_1 >> 64, av6_2 >> 64); // общий /64 сохранён
+        assert_eq!(av6_1 >> 64, av6_2 >> 64);
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 //! и расчёт каскадного MTU / `blackhole`-маршрутов для `routed_nat_pools`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
 use firewall_config::{FirewallConfig, InterfaceConfig, InterfaceKind, StaticRouteConfig};
 use ipnet::IpNet;
@@ -41,7 +42,7 @@ pub struct CompiledInterface {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledRoute {
     pub destination: IpNet,
-    pub gateway: Option<std::net::IpAddr>,
+    pub gateway: Option<IpAddr>,
     pub interface: Option<String>,
     pub table_id: u32,
     pub metric: u32,
@@ -63,17 +64,56 @@ pub struct CompiledNetwork {
     pub routed_nat_pool_cidrs: Vec<IpNet>,
 }
 
+/// Проверяет допустимость имени Linux-интерфейса (`IFNAMSIZ - 1 = 15`, защита от инъекции в `/proc/sys/net/...`).
+#[must_use]
+pub fn is_valid_linux_ifname(name: &str) -> bool {
+    if name.is_empty() || name.len() > 15 {
+        return false;
+    }
+    if matches!(name, "." | ".." | "all" | "default") {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Валидирует и компилирует `Interface DAG`, `routed_nat_pools` и `static_routes`.
 pub fn compile_interface_dag(
     cfg: &FirewallConfig,
     errors: &mut Vec<ValidationError>,
 ) -> CompiledNetwork {
-    let raw_map: BTreeMap<&str, &InterfaceConfig> = cfg
-        .node_local
-        .interfaces
-        .iter()
-        .map(|i| (i.name.as_str(), i))
-        .collect();
+    if cfg.version != 1 {
+        errors.push(ValidationError::new(
+            ValidationCode::ErrInvalidConfigVersion,
+            "version",
+            format!(
+                "поддерживается только версия схемы конфигурации 1, получено {}",
+                cfg.version
+            ),
+        ));
+    }
+
+    let mut raw_map: BTreeMap<&str, &InterfaceConfig> = BTreeMap::new();
+    for iface in &cfg.node_local.interfaces {
+        let p = format!("interfaces.{}", iface.name);
+        if !is_valid_linux_ifname(&iface.name) {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                &p,
+                format!(
+                    "недопустимое имя интерфейса '{}': ожидалось 1..=15 символов [a-zA-Z0-9_.-] (не '.', '..', 'all', 'default')",
+                    iface.name
+                ),
+            ));
+        }
+        if raw_map.insert(iface.name.as_str(), iface).is_some() {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrDuplicateObjectId,
+                &p,
+                format!("дублирующееся имя интерфейса '{}'", iface.name),
+            ));
+        }
+    }
 
     let zone_names: BTreeSet<&str> = cfg
         .cluster_shared
@@ -85,6 +125,14 @@ pub fn compile_interface_dag(
     // 1. Проверка базовых ограничений на каждый интерфейс
     for iface in &cfg.node_local.interfaces {
         let p = format!("interfaces.{}", iface.name);
+
+        if iface.mtu < 68 {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrMtuCascadeViolation,
+                &p,
+                format!("некорректный MTU {} (< 68)", iface.mtu),
+            ));
+        }
 
         if let Some(z) = &iface.zone
             && !zone_names.contains(z.as_str())
@@ -152,6 +200,24 @@ pub fn compile_interface_dag(
                 "для VrfMgmt обязательно указание vrf_table_id = 250",
             ));
         }
+
+        if let Some(master_name) = &iface.master_vrf {
+            if let Some(master) = raw_map.get(master_name.as_str()) {
+                if master.kind != InterfaceKind::VrfMgmt {
+                    errors.push(ValidationError::new(
+                        ValidationCode::ErrVrfMgmtInvalidTable,
+                        &p,
+                        format!("master_vrf '{master_name}' не имеет тип VrfMgmt"),
+                    ));
+                }
+            } else {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrInterfaceNotFound,
+                    &p,
+                    format!("master_vrf '{master_name}' не найден"),
+                ));
+            }
+        }
     }
 
     // 2. Топологическая сортировка Interface DAG и обнаружение циклов
@@ -199,9 +265,17 @@ pub fn compile_interface_dag(
         }
     }
 
-    // 3. routed_nat_pools -> проверка владельца интерфейса и автогенерация blackhole-маршрутов
+    // 3. routed_nat_pools -> проверка уникальности ID, владельца интерфейса и автогенерация blackhole-маршрутов
+    let mut seen_pools = BTreeSet::new();
     for pool in &cfg.cluster_shared.routed_nat_pools {
         let p = format!("routed_nat_pools.{}", pool.id);
+        if !seen_pools.insert(pool.id.as_str()) {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrDuplicateObjectId,
+                &p,
+                format!("дублирующийся идентификатор routed_nat_pool '{}'", pool.id),
+            ));
+        }
         if !compiled.by_name.contains_key(&pool.interface) {
             errors.push(ValidationError::new(
                 ValidationCode::ErrInterfaceNotFound,
@@ -235,14 +309,40 @@ fn compile_static_route(
     out_routes: &mut Vec<CompiledRoute>,
     errors: &mut Vec<ValidationError>,
 ) {
+    let rp = format!("static_routes.{}", route.destination);
     let Some(iface) = ifaces.get(&route.interface) else {
         errors.push(ValidationError::new(
             ValidationCode::ErrInterfaceNotFound,
-            format!("static_routes.{}", route.destination),
+            &rp,
             format!("интерфейс маршрута '{}' не найден", route.interface),
         ));
         return;
     };
+
+    if let Some(gw) = route.gateway {
+        let family_ok = matches!(
+            (route.destination, gw),
+            (IpNet::V4(_), IpAddr::V4(_)) | (IpNet::V6(_), IpAddr::V6(_))
+        );
+        if !family_ok {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                &rp,
+                format!(
+                    "несовпадение семейства IP между destination ({}) и gateway ({gw})",
+                    route.destination
+                ),
+            ));
+        }
+    }
+
+    if route.table_id == Some(0) {
+        errors.push(ValidationError::new(
+            ValidationCode::ErrInvalidRuleSpec,
+            &rp,
+            "table_id маршрута не может быть равен 0",
+        ));
+    }
 
     let default_table = if iface.master_vrf.as_deref() == Some("vrf-mgmt") {
         250

@@ -1,29 +1,243 @@
-//! Аутентификация Zero-Trust Control Plane (`AUTH-01/02`):
-//! одноразовый Bootstrap Token (>= 128 бит), PBKDF2-HMAC-SHA256 (>= 210_000 итераций),
-//! обязательный 2FA TOTP (RFC 6238 HMAC-SHA256) и __Host-fw_session.
+//! Аутентификация Zero-Trust Control Plane (`AUTH-01..05`):
+//! - одноразовый Bootstrap Token (>= 192 бит, `0o600`, no-symlink);
+//! - PBKDF2-HMAC-SHA256 (`210_000` итераций) + dummy timing defense + TOTP replay guard (`last_totp_step`);
+//! - аппаратная проверка WebAuthn/CTAP 2.1 (`ES256`/`EdDSA`, `rpIdHash`, `UP=1`, `UV=1`, `BE=0`/`BS=0`, `AAGUID`, `signCount`);
+//! - `RFC 8705 x5t#S256` sender-constrained `__Host-session` (`idle_ttl=300`, `abs_ttl=3600`) и `__Host-oidc_state`;
+//! - 7-ролевая матрица RBAC + `allowed_source_cidrs` + `allowed_channels`;
+//! - асинхронный `Four-Eyes` (`propose -> approve (sub_2 != sub_1) -> stage`) с Cryptographic Action Binding;
+//! - персистентное `0o600` хранилище учётных записей и ограничение размера всех in-memory карт (`<= 16_384`).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::net::IpAddr;
 use std::num::NonZeroU32;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::digest;
 use aws_lc_rs::hmac;
 use aws_lc_rs::pbkdf2::{self, PBKDF2_HMAC_SHA256};
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use firewall_config::{
+    AdminRole, AdminUserConfig, AuthChannel, FirewallConfig, RevocationOverlayV1, parse_strict_json,
+};
+use firewall_crypto::to_canonical_bytes;
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 pub const PBKDF2_ITERATIONS: u32 = 210_000;
 pub const TOTP_PERIOD_SECS: u64 = 30;
+pub const SESSION_IDLE_TTL_SECS: u64 = 300;
+pub const SESSION_ABS_TTL_SECS: u64 = 3600;
+pub const CHALLENGE_TTL_SECS: u64 = 120;
+pub const FOUR_EYES_PROPOSAL_TTL_SECS: u64 = 900;
+pub const MAX_AUTH_MAP_ENTRIES: usize = 16_384;
+
+/// Алгоритм открытого ключа WebAuthn/CTAP 2.1 (COSE alg -7 ES256 или -8 EdDSA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebAuthnAlgorithm {
+    Es256,
+    EdDsa,
+}
+
+/// Зарегистрированный аппаратный FIDO2/WebAuthn ключ администратора.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAuthnCredential {
+    pub credential_id_b64: String,
+    pub algorithm: WebAuthnAlgorithm,
+    /// Для ES256 — 65-байтная несжатая точка `0x04 || X || Y`; для EdDSA — 32 байта Ed25519.
+    pub public_key_bytes: Vec<u8>,
+    /// 16-байтный AAGUID аппаратного ключа (например, YubiKey FIPS / SoloKeys).
+    pub aaguid: [u8; 16],
+    /// Монотонный счётчик подписей (`signCount`) для обнаружения клонирования ключа.
+    pub sign_count: u32,
+}
+
+/// Входные данные WebAuthn `navigator.credentials.get()` от клиента.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAuthnAssertionInput {
+    pub username: String,
+    pub credential_id_b64: String,
+    pub authenticator_data_b64: String,
+    pub client_data_json_b64: String,
+    pub signature_b64: String,
+}
 
 #[derive(Clone, Debug)]
+pub struct PendingWebAuthnChallenge {
+    pub challenge_b64: String,
+    pub username: String,
+    pub action_digest_hex: Option<String>,
+    pub expires_at_unix: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WebAuthnPolicy {
+    pub rp_id: String,
+    pub expected_origin: String,
+    /// Если непусто, разрешены только ключи с AAGUID из этого списка.
+    pub allowed_aaguids: Vec<[u8; 16]>,
+}
+
+/// Разрешения 7-ролевой матрицы RBAC (`AUTH-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    ReadStatus,
+    ReadMetrics,
+    ReadDiag,
+    Simulate,
+    StagePolicy,
+    ApproveFourEyes,
+    ConfirmRollback,
+    EmergencyRevoke,
+    BackupExport,
+    ManageAuth,
+}
+
+/// Проверяет права роли по 7-ролевой матрице RBAC.
+#[must_use]
+pub const fn role_has_permission(role: AdminRole, perm: Permission) -> bool {
+    match role {
+        AdminRole::Superadmin => true,
+        AdminRole::BreakGlass => matches!(
+            perm,
+            Permission::ReadStatus
+                | Permission::ReadMetrics
+                | Permission::ReadDiag
+                | Permission::Simulate
+                | Permission::StagePolicy
+                | Permission::ApproveFourEyes
+                | Permission::ConfirmRollback
+                | Permission::EmergencyRevoke
+                | Permission::BackupExport
+        ),
+        AdminRole::SecurityAdmin => matches!(
+            perm,
+            Permission::ReadStatus
+                | Permission::ReadMetrics
+                | Permission::ReadDiag
+                | Permission::Simulate
+                | Permission::StagePolicy
+                | Permission::ApproveFourEyes
+                | Permission::ConfirmRollback
+                | Permission::EmergencyRevoke
+        ),
+        AdminRole::NetOps => matches!(
+            perm,
+            Permission::ReadStatus
+                | Permission::ReadMetrics
+                | Permission::ReadDiag
+                | Permission::Simulate
+                | Permission::StagePolicy
+                | Permission::ConfirmRollback
+        ),
+        AdminRole::CiGitops => matches!(
+            perm,
+            Permission::ReadStatus | Permission::Simulate | Permission::StagePolicy
+        ),
+        AdminRole::SecurityAuditor => matches!(
+            perm,
+            Permission::ReadStatus | Permission::ReadMetrics | Permission::ReadDiag
+        ),
+        AdminRole::ReadOnly => matches!(
+            perm,
+            Permission::ReadStatus | Permission::ReadMetrics | Permission::Simulate
+        ),
+    }
+}
+
+/// Комплексная проверка доступа: роль, `enabled`, `RevocationOverlayV1`, `allowed_channels` и `allowed_source_cidrs`.
+pub fn check_rbac_and_access(
+    username: &str,
+    role: AdminRole,
+    perm: Permission,
+    channel: AuthChannel,
+    client_ip: IpAddr,
+    user_cfg: Option<&AdminUserConfig>,
+    overlay: &RevocationOverlayV1,
+) -> Result<(), String> {
+    if overlay.revoked_subjects.iter().any(|s| s == username) {
+        return Err("учётная запись отозвана (RevocationOverlayV1)".to_owned());
+    }
+    if let Some(cfg) = user_cfg {
+        if !cfg.enabled {
+            return Err("учётная запись отключена политикой".to_owned());
+        }
+        if !cfg.allowed_channels.is_empty() && !cfg.allowed_channels.contains(&channel) {
+            return Err(format!("канал {channel:?} запрещён для пользователя"));
+        }
+        if !cfg.allowed_source_cidrs.is_empty()
+            && !cfg
+                .allowed_source_cidrs
+                .iter()
+                .any(|c| c.contains(&client_ip))
+        {
+            return Err("источник IP не входит в allowed_source_cidrs пользователя".to_owned());
+        }
+    }
+    if !role_has_permission(role, perm) {
+        return Err(format!("роль {role:?} не имеет права {perm:?}"));
+    }
+    Ok(())
+}
+
+/// Предложение изменения конфигурации в асинхронном `Four-Eyes` (`propose -> approve -> stage`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FourEyesProposal {
+    pub proposal_id: String,
+    pub proposer: String,
+    pub approver: Option<String>,
+    pub base_rev_id: u64,
+    pub action_digest_hex: String,
+    pub config: FirewallConfig,
+    pub confirm_ttl_secs: u64,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub approved: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdminAccount {
     pub username: String,
+    pub role: AdminRole,
     pub password_salt: [u8; 16],
     pub password_hash: [u8; 32],
+    #[serde(with = "zeroizing_vec_serde")]
     pub totp_secret: Zeroizing<Vec<u8>>,
+    /// Последний успешно принятый 30-секундный шаг TOTP (защита от replay атаки!).
+    #[serde(default)]
+    pub last_totp_step: Option<u64>,
     pub must_rotate_password: bool,
+    #[serde(default)]
+    pub webauthn_credentials: Vec<WebAuthnCredential>,
+}
+
+mod zeroizing_vec_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub(super) fn serialize<S: Serializer>(
+        v: &Zeroizing<Vec<u8>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        v.as_slice().serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+        let raw = Vec::<u8>::deserialize(d)?;
+        Ok(Zeroizing::new(raw))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -31,49 +245,137 @@ pub struct ActiveSession {
     pub session_id: String,
     pub csrf_token: String,
     pub username: String,
-    pub expires_at_unix: u64,
+    pub role: AdminRole,
+    pub channel: AuthChannel,
+    /// Отпечаток клиентского mTLS сертификата (`RFC 8705 x5t#S256`), привязанный к сессии.
+    pub bound_x5t_s256: Option<String>,
+    pub created_at_unix: u64,
+    pub last_activity_unix: u64,
+    pub idle_expires_at_unix: u64,
+    pub abs_expires_at_unix: u64,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedAuthStore {
+    accounts: BTreeMap<String, AdminAccount>,
 }
 
 pub struct AuthManager {
     bootstrap_token: Option<Zeroizing<String>>,
     pub accounts: BTreeMap<String, AdminAccount>,
     pub sessions: BTreeMap<String, ActiveSession>,
+    pub webauthn_challenges: BTreeMap<String, PendingWebAuthnChallenge>,
+    pub oidc_states: BTreeMap<String, u64>,
+    pub four_eyes_proposals: BTreeMap<String, FourEyesProposal>,
+    pub webauthn_policy: WebAuthnPolicy,
+    dummy_salt: [u8; 16],
+    dummy_hash: [u8; 32],
 }
 
 impl AuthManager {
-    /// Инициализирует `AuthManager` и записывает одноразовый >= 128-битный bootstrap-токен с правами `0600`.
+    /// Инициализирует `AuthManager` и атомарно записывает одноразовый >= 192-битный bootstrap-токен
+    /// строго с правами `0o600` при создании (без симлинков и без TOCTOU-окна прав).
     pub fn initialize_with_bootstrap(
         token_file: Option<&Path>,
     ) -> Result<(Self, Zeroizing<String>), String> {
+        let rng = SystemRandom::new();
         let mut raw = [0u8; 24]; // 192 бит энтропии (>= 128 бит по AUTH-01)
-        SystemRandom::new()
-            .fill(&mut raw)
+        rng.fill(&mut raw)
             .map_err(|_| "сбой RNG для bootstrap token".to_owned())?;
-        let token = Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
+        let token = Zeroizing::new(URL_SAFE_NO_PAD.encode(raw));
+
+        let mut dummy_salt = [0u8; 16];
+        let mut dummy_hash = [0u8; 32];
+        let _ = rng.fill(&mut dummy_salt);
+        let _ = rng.fill(&mut dummy_hash);
 
         if let Some(path) = token_file {
-            if let Some(p) = path.parent() {
-                fs::create_dir_all(p).map_err(|e| e.to_string())?;
-            }
-            fs::write(path, token.as_bytes()).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                    .map_err(|e| e.to_string())?;
-            }
+            write_file_0600_no_symlink(path, token.as_bytes())?;
         }
 
         let mgr = Self {
             bootstrap_token: Some(token.clone()),
             accounts: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            webauthn_challenges: BTreeMap::new(),
+            oidc_states: BTreeMap::new(),
+            four_eyes_proposals: BTreeMap::new(),
+            webauthn_policy: WebAuthnPolicy {
+                rp_id: "firewall.local".to_owned(),
+                expected_origin: "https://firewall.local".to_owned(),
+                allowed_aaguids: Vec::new(),
+            },
+            dummy_salt,
+            dummy_hash,
         };
         Ok((mgr, token))
     }
 
-    /// Одноразовая активация OOBE (`AUTH-01/02`): проверяет токен, создаёт `admin` со 2-м фактором TOTP
-    /// и немедленно сжигает bootstrap-токен.
+    /// Записывает текущий активный bootstrap-токен на диск (`0o600`, без симлинков),
+    /// если узел ещё не прошёл первичную инициализацию.
+    pub fn write_bootstrap_token_file(&self, path: &Path) -> Result<(), String> {
+        let Some(tok) = &self.bootstrap_token else {
+            return Ok(());
+        };
+        write_file_0600_no_symlink(path, tok.as_bytes())
+    }
+
+    #[must_use]
+    pub fn user_has_webauthn(&self, username: &str) -> bool {
+        self.accounts
+            .get(username)
+            .is_some_and(|a| !a.webauthn_credentials.is_empty())
+    }
+
+    #[must_use]
+    pub fn user_role(&self, username: &str) -> Option<AdminRole> {
+        self.accounts.get(username).map(|a| a.role)
+    }
+
+    #[must_use]
+    pub fn enabled_admin_count(&self) -> usize {
+        self.accounts.len()
+    }
+
+    /// Сохраняет учётные записи (`accounts`, включая `signCount` и `last_totp_step`) на диск (`0o600`).
+    pub fn save_to_disk(&self, path: &Path) -> Result<(), String> {
+        let store = PersistedAuthStore {
+            accounts: self.accounts.clone(),
+        };
+        let bytes = serde_json::to_vec(&store).map_err(|e| format!("encode auth store: {e}"))?;
+        write_file_0600_no_symlink(path, &bytes)
+    }
+
+    /// Загружает ранее проинициализированные учётные записи с диска (`0o600`, без симлинков).
+    pub fn load_from_disk(&mut self, path: &Path) -> Result<bool, String> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        if fs::symlink_metadata(path)
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(format!(
+                "запрещено чтение auth store по симлинку {}",
+                path.display()
+            ));
+        }
+        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        let store: PersistedAuthStore =
+            serde_json::from_slice(&raw).map_err(|e| format!("decode auth store: {e}"))?;
+        if !store.accounts.is_empty() {
+            self.accounts = store.accounts;
+            self.bootstrap_token = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Одноразовая активация OOBE (`AUTH-01/02`): проверяет токен, создаёт `admin` (`Superadmin`)
+    /// со 2-м фактором TOTP и немедленно сжигает bootstrap-токен.
     pub fn complete_bootstrap(
         &mut self,
         provided_token: &str,
@@ -113,10 +415,13 @@ impl AuthManager {
             "admin".to_owned(),
             AdminAccount {
                 username: "admin".to_owned(),
+                role: AdminRole::Superadmin,
                 password_salt: salt,
                 password_hash: hash,
                 totp_secret: totp_raw,
+                last_totp_step: None,
                 must_rotate_password: false,
+                webauthn_credentials: Vec::new(),
             },
         );
         self.bootstrap_token = None;
@@ -126,18 +431,29 @@ impl AuthManager {
         Ok(b32)
     }
 
-    /// Проверяет пароль + обязательный 2-й фактор TOTP (однофакторный вход запрещён!).
+    /// Проверяет пароль + TOTP (с dummy PBKDF2 timing defense, защитой от replay `last_totp_step`
+    /// и единообразной ошибкой, не раскрывающей существование пользователя или причину отказа).
     pub fn login_mfa(
         &mut self,
         username: &str,
         password: &str,
         totp_code: &str,
+        bound_x5t_s256: Option<String>,
         now_unix: u64,
     ) -> Result<ActiveSession, String> {
-        let Some(acc) = self.accounts.get(username) else {
-            return Err("неверные учётные данные или MFA".to_owned());
-        };
         let iters = NonZeroU32::new(PBKDF2_ITERATIONS).ok_or("bad iterations")?;
+        let Some(acc) = self.accounts.get_mut(username) else {
+            // Защита от user-enumeration по времени ответа: выполняем dummy PBKDF2
+            let _ = pbkdf2::verify(
+                PBKDF2_HMAC_SHA256,
+                iters,
+                &self.dummy_salt,
+                password.as_bytes(),
+                &self.dummy_hash,
+            );
+            return Err("authentication failed".to_owned());
+        };
+
         if pbkdf2::verify(
             PBKDF2_HMAC_SHA256,
             iters,
@@ -147,13 +463,324 @@ impl AuthManager {
         )
         .is_err()
         {
-            return Err("неверные учётные данные или MFA".to_owned());
+            return Err("authentication failed".to_owned());
         }
 
-        if !verify_totp(&acc.totp_secret, totp_code, now_unix) {
-            return Err("неверный код второго фактора TOTP".to_owned());
+        let Some(matched_step) = verify_totp_step(&acc.totp_secret, totp_code, now_unix) else {
+            return Err("authentication failed".to_owned());
+        };
+        // Защита от повторного использования того же 30-секундного TOTP-кода (replay attack)
+        if acc.last_totp_step.is_some_and(|prev| matched_step <= prev) {
+            return Err("authentication failed".to_owned());
+        }
+        acc.last_totp_step = Some(matched_step);
+        let role = acc.role;
+
+        self.create_session(username, role, AuthChannel::Web, bound_x5t_s256, now_unix)
+    }
+
+    /// Регистрирует аппаратный ключ WebAuthn/CTAP 2.1 для пользователя.
+    pub fn register_webauthn_credential(
+        &mut self,
+        username: &str,
+        cred: WebAuthnCredential,
+    ) -> Result<(), String> {
+        if !self.webauthn_policy.allowed_aaguids.is_empty()
+            && !self.webauthn_policy.allowed_aaguids.contains(&cred.aaguid)
+        {
+            return Err("AAGUID аппаратного ключа не входит в разрешённый список".to_owned());
+        }
+        let acc = self
+            .accounts
+            .get_mut(username)
+            .ok_or_else(|| "пользователь не найден".to_owned())?;
+        acc.webauthn_credentials.push(cred);
+        Ok(())
+    }
+
+    /// Выпускает одноразовый WebAuthn challenge (32 байта, TTL 120 с), опционально привязанный к `action_digest_hex`.
+    pub fn issue_webauthn_challenge(
+        &mut self,
+        username: &str,
+        action_digest_hex: Option<String>,
+        now_unix: u64,
+    ) -> Result<String, String> {
+        self.evict_expired_challenges(now_unix);
+        let mut raw = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut raw)
+            .map_err(|_| "RNG challenge error".to_owned())?;
+        let challenge_b64 = URL_SAFE_NO_PAD.encode(raw);
+        self.webauthn_challenges.insert(
+            challenge_b64.clone(),
+            PendingWebAuthnChallenge {
+                challenge_b64: challenge_b64.clone(),
+                username: username.to_owned(),
+                action_digest_hex,
+                expires_at_unix: now_unix.saturating_add(CHALLENGE_TTL_SECS),
+            },
+        );
+        Ok(challenge_b64)
+    }
+
+    /// Выполняет полную криптографическую проверку WebAuthn/CTAP 2.1 assertion:
+    /// - `clientDataJSON` (`type == "webauthn.get"`, `challenge`, `origin`);
+    /// - `authenticatorData` (`rpIdHash == SHA256(rp_id)`, `UP=1`, `UV=1`, `BE=0 && BS=0` hardware-bound);
+    /// - `AAGUID` allowlist и монотонный `signCount` (anti-clone);
+    /// - реальная проверка подписи `ECDSA_P256_SHA256_ASN1` или `ED25519` над `authData || SHA256(clientDataJSON)`.
+    pub fn verify_webauthn_assertion(
+        &mut self,
+        input: &WebAuthnAssertionInput,
+        expected_action_digest_hex: Option<&str>,
+        bound_x5t_s256: Option<String>,
+        now_unix: u64,
+    ) -> Result<ActiveSession, String> {
+        self.evict_expired_challenges(now_unix);
+
+        let auth_data = URL_SAFE_NO_PAD
+            .decode(input.authenticator_data_b64.as_bytes())
+            .map_err(|_| "authentication failed".to_owned())?;
+        let client_data_raw = URL_SAFE_NO_PAD
+            .decode(input.client_data_json_b64.as_bytes())
+            .map_err(|_| "authentication failed".to_owned())?;
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(input.signature_b64.as_bytes())
+            .map_err(|_| "authentication failed".to_owned())?;
+
+        if auth_data.len() < 37 {
+            return Err("authentication failed".to_owned());
         }
 
+        // 1. Строгий разбор clientDataJSON (защита от дубликатов ключей, control/BiDi и crossOrigin)
+        let cdata: serde_json::Value =
+            parse_strict_json(&client_data_raw).map_err(|_| "authentication failed".to_owned())?;
+        if cdata
+            .get("crossOrigin")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return Err("authentication failed".to_owned());
+        }
+        let ctype = cdata
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let challenge = cdata
+            .get("challenge")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let origin = cdata
+            .get("origin")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if ctype != "webauthn.get" || origin != self.webauthn_policy.expected_origin {
+            return Err("authentication failed".to_owned());
+        }
+
+        // 2. Одноразовое потребление challenge (защита от replay)
+        let pending = self
+            .webauthn_challenges
+            .remove(challenge)
+            .ok_or_else(|| "authentication failed".to_owned())?;
+        if now_unix > pending.expires_at_unix || pending.username != input.username {
+            return Err("authentication failed".to_owned());
+        }
+        if let Some(exp_act) = expected_action_digest_hex {
+            let Some(bound_act) = pending.action_digest_hex.as_deref() else {
+                return Err("authentication failed".to_owned());
+            };
+            if verify_slices_are_equal(exp_act.as_bytes(), bound_act.as_bytes()).is_err() {
+                return Err("authentication failed".to_owned());
+            }
+        }
+
+        // 3. Проверка rpIdHash == SHA-256(rp_id)
+        let expected_rp_hash =
+            digest::digest(&digest::SHA256, self.webauthn_policy.rp_id.as_bytes());
+        if !bool::from(auth_data[..32].ct_eq(expected_rp_hash.as_ref())) {
+            return Err("authentication failed".to_owned());
+        }
+
+        // 4. Проверка флагов CTAP 2.1: UP=1 (0x01), UV=1 (0x04), BE=0 (0x08), BS=0 (0x10)
+        let flags = auth_data[32];
+        let up = (flags & 0x01) != 0;
+        let uv = (flags & 0x04) != 0;
+        let be = (flags & 0x08) != 0;
+        let bs = (flags & 0x10) != 0;
+        if !up || !uv || be || bs {
+            return Err("authentication failed".to_owned());
+        }
+
+        let new_sign_count =
+            u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+
+        // 5. Подписанное сообщение: authenticatorData || SHA-256(clientDataJSON)
+        let client_data_hash = digest::digest(&digest::SHA256, &client_data_raw);
+        let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
+        signed_payload.extend_from_slice(&auth_data);
+        signed_payload.extend_from_slice(client_data_hash.as_ref());
+
+        // 6. Поиск учётной записи и ключа, проверка AAGUID, подписи и signCount
+        let allowed_aaguids = self.webauthn_policy.allowed_aaguids.clone();
+        let acc = self
+            .accounts
+            .get_mut(&input.username)
+            .ok_or_else(|| "authentication failed".to_owned())?;
+        let cred = acc
+            .webauthn_credentials
+            .iter_mut()
+            .find(|c| c.credential_id_b64 == input.credential_id_b64)
+            .ok_or_else(|| "authentication failed".to_owned())?;
+
+        if !allowed_aaguids.is_empty() && !allowed_aaguids.contains(&cred.aaguid) {
+            return Err("authentication failed".to_owned());
+        }
+        if !(cred.sign_count == 0 && new_sign_count == 0) && new_sign_count <= cred.sign_count {
+            return Err("authentication failed: cloned authenticator signCount".to_owned());
+        }
+
+        let verify_res = match cred.algorithm {
+            WebAuthnAlgorithm::Es256 => {
+                UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &cred.public_key_bytes)
+                    .verify(&signed_payload, &sig_bytes)
+            }
+            WebAuthnAlgorithm::EdDsa => UnparsedPublicKey::new(&ED25519, &cred.public_key_bytes)
+                .verify(&signed_payload, &sig_bytes),
+        };
+        if verify_res.is_err() {
+            return Err("authentication failed".to_owned());
+        }
+
+        cred.sign_count = new_sign_count;
+        let role = acc.role;
+        self.create_session(
+            &input.username,
+            role,
+            AuthChannel::Web,
+            bound_x5t_s256,
+            now_unix,
+        )
+    }
+
+    /// Выпускает `__Host-oidc_state` с `SameSite=Lax; Max-Age=120`.
+    pub fn issue_oidc_state(&mut self, now_unix: u64) -> Result<(String, String), String> {
+        self.oidc_states.retain(|_, exp| now_unix <= *exp);
+        while self.oidc_states.len() >= MAX_AUTH_MAP_ENTRIES {
+            if let Some(first) = self.oidc_states.keys().next().cloned() {
+                self.oidc_states.remove(&first);
+            } else {
+                break;
+            }
+        }
+        let mut raw = [0u8; 24];
+        SystemRandom::new()
+            .fill(&mut raw)
+            .map_err(|_| "RNG oidc_state".to_owned())?;
+        let state = URL_SAFE_NO_PAD.encode(raw);
+        self.oidc_states
+            .insert(state.clone(), now_unix.saturating_add(CHALLENGE_TTL_SECS));
+        let cookie = format!(
+            "__Host-oidc_state={state}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={CHALLENGE_TTL_SECS}"
+        );
+        Ok((state, cookie))
+    }
+
+    /// Создаёт асинхронное предложение `Four-Eyes` с криптографическим дайджестом действия (`SHA-256(JCS)`).
+    pub fn propose_four_eyes(
+        &mut self,
+        proposer: &str,
+        base_rev_id: u64,
+        config: FirewallConfig,
+        confirm_ttl_secs: u64,
+        now_unix: u64,
+    ) -> Result<FourEyesProposal, String> {
+        self.four_eyes_proposals
+            .retain(|_, p| now_unix <= p.expires_at_unix);
+        while self.four_eyes_proposals.len() >= MAX_AUTH_MAP_ENTRIES {
+            if let Some(first) = self.four_eyes_proposals.keys().next().cloned() {
+                self.four_eyes_proposals.remove(&first);
+            } else {
+                break;
+            }
+        }
+        let canonical = to_canonical_bytes(&config).map_err(|e| format!("JCS config: {e}"))?;
+        let d = digest::digest(&digest::SHA256, &canonical);
+        let action_digest_hex = hex::encode(d.as_ref());
+
+        let mut raw = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut raw)
+            .map_err(|_| "RNG proposal_id".to_owned())?;
+        let proposal_id = format!("fe-{}", URL_SAFE_NO_PAD.encode(raw));
+        let prop = FourEyesProposal {
+            proposal_id: proposal_id.clone(),
+            proposer: proposer.to_owned(),
+            approver: None,
+            base_rev_id,
+            action_digest_hex,
+            config,
+            confirm_ttl_secs: confirm_ttl_secs.clamp(5, 3600),
+            created_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(FOUR_EYES_PROPOSAL_TTL_SECS),
+            approved: false,
+        };
+        self.four_eyes_proposals.insert(proposal_id, prop.clone());
+        Ok(prop)
+    }
+
+    /// Одобряет предложение `Four-Eyes` вторым администратором (`approver != proposer`),
+    /// проверяя актуальность `base_rev_id` (иначе ошибка с префиксом `CONFLICT:`) и `action_digest_hex`.
+    /// Предложение одноразовое: после успешного одобрения оно удаляется (защита от повторного воспроизведения).
+    pub fn approve_four_eyes(
+        &mut self,
+        proposal_id: &str,
+        approver: &str,
+        current_active_rev_id: u64,
+        expected_action_digest_hex: &str,
+        now_unix: u64,
+    ) -> Result<FourEyesProposal, String> {
+        let Some(prop) = self.four_eyes_proposals.get(proposal_id) else {
+            return Err("предложение Four-Eyes не найдено или уже использовано".to_owned());
+        };
+        if now_unix > prop.expires_at_unix {
+            self.four_eyes_proposals.remove(proposal_id);
+            return Err("срок действия предложения Four-Eyes истёк".to_owned());
+        }
+        if prop.proposer == approver {
+            return Err("Four-Eyes: самоутверждение (sub_2 == sub_1) запрещено".to_owned());
+        }
+        if prop.base_rev_id != current_active_rev_id {
+            return Err(format!(
+                "CONFLICT: базовая ревизия устарела (proposal base={}, active={current_active_rev_id})",
+                prop.base_rev_id
+            ));
+        }
+        if verify_slices_are_equal(
+            expected_action_digest_hex.as_bytes(),
+            prop.action_digest_hex.as_bytes(),
+        )
+        .is_err()
+        {
+            return Err("Cryptographic Action Binding: несовпадение action_digest_hex".to_owned());
+        }
+        let mut consumed = self
+            .four_eyes_proposals
+            .remove(proposal_id)
+            .ok_or_else(|| "предложение Four-Eyes не найдено".to_owned())?;
+        consumed.approver = Some(approver.to_owned());
+        consumed.approved = true;
+        Ok(consumed)
+    }
+
+    fn create_session(
+        &mut self,
+        username: &str,
+        role: AdminRole,
+        channel: AuthChannel,
+        bound_x5t_s256: Option<String>,
+        now_unix: u64,
+    ) -> Result<ActiveSession, String> {
+        self.evict_expired_sessions(now_unix);
         let rng = SystemRandom::new();
         let mut sid_raw = [0u8; 24];
         let mut csrf_raw = [0u8; 24];
@@ -161,31 +788,144 @@ impl AuthManager {
         rng.fill(&mut csrf_raw).map_err(|_| "RNG csrf".to_owned())?;
 
         let sess = ActiveSession {
-            session_id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sid_raw),
-            csrf_token: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(csrf_raw),
+            session_id: URL_SAFE_NO_PAD.encode(sid_raw),
+            csrf_token: URL_SAFE_NO_PAD.encode(csrf_raw),
             username: username.to_owned(),
-            expires_at_unix: now_unix.saturating_add(3600),
+            role,
+            channel,
+            bound_x5t_s256,
+            created_at_unix: now_unix,
+            last_activity_unix: now_unix,
+            idle_expires_at_unix: now_unix.saturating_add(SESSION_IDLE_TTL_SECS),
+            abs_expires_at_unix: now_unix.saturating_add(SESSION_ABS_TTL_SECS),
+            revoked: false,
         };
         self.sessions.insert(sess.session_id.clone(), sess.clone());
         Ok(sess)
     }
 
+    /// Проверяет сессию (idle 300с, abs 3600с, не отозвана, mTLS `x5t#S256` привязка) и продлевает idle TTL.
+    pub fn get_and_touch_session(
+        &mut self,
+        session_id: &str,
+        presented_x5t_s256: Option<&str>,
+        now_unix: u64,
+    ) -> Option<ActiveSession> {
+        let s = self.sessions.get_mut(session_id)?;
+        if s.revoked || now_unix > s.idle_expires_at_unix || now_unix > s.abs_expires_at_unix {
+            return None;
+        }
+        if let Some(expected_x5t) = s.bound_x5t_s256.as_deref() {
+            let got = presented_x5t_s256?;
+            if verify_slices_are_equal(expected_x5t.as_bytes(), got.as_bytes()).is_err() {
+                return None;
+            }
+        }
+        s.last_activity_unix = now_unix;
+        s.idle_expires_at_unix = now_unix
+            .saturating_add(SESSION_IDLE_TTL_SECS)
+            .min(s.abs_expires_at_unix);
+        Some(s.clone())
+    }
+
     #[must_use]
     pub fn get_session(&self, session_id: &str, now_unix: u64) -> Option<&ActiveSession> {
         let s = self.sessions.get(session_id)?;
-        (now_unix <= s.expires_at_unix).then_some(s)
+        (!s.revoked && now_unix <= s.idle_expires_at_unix && now_unix <= s.abs_expires_at_unix)
+            .then_some(s)
+    }
+
+    /// Немедленно отзывает конкретную сессию (logout).
+    pub fn revoke_session(&mut self, session_id: &str) -> Option<String> {
+        self.sessions.remove(session_id).map(|s| s.username)
+    }
+
+    /// Немедленно отзывает ВСЕ активные сессии пользователя.
+    pub fn revoke_user_sessions(&mut self, username: &str) -> usize {
+        let before = self.sessions.len();
+        self.sessions.retain(|_, s| s.username != username);
+        before.saturating_sub(self.sessions.len())
     }
 
     #[must_use]
     pub fn is_bootstrapped(&self) -> bool {
         self.bootstrap_token.is_none()
     }
+
+    fn evict_expired_sessions(&mut self, now_unix: u64) {
+        self.sessions.retain(|_, s| {
+            !s.revoked && now_unix <= s.idle_expires_at_unix && now_unix <= s.abs_expires_at_unix
+        });
+        while self.sessions.len() >= MAX_AUTH_MAP_ENTRIES {
+            if let Some(first) = self.sessions.keys().next().cloned() {
+                self.sessions.remove(&first);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn evict_expired_challenges(&mut self, now_unix: u64) {
+        self.webauthn_challenges
+            .retain(|_, c| now_unix <= c.expires_at_unix);
+        while self.webauthn_challenges.len() >= MAX_AUTH_MAP_ENTRIES {
+            if let Some(first) = self.webauthn_challenges.keys().next().cloned() {
+                self.webauthn_challenges.remove(&first);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn write_file_0600_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("запрещена запись через симлинк {}", path.display()));
+    }
+    let tmp = path.with_extension("tmp");
+    if let Ok(meta) = fs::symlink_metadata(&tmp)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "временный файл является симлинком {}",
+            tmp.display()
+        ));
+    }
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    if let Some(p) = path.parent()
+        && !p.as_os_str().is_empty()
+    {
+        let dir_fd = fs::File::open(p).map_err(|e| e.to_string())?;
+        dir_fd.sync_all().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Вычисляет 6-значный TOTP (RFC 6238 HMAC-SHA256) для заданного временного окна.
 #[must_use]
 pub fn compute_totp_code(secret: &[u8], unix_sec: u64) -> String {
     let counter = unix_sec / TOTP_PERIOD_SECS;
+    compute_totp_for_step(secret, counter)
+}
+
+fn compute_totp_for_step(secret: &[u8], counter: u64) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
     let tag = hmac::sign(&key, &counter.to_be_bytes());
     let bytes = tag.as_ref();
@@ -198,25 +938,32 @@ pub fn compute_totp_code(secret: &[u8], unix_sec: u64) -> String {
     format!("{otp:06}")
 }
 
+/// Возвращает номер 30-секундного шага при успешной проверке TOTP (для защиты от replay).
 #[must_use]
-pub fn verify_totp(secret: &[u8], code: &str, unix_sec: u64) -> bool {
+pub fn verify_totp_step(secret: &[u8], code: &str, unix_sec: u64) -> Option<u64> {
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
+    let base_step = unix_sec / TOTP_PERIOD_SECS;
     for delta in [-1i64, 0, 1] {
-        let ts = if delta < 0 {
-            unix_sec.saturating_sub(TOTP_PERIOD_SECS)
+        let step = if delta < 0 {
+            base_step.checked_sub(1)?
         } else if delta > 0 {
-            unix_sec.saturating_add(TOTP_PERIOD_SECS)
+            base_step.saturating_add(1)
         } else {
-            unix_sec
+            base_step
         };
-        let expected = compute_totp_code(secret, ts);
+        let expected = compute_totp_for_step(secret, step);
         if verify_slices_are_equal(expected.as_bytes(), code.as_bytes()).is_ok() {
-            return true;
+            return Some(step);
         }
     }
-    false
+    None
+}
+
+#[must_use]
+pub fn verify_totp(secret: &[u8], code: &str, unix_sec: u64) -> bool {
+    verify_totp_step(secret, code, unix_sec).is_some()
 }
 
 #[must_use]

@@ -1,4 +1,5 @@
-//! Детерминированный компилятор `PolicyIr` в канонический набор цепочек и наборов `table inet firewall`.
+//! Детерминированный компилятор `PolicyIr` в канонический набор цепочек и наборов `table inet firewall`
+//! + `table arp firewall` + аварийную таблицу `Boot Lockdown`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -19,11 +20,14 @@ use crate::nft_expr::{
     push_dnat_v6, push_snat_v4, push_snat_v6,
 };
 use crate::uapi::{
-    NF_ACCEPT, NF_DROP, NF_INET_FORWARD, NF_INET_LOCAL_IN, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING,
-    NF_INET_PRE_ROUTING, NF_IP_PRI_FILTER, NF_IP_PRI_NAT_DST, NF_IP_PRI_NAT_SRC, NF_IP_PRI_RAW,
-    NFPROTO_IPV4, NFPROTO_IPV6, NFT_CT_STATE_ESTABLISHED, NFT_CT_STATE_INVALID,
-    NFT_CT_STATE_RELATED, NFT_REG_1, NFT_SET_INTERVAL, NFT_TYPE_CT_LABEL, NFT_TYPE_INET_SERVICE,
-    NFT_TYPE_IP6ADDR, NFT_TYPE_IPADDR, NFTA_FIB_F_IIF, NFTA_FIB_F_PRESENT, NFTA_FIB_F_SADDR,
+    IPS_DST_NAT, NF_ACCEPT, NF_ARP_IN, NF_DROP, NF_INET_FORWARD, NF_INET_LOCAL_IN,
+    NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING, NF_IP_PRI_FILTER,
+    NF_IP_PRI_NAT_DST, NF_IP_PRI_NAT_SRC, NF_IP_PRI_RAW, NFPROTO_ARP, NFPROTO_INET, NFPROTO_IPV4,
+    NFPROTO_IPV6, NFT_CT_STATE_ESTABLISHED, NFT_CT_STATE_INVALID, NFT_CT_STATE_RELATED,
+    NFT_CT_STATE_UNTRACKED, NFT_REG_1, NFT_REJECT_ICMPX_ADMIN_PROHIBITED, NFT_REJECT_ICMPX_UNREACH,
+    NFT_REJECT_TCP_RST, NFT_SET_INTERVAL, NFT_TYPE_CT_LABEL, NFT_TYPE_INET_SERVICE,
+    NFT_TYPE_IP6ADDR, NFT_TYPE_IPADDR, NFTA_FIB_F_DADDR, NFTA_FIB_F_IIF, NFTA_FIB_F_PRESENT,
+    NFTA_FIB_F_SADDR, RTN_BROADCAST, RTN_LOCAL,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,13 +45,19 @@ pub struct NftSetSpec {
     pub elements: Vec<SetElemSpec>,
 }
 
+/// Описание базового Netfilter-хука цепочки (`None` для регулярных подцепочек вроде `check_wan_bogons`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NftChainSpec {
-    pub name: String,
+pub struct NftChainHook {
     pub chain_type: String,
     pub hooknum: u32,
     pub priority: i32,
     pub policy: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftChainSpec {
+    pub name: String,
+    pub hook: Option<NftChainHook>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,13 +67,47 @@ pub struct NftRuleSpec {
     pub exprs: Vec<NftExpr>,
 }
 
-/// Полный компилированный план таблицы `inet` для `NFNL_SUBSYS_NFTABLES`.
+const fn default_inet_family() -> u8 {
+    NFPROTO_INET
+}
+
+/// Полный компилированный план таблицы `inet` или `arp` для `NFNL_SUBSYS_NFTABLES`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledNftTable {
     pub table_name: String,
+    #[serde(default = "default_inet_family")]
+    pub table_family: u8,
     pub sets: Vec<NftSetSpec>,
     pub chains: Vec<NftChainSpec>,
     pub rules: Vec<NftRuleSpec>,
+}
+
+/// Обязательный узкий фильтр диагностики `nftrace` (защита от DoS шины Netlink на боевых потоках).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NftraceFilter {
+    #[serde(default)]
+    pub iif: Option<String>,
+    #[serde(default)]
+    pub src_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub dst_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub l4_proto: Option<u8>,
+    #[serde(default)]
+    pub dst_port: Option<u16>,
+}
+
+impl NftraceFilter {
+    /// Возвращает `true`, если задан хотя бы один сужающий предикат (не пустой глобальный trace).
+    #[must_use]
+    pub fn has_any_selector(&self) -> bool {
+        self.iif.is_some()
+            || self.src_ip.is_some()
+            || self.dst_ip.is_some()
+            || self.l4_proto.is_some()
+            || self.dst_port.is_some()
+    }
 }
 
 /// Динамические runtime-данные, учитываемые при компиляции правил `nf_tables`.
@@ -76,6 +120,145 @@ pub struct NftCompileEnv {
     pub dual_bind_web_ports: Vec<u16>,
     pub dual_bind_ssh_ports: Vec<u16>,
     pub enable_nftrace: bool,
+    #[serde(default)]
+    pub nftrace_filter: Option<NftraceFilter>,
+    /// Текущее время Unix (сек) для фильтрации просроченных `expires_at_unix` в `RevocationOverlayV1`.
+    #[serde(default)]
+    pub now_unix: Option<u64>,
+}
+
+/// Генерирует минимальную таблицу раннего `Boot Lockdown` (политика `DROP` на `INPUT`/`FORWARD`/`OUTPUT`,
+/// разрешён только локальный loopback `lo`).
+#[must_use]
+pub fn build_bootstrap_lockdown_table(table_name: &str) -> CompiledNftTable {
+    let chains = vec![
+        NftChainSpec {
+            name: "filter_input".to_owned(),
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_LOCAL_IN,
+                priority: NF_IP_PRI_FILTER,
+                policy: NF_DROP,
+            }),
+        },
+        NftChainSpec {
+            name: "filter_forward".to_owned(),
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_FORWARD,
+                priority: NF_IP_PRI_FILTER,
+                policy: NF_DROP,
+            }),
+        },
+        NftChainSpec {
+            name: "filter_output".to_owned(),
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_LOCAL_OUT,
+                priority: NF_IP_PRI_FILTER,
+                policy: NF_DROP,
+            }),
+        },
+    ];
+
+    let mut rules = Vec::new();
+    let mut in_lo = meta_eq_str(MetaKey::IifName, "lo");
+    in_lo.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+    rules.push(NftRuleSpec {
+        chain: "filter_input".to_owned(),
+        comment: "lockdown-in-lo".to_owned(),
+        exprs: in_lo,
+    });
+    let mut out_lo = meta_eq_str(MetaKey::OifName, "lo");
+    out_lo.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+    rules.push(NftRuleSpec {
+        chain: "filter_output".to_owned(),
+        comment: "lockdown-out-lo".to_owned(),
+        exprs: out_lo,
+    });
+
+    CompiledNftTable {
+        table_name: table_name.to_owned(),
+        table_family: NFPROTO_INET,
+        sets: Vec::new(),
+        chains,
+        rules,
+    }
+}
+
+/// Генерирует L2/ARP таблицу `table arp firewall` (`NFPROTO_ARP`, `NF_ARP_IN`):
+/// - блокирует ARP на нетерминированных `untagged_trunk` портах;
+/// - отбрасывает спуфинг ARP с multicast/broadcast/loopback sender IP (ARP offset 14 len 4).
+#[must_use]
+pub fn compile_arp_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable {
+    let chains = vec![NftChainSpec {
+        name: "arp_input".to_owned(),
+        hook: Some(NftChainHook {
+            chain_type: "filter".to_owned(),
+            hooknum: NF_ARP_IN,
+            priority: NF_IP_PRI_FILTER,
+            policy: NF_ACCEPT,
+        }),
+    }];
+    let mut rules = Vec::new();
+
+    for iface in &ir.network.ordered_interfaces {
+        if iface.untagged_trunk {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.push(NftExpr::Counter);
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+            rules.push(NftRuleSpec {
+                chain: "arp_input".to_owned(),
+                comment: format!("arp-drop-trunk-{}", iface.name),
+                exprs,
+            });
+        }
+    }
+
+    // В Ethernet/IPv4 ARP-заголовке проверяем ar_hrd=1, ar_pro=0x0800, ar_hln=6, ar_pln=4
+    // перед загрузкой Sender Protocol Address (ar$spa, смещение 14, 4 байта).
+    // Блокируем ARP от 127.0.0.0/8, 224.0.0.0/4 и 240.0.0.0/4 (loopback/multicast/broadcast/reserved),
+    // а также ARP Reply (ar_op == 2) с ar$spa в 0.0.0.0/8 (сохраняя RFC 5227 ARP Probe Request ar_op == 1).
+    for (label, cidr_str) in [
+        ("arp-drop-spa-loopback", "127.0.0.0/8"),
+        ("arp-drop-spa-multicast", "224.0.0.0/4"),
+        ("arp-drop-spa-reserved", "240.0.0.0/4"),
+    ] {
+        if let Ok(net4) = cidr_str.parse::<ipnet::Ipv4Net>() {
+            let mut exprs = payload_eq(PayloadBase::Network, 0, &[0x00, 0x01, 0x08, 0x00, 6, 4]);
+            exprs.extend(match_ip_net_v4(14, net4));
+            exprs.push(NftExpr::Counter);
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+            rules.push(NftRuleSpec {
+                chain: "arp_input".to_owned(),
+                comment: label.to_owned(),
+                exprs,
+            });
+        }
+    }
+    if let Ok(zero_net) = "0.0.0.0/8".parse::<ipnet::Ipv4Net>() {
+        let mut exprs = payload_eq(
+            PayloadBase::Network,
+            0,
+            &[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x02],
+        );
+        exprs.extend(match_ip_net_v4(14, zero_net));
+        exprs.push(NftExpr::Counter);
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "arp_input".to_owned(),
+            comment: "arp-drop-reply-spa-zero".to_owned(),
+            exprs,
+        });
+    }
+
+    CompiledNftTable {
+        table_name: table_name.to_owned(),
+        table_family: NFPROTO_ARP,
+        sets: Vec::new(),
+        chains,
+        rules,
+    }
 }
 
 /// Генерирует каноническую структуру `table inet firewall` из `PolicyIr` и `NftCompileEnv`.
@@ -89,7 +272,10 @@ pub fn compile_policy_to_nft(
     let mut set_counter = 0u32;
 
     // 1. Базовые именованные наборы (`@revoked_rule_gens`, `@edl_deny_v4`, `@edl_deny_v6`)
-    let all_revoked: BTreeSet<CtRuleLabel> = env.revoked_ct_labels.clone();
+    let mut all_revoked: BTreeSet<CtRuleLabel> = env.revoked_ct_labels.clone();
+    for &(uid, rgen) in &env.revocation_overlay.revoked_ct_labels {
+        all_revoked.insert(CtRuleLabel::new(uid, rgen));
+    }
     sets.push(NftSetSpec {
         name: "revoked_rule_gens".to_owned(),
         flags: 0,
@@ -106,14 +292,21 @@ pub fn compile_policy_to_nft(
 
     let mut edl_v4 = Vec::new();
     let mut edl_v6 = Vec::new();
-    for net in env
-        .emergency_edl_deny
-        .iter()
-        .chain(env.revocation_overlay.revoked_cidrs.iter().map(|e| &e.cidr))
-    {
+    for net in &env.emergency_edl_deny {
         match net {
             IpNet::V4(v4) => edl_v4.push(*v4),
             IpNet::V6(v6) => edl_v6.push(*v6),
+        }
+    }
+    for entry in &env.revocation_overlay.revoked_cidrs {
+        if let (Some(now), Some(exp)) = (env.now_unix, entry.expires_at_unix)
+            && exp <= now
+        {
+            continue;
+        }
+        match entry.cidr {
+            IpNet::V4(v4) => edl_v4.push(v4),
+            IpNet::V6(v6) => edl_v6.push(v6),
         }
     }
     sets.push(NftSetSpec {
@@ -131,49 +324,145 @@ pub fn compile_policy_to_nft(
         elements: build_v6_interval_elements(&edl_v6),
     });
 
-    // 2. Пять канонических цепочек Edition 33
+    // Полные bogons-наборы v4 и v6 (исключая RFC 5737 / RFC 3849 тестовые WAN-подсети, согласованно с policy-core)
+    let fullbogons_v4: Vec<ipnet::Ipv4Net> = [
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+    ]
+    .iter()
+    .filter_map(|s| s.parse().ok())
+    .collect();
+    let fullbogons_v6: Vec<ipnet::Ipv6Net> = [
+        "::/128",
+        "::1/128",
+        "::ffff:0:0/96",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    ]
+    .iter()
+    .filter_map(|s| s.parse().ok())
+    .collect();
+
+    sets.push(NftSetSpec {
+        name: "fullbogons_v4".to_owned(),
+        flags: NFT_SET_INTERVAL,
+        key_type: NFT_TYPE_IPADDR,
+        key_len: 4,
+        elements: build_v4_interval_elements(&fullbogons_v4),
+    });
+    sets.push(NftSetSpec {
+        name: "fullbogons_v6".to_owned(),
+        flags: NFT_SET_INTERVAL,
+        key_type: NFT_TYPE_IP6ADDR,
+        key_len: 16,
+        elements: build_v6_interval_elements(&fullbogons_v6),
+    });
+
+    // Наборы link-local / multicast / broadcast / unspecified для Stage 0 transit drop в filter_forward
+    let transit_drop_v4: Vec<ipnet::Ipv4Net> = [
+        "0.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+    ]
+    .iter()
+    .filter_map(|s| s.parse().ok())
+    .collect();
+    let transit_drop_v6: Vec<ipnet::Ipv6Net> = ["::/128", "fe80::/10", "ff00::/8"]
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    sets.push(NftSetSpec {
+        name: "transit_drop_v4".to_owned(),
+        flags: NFT_SET_INTERVAL,
+        key_type: NFT_TYPE_IPADDR,
+        key_len: 4,
+        elements: build_v4_interval_elements(&transit_drop_v4),
+    });
+    sets.push(NftSetSpec {
+        name: "transit_drop_v6".to_owned(),
+        flags: NFT_SET_INTERVAL,
+        key_type: NFT_TYPE_IP6ADDR,
+        key_len: 16,
+        elements: build_v6_interval_elements(&transit_drop_v6),
+    });
+
+    // 2. Канонические цепочки Edition 33 (вкл. `raw_output`, регулярную подцепочку `check_wan_bogons` и `filter_output policy drop`)
     let chains = vec![
         NftChainSpec {
             name: "raw_prerouting".to_owned(),
-            chain_type: "filter".to_owned(),
-            hooknum: NF_INET_PRE_ROUTING,
-            priority: NF_IP_PRI_RAW,
-            policy: NF_ACCEPT,
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_PRE_ROUTING,
+                priority: NF_IP_PRI_RAW,
+                policy: NF_ACCEPT,
+            }),
+        },
+        NftChainSpec {
+            name: "raw_output".to_owned(),
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_LOCAL_OUT,
+                priority: NF_IP_PRI_RAW,
+                policy: NF_ACCEPT,
+            }),
+        },
+        NftChainSpec {
+            name: "check_wan_bogons".to_owned(),
+            hook: None,
         },
         NftChainSpec {
             name: "nat_prerouting".to_owned(),
-            chain_type: "nat".to_owned(),
-            hooknum: NF_INET_PRE_ROUTING,
-            priority: NF_IP_PRI_NAT_DST,
-            policy: NF_ACCEPT,
+            hook: Some(NftChainHook {
+                chain_type: "nat".to_owned(),
+                hooknum: NF_INET_PRE_ROUTING,
+                priority: NF_IP_PRI_NAT_DST,
+                policy: NF_ACCEPT,
+            }),
         },
         NftChainSpec {
             name: "filter_input".to_owned(),
-            chain_type: "filter".to_owned(),
-            hooknum: NF_INET_LOCAL_IN,
-            priority: NF_IP_PRI_FILTER,
-            policy: NF_DROP,
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_LOCAL_IN,
+                priority: NF_IP_PRI_FILTER,
+                policy: NF_DROP,
+            }),
         },
         NftChainSpec {
             name: "filter_forward".to_owned(),
-            chain_type: "filter".to_owned(),
-            hooknum: NF_INET_FORWARD,
-            priority: NF_IP_PRI_FILTER,
-            policy: NF_DROP,
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_FORWARD,
+                priority: NF_IP_PRI_FILTER,
+                policy: NF_DROP,
+            }),
         },
         NftChainSpec {
             name: "filter_output".to_owned(),
-            chain_type: "filter".to_owned(),
-            hooknum: NF_INET_LOCAL_OUT,
-            priority: NF_IP_PRI_FILTER,
-            policy: NF_ACCEPT,
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_LOCAL_OUT,
+                priority: NF_IP_PRI_FILTER,
+                policy: NF_DROP,
+            }),
         },
         NftChainSpec {
             name: "nat_postrouting".to_owned(),
-            chain_type: "nat".to_owned(),
-            hooknum: NF_INET_POST_ROUTING,
-            priority: NF_IP_PRI_NAT_SRC,
-            policy: NF_ACCEPT,
+            hook: Some(NftChainHook {
+                chain_type: "nat".to_owned(),
+                hooknum: NF_INET_POST_ROUTING,
+                priority: NF_IP_PRI_NAT_SRC,
+                policy: NF_ACCEPT,
+            }),
         },
     ];
 
@@ -193,13 +482,73 @@ pub fn compile_policy_to_nft(
         .filter(|z| z.bogons_filter == BogonsFilterMode::Strict)
         .flat_map(|z| ifaces_by_zone.get(&z.name).into_iter().flatten().cloned())
         .collect();
+    let zones_by_name: BTreeMap<&str, &firewall_config::ZoneConfig> =
+        ir.zones.iter().map(|z| (z.name.as_str(), z)).collect();
+
+    // ==================== RAW OUTPUT ====================
+    {
+        let mut exprs = meta_eq_str(MetaKey::OifName, "lo");
+        exprs.push(NftExpr::Notrack);
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+        rules.push(NftRuleSpec {
+            chain: "raw_output".to_owned(),
+            comment: "raw-out-lo-notrack".to_owned(),
+            exprs,
+        });
+    }
+    // Аварийные блокировки EDL в raw_output СТРОГО после lo и ДО NDP/MLD/conntrack!
+    emit_edl_drop_rules("raw_output", "raw-out-edl", &mut rules);
 
     // ==================== RAW PREROUTING ====================
     if env.enable_nftrace {
+        let mut exprs = Vec::new();
+        if let Some(flt) = &env.nftrace_filter {
+            if let Some(iif) = &flt.iif {
+                exprs.extend(meta_eq_str(MetaKey::IifName, iif));
+            }
+            if let Some(sip) = flt.src_ip {
+                match sip {
+                    IpAddr::V4(v4) => {
+                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+                        exprs.extend(payload_eq(PayloadBase::Network, 12, &v4.octets()));
+                    }
+                    IpAddr::V6(v6) => {
+                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+                        exprs.extend(payload_eq(PayloadBase::Network, 8, &v6.octets()));
+                    }
+                }
+            }
+            if let Some(dip) = flt.dst_ip {
+                match dip {
+                    IpAddr::V4(v4) => {
+                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+                        exprs.extend(payload_eq(PayloadBase::Network, 16, &v4.octets()));
+                    }
+                    IpAddr::V6(v6) => {
+                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+                        exprs.extend(payload_eq(PayloadBase::Network, 24, &v6.octets()));
+                    }
+                }
+            }
+            if let Some(proto) = flt.l4_proto {
+                exprs.extend(meta_u8_eq(MetaKey::L4Proto, proto));
+            }
+            if let Some(dport) = flt.dst_port {
+                exprs.extend(payload_eq(PayloadBase::Transport, 2, &dport.to_be_bytes()));
+            }
+        }
+        // Обязательный rate-limit 50/s на трассировку nftrace (DIAG-02)
+        exprs.push(NftExpr::Limit {
+            rate: 50,
+            unit_secs: 1,
+            burst: 50,
+            invert: false,
+        });
+        exprs.push(NftExpr::MetaSetNftrace(1));
         rules.push(NftRuleSpec {
             chain: "raw_prerouting".to_owned(),
             comment: "diag-nftrace".to_owned(),
-            exprs: vec![NftExpr::MetaSetNftrace(1)],
+            exprs,
         });
     }
 
@@ -215,8 +564,51 @@ pub fn compile_policy_to_nft(
         });
     }
 
+    // Двусторонний Loopback anti-spoofing вне lo: 127.0.0.0/8, ::1, ::ffff:0:0/96 на saddr И daddr!
+    if let Ok(lo4_net) = "127.0.0.0/8".parse::<ipnet::Ipv4Net>() {
+        for (dir, off) in [("src", 12u32), ("dst", 16u32)] {
+            let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4);
+            exprs.extend(match_ip_net_v4(off, lo4_net));
+            exprs.push(NftExpr::Counter);
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+            rules.push(NftRuleSpec {
+                chain: "raw_prerouting".to_owned(),
+                comment: format!("raw-drop-loopback-v4-{dir}"),
+                exprs,
+            });
+        }
+    }
+    for (dir, off) in [("src", 8u32), ("dst", 24u32)] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(payload_eq(
+            PayloadBase::Network,
+            off,
+            &Ipv6Addr::LOCALHOST.octets(),
+        ));
+        exprs.push(NftExpr::Counter);
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "raw_prerouting".to_owned(),
+            comment: format!("raw-drop-loopback-v6-{dir}"),
+            exprs,
+        });
+    }
+    let mut v4_mapped_bytes = [0u8; 12];
+    v4_mapped_bytes[10] = 0xff;
+    v4_mapped_bytes[11] = 0xff;
+    for (dir, off) in [("src", 8u32), ("dst", 24u32)] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(payload_eq(PayloadBase::Network, off, &v4_mapped_bytes));
+        exprs.push(NftExpr::Counter);
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "raw_prerouting".to_owned(),
+            comment: format!("raw-drop-v4mapped-{dir}"),
+            exprs,
+        });
+    }
+
     // Fake PMTUD drop (v4: icmp type 3 code 4 mtu < 576; v6: icmpv6 type 2 mtu < 1280)
-    // В network byte order TCP/ICMP payload offset 6 len 2 => mtu (< 576 BE = 0x0240)
     {
         let mut exprs = Vec::new();
         exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
@@ -258,99 +650,282 @@ pub fn compile_policy_to_nft(
         });
     }
 
-    // ::ffff:0:0/96 IPv4-mapped IPv6 drop на входе
-    let mut v4_mapped_bytes = [0u8; 12];
-    v4_mapped_bytes[10] = 0xff;
-    v4_mapped_bytes[11] = 0xff;
-    {
-        let mut exprs = Vec::new();
-        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
-        exprs.extend(payload_eq(PayloadBase::Network, 8, &v4_mapped_bytes));
-        exprs.push(NftExpr::Counter);
-        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
-        rules.push(NftRuleSpec {
-            chain: "raw_prerouting".to_owned(),
-            comment: "raw-drop-v4mapped-src".to_owned(),
-            exprs,
-        });
-    }
+    // Глобальный @edl_deny_v4/v6 (saddr и daddr) СТРОГО ДО check_wan_bogons и любых bootstrap-исключений!
+    emit_edl_drop_rules("raw_prerouting", "raw-edl", &mut rules);
 
-    // Strict uRPF (fib saddr . iif oif missing drop) для интерфейсов без DHCPv4/SLAAC
+    // Антиспуфинг локальных адресов шлюза (fib saddr type == RTN_LOCAL) вне lo на не-VRF интерфейсах
     for iface in &ir.network.ordered_interfaces {
         if matches!(iface.kind, InterfaceKind::VrfMgmt | InterfaceKind::Loopback)
             || iface.untagged_trunk
             || iface.master_vrf.is_some()
-            || iface.dhcp4_client
-            || iface.wan_slaac
         {
             continue;
         }
-        let mut exprs = Vec::new();
-        exprs.extend(meta_eq_str(MetaKey::IifName, &iface.name));
-        exprs.push(NftExpr::FibPresentOif {
-            flags: NFTA_FIB_F_SADDR | NFTA_FIB_F_IIF | NFTA_FIB_F_PRESENT,
-            dreg: NFT_REG_1,
-        });
-        exprs.push(NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: CmpOp::Eq,
-            data: 0u32.to_ne_bytes().to_vec(),
-        });
-        exprs.push(NftExpr::Counter);
-        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
-        rules.push(NftRuleSpec {
-            chain: "raw_prerouting".to_owned(),
-            comment: format!("raw-urpf-{}", iface.name),
-            exprs,
-        });
-    }
-
-    // Strict Bogons v4/v6 для external зон с bogons_filter: strict
-    if !strict_wan_ifaces.is_empty() {
-        let bogon_v4: Vec<ipnet::Ipv4Net> = [
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "100.64.0.0/10",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "224.0.0.0/4",
-            "0.0.0.0/8",
-        ]
-        .iter()
-        .filter_map(|s| s.parse().ok())
-        .collect();
-        let bogon_v4_set = next_set_name(&mut set_counter, "bogons_v4");
-        sets.push(NftSetSpec {
-            name: bogon_v4_set.clone(),
-            flags: NFT_SET_INTERVAL,
-            key_type: NFT_TYPE_IPADDR,
-            key_len: 4,
-            elements: build_v4_interval_elements(&bogon_v4),
-        });
-        for ifname in &strict_wan_ifaces {
-            let mut exprs = Vec::new();
-            exprs.extend(meta_eq_str(MetaKey::IifName, ifname));
-            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
-            exprs.push(NftExpr::PayloadLoad {
-                base: PayloadBase::Network,
-                offset: 12,
-                len: 4,
+        for (tag, nfproto) in [("v4", NFPROTO_IPV4), ("v6", NFPROTO_IPV6)] {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
+            exprs.push(NftExpr::FibAddrType {
+                flags: NFTA_FIB_F_SADDR,
                 dreg: NFT_REG_1,
             });
-            exprs.push(NftExpr::Lookup {
-                set_name: bogon_v4_set.clone(),
+            exprs.push(NftExpr::Cmp {
                 sreg: NFT_REG_1,
-                invert: false,
+                op: CmpOp::Eq,
+                data: u32::from(RTN_LOCAL).to_ne_bytes().to_vec(),
             });
             exprs.push(NftExpr::Counter);
             exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
             rules.push(NftRuleSpec {
                 chain: "raw_prerouting".to_owned(),
-                comment: format!("raw-bogon-v4-{ifname}"),
+                comment: format!("raw-drop-local-saddr-{tag}-{}", iface.name),
                 exprs,
             });
         }
+    }
+
+    // По-семейный uRPF: Strict на LAN/single-WAN и Loose (`!NFTA_FIB_F_IIF`) на multi-WAN (> 1 внешнего интерфейса).
+    let wan_iface_count = ir
+        .network
+        .ordered_interfaces
+        .iter()
+        .filter(|i| {
+            !i.untagged_trunk
+                && i.zone
+                    .as_deref()
+                    .and_then(|z| zones_by_name.get(z))
+                    .is_some_and(|zc| {
+                        matches!(zc.role, ZoneRole::External | ZoneRole::ExternalDedicated)
+                    })
+        })
+        .count();
+    for iface in &ir.network.ordered_interfaces {
+        if matches!(iface.kind, InterfaceKind::VrfMgmt | InterfaceKind::Loopback)
+            || iface.untagged_trunk
+            || iface.master_vrf.is_some()
+        {
+            continue;
+        }
+        let is_ext_iface = iface
+            .zone
+            .as_deref()
+            .and_then(|z| zones_by_name.get(z))
+            .is_some_and(|zc| matches!(zc.role, ZoneRole::External | ZoneRole::ExternalDedicated));
+        let urpf_flags = if is_ext_iface && wan_iface_count > 1 {
+            NFTA_FIB_F_SADDR | NFTA_FIB_F_PRESENT
+        } else {
+            NFTA_FIB_F_SADDR | NFTA_FIB_F_IIF | NFTA_FIB_F_PRESENT
+        };
+        if !iface.dhcp4_client {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+            exprs.push(NftExpr::FibPresentOif {
+                flags: urpf_flags,
+                dreg: NFT_REG_1,
+            });
+            exprs.push(NftExpr::Cmp {
+                sreg: NFT_REG_1,
+                op: CmpOp::Eq,
+                data: 0u32.to_ne_bytes().to_vec(),
+            });
+            exprs.push(NftExpr::Counter);
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+            rules.push(NftRuleSpec {
+                chain: "raw_prerouting".to_owned(),
+                comment: format!("raw-urpf-v4-{}", iface.name),
+                exprs,
+            });
+        }
+        if !iface.wan_slaac {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+            exprs.push(NftExpr::FibPresentOif {
+                flags: urpf_flags,
+                dreg: NFT_REG_1,
+            });
+            exprs.push(NftExpr::Cmp {
+                sreg: NFT_REG_1,
+                op: CmpOp::Eq,
+                data: 0u32.to_ne_bytes().to_vec(),
+            });
+            exprs.push(NftExpr::Counter);
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+            rules.push(NftRuleSpec {
+                chain: "raw_prerouting".to_owned(),
+                comment: format!("raw-urpf-v6-{}", iface.name),
+                exprs,
+            });
+        }
+    }
+
+    // Переход в подцепочку `check_wan_bogons` для внешних зон с `bogons_filter: strict`
+    for ifname in &strict_wan_ifaces {
+        let mut exprs = meta_eq_str(MetaKey::IifName, ifname);
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Jump(
+            "check_wan_bogons".to_owned(),
+        )));
+        rules.push(NftRuleSpec {
+            chain: "raw_prerouting".to_owned(),
+            comment: format!("raw-jump-wan-bogons-{ifname}"),
+            exprs,
+        });
+    }
+
+    // SYNPROXY notrack в raw_prerouting для чистых TCP SYN активных правил synproxy_enabled
+    for r in &ir.rules {
+        if r.synproxy_enabled
+            && r.schedule_active
+            && r.action == RuleAction::Allow
+            && matches!(r.chain, RuleChain::Input | RuleChain::Forward)
+        {
+            emit_synproxy_notrack_rules(
+                r,
+                ir,
+                env,
+                &ifaces_by_zone,
+                &mut sets,
+                &mut set_counter,
+                &mut rules,
+            )?;
+        }
+    }
+
+    // ==================== SUBCHAIN: check_wan_bogons ====================
+    // 1. DHCPv4 bootstrap Return (только на dhcp4_client, UDP 67->68, fib daddr type local|broadcast)
+    for iface in &ir.network.ordered_interfaces {
+        if iface.dhcp4_client {
+            for (tag, rtn_type) in [("local", RTN_LOCAL), ("bcast", RTN_BROADCAST)] {
+                let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+                exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+                exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+                exprs.extend(payload_eq(PayloadBase::Transport, 0, &67u16.to_be_bytes()));
+                exprs.extend(payload_eq(PayloadBase::Transport, 2, &68u16.to_be_bytes()));
+                exprs.push(NftExpr::FibAddrType {
+                    flags: NFTA_FIB_F_DADDR,
+                    dreg: NFT_REG_1,
+                });
+                exprs.push(NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Eq,
+                    data: u32::from(rtn_type).to_ne_bytes().to_vec(),
+                });
+                exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Return));
+                rules.push(NftRuleSpec {
+                    chain: "check_wan_bogons".to_owned(),
+                    comment: format!("bogon-ret-dhcp4-{}-{tag}", iface.name),
+                    exprs,
+                });
+            }
+        }
+    }
+    // 2. NDP NS/NA (135, 136, hoplimit=255, code=0) -> Return
+    for ndp_type in [135u8, 136] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(payload_eq(PayloadBase::Network, 7, &[255u8]));
+        exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+        exprs.extend(payload_eq(PayloadBase::Transport, 0, &[ndp_type, 0u8]));
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Return));
+        rules.push(NftRuleSpec {
+            chain: "check_wan_bogons".to_owned(),
+            comment: format!("bogon-ret-ndp-{ndp_type}"),
+            exprs,
+        });
+    }
+    // 3. SLAAC RA (134, hoplimit=255, code=0) строго на wan_slaac интерфейсах -> Return
+    for iface in &ir.network.ordered_interfaces {
+        if iface.wan_slaac {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+            exprs.extend(payload_eq(PayloadBase::Network, 7, &[255u8]));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &[134u8, 0u8]));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Return));
+            rules.push(NftRuleSpec {
+                chain: "check_wan_bogons".to_owned(),
+                comment: format!("bogon-ret-slaac-ra-{}", iface.name),
+                exprs,
+            });
+        }
+    }
+    // 3b. DHCPv6 клиент (UDP 547 -> 546 от fe80::/10) строго на wan_slaac интерфейсах -> Return
+    if let Ok(fe80_net) = "fe80::/10".parse::<ipnet::Ipv6Net>() {
+        for iface in &ir.network.ordered_interfaces {
+            if iface.wan_slaac {
+                let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+                exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+                exprs.extend(match_ip_net_v6(8, fe80_net));
+                exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+                exprs.extend(payload_eq(PayloadBase::Transport, 0, &547u16.to_be_bytes()));
+                exprs.extend(payload_eq(PayloadBase::Transport, 2, &546u16.to_be_bytes()));
+                exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Return));
+                rules.push(NftRuleSpec {
+                    chain: "check_wan_bogons".to_owned(),
+                    comment: format!("bogon-ret-dhcp6-{}", iface.name),
+                    exprs,
+                });
+            }
+        }
+    }
+    // 4. MLD (130, 131, 132, 143, hoplimit=1) строго с saddr == ::/128 или fe80::/10 (RFC 2710/3810) -> Return
+    let mld_src_nets: Vec<(&str, ipnet::Ipv6Net)> = [("::/128", "unspec"), ("fe80::/10", "ll")]
+        .into_iter()
+        .filter_map(|(s, tag)| s.parse::<ipnet::Ipv6Net>().ok().map(|n| (tag, n)))
+        .collect();
+    for mld_type in [130u8, 131, 132, 143] {
+        for (src_tag, src_net) in &mld_src_nets {
+            let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+            exprs.extend(match_ip_net_v6(8, *src_net));
+            exprs.extend(payload_eq(PayloadBase::Network, 7, &[1u8]));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &[mld_type]));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Return));
+            rules.push(NftRuleSpec {
+                chain: "check_wan_bogons".to_owned(),
+                comment: format!("bogon-ret-mld-{mld_type}-{src_tag}"),
+                exprs,
+            });
+        }
+    }
+    // 5. Drop saddr in @fullbogons_v4 и @fullbogons_v6
+    {
+        let mut e4 = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4);
+        e4.push(NftExpr::PayloadLoad {
+            base: PayloadBase::Network,
+            offset: 12,
+            len: 4,
+            dreg: NFT_REG_1,
+        });
+        e4.push(NftExpr::Lookup {
+            set_name: "fullbogons_v4".to_owned(),
+            sreg: NFT_REG_1,
+            invert: false,
+        });
+        e4.push(NftExpr::Counter);
+        e4.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "check_wan_bogons".to_owned(),
+            comment: "bogon-drop-v4".to_owned(),
+            exprs: e4,
+        });
+
+        let mut e6 = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        e6.push(NftExpr::PayloadLoad {
+            base: PayloadBase::Network,
+            offset: 8,
+            len: 16,
+            dreg: NFT_REG_1,
+        });
+        e6.push(NftExpr::Lookup {
+            set_name: "fullbogons_v6".to_owned(),
+            sreg: NFT_REG_1,
+            invert: false,
+        });
+        e6.push(NftExpr::Counter);
+        e6.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "check_wan_bogons".to_owned(),
+            comment: "bogon-drop-v6".to_owned(),
+            exprs: e6,
+        });
     }
 
     // ==================== NAT PREROUTING (DNAT + 1:1 inbound) ====================
@@ -363,62 +938,61 @@ pub fn compile_policy_to_nft(
         let hairpin_iifs = collect_zones_ifaces(&dnat.hairpin.zones, &ifaces_by_zone);
         let all_dnat_iifs: BTreeSet<String> =
             allowed_iifs.into_iter().chain(hairpin_iifs).collect();
+        if all_dnat_iifs.is_empty() {
+            continue;
+        }
 
         let ext_ips = resolve_external_dest_ips(&dnat.original_destination, ir, env);
         let l4 = l4_proto_to_iana(dnat.protocol);
-        for ext_ip in ext_ips {
-            let mut exprs = Vec::new();
-            if !all_dnat_iifs.is_empty() && all_dnat_iifs.len() == 1 {
-                if let Some(iif) = all_dnat_iifs.iter().next() {
-                    exprs.extend(meta_eq_str(MetaKey::IifName, iif));
-                }
-            }
-            match ext_ip {
-                IpNet::V4(net4) if dnat.family == AddressFamily::Ipv4 => {
-                    exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
-                    exprs.extend(match_ip_net_v4(16, net4));
-                    exprs.extend(meta_u8_eq(MetaKey::L4Proto, l4));
-                    exprs.extend(payload_eq(
-                        PayloadBase::Transport,
-                        2,
-                        &dnat.original_port.to_be_bytes(),
-                    ));
-                    if let IpAddr::V4(t4) = dnat.translate_to {
-                        push_dnat_v4(&mut exprs, t4, Some(dnat.translate_port));
-                        rules.push(NftRuleSpec {
-                            chain: "nat_prerouting".to_owned(),
-                            comment: format!("dnat-{}", dnat.id),
-                            exprs,
-                        });
+        for iif in &all_dnat_iifs {
+            for ext_ip in &ext_ips {
+                let mut exprs = meta_eq_str(MetaKey::IifName, iif);
+                match ext_ip {
+                    IpNet::V4(net4) if dnat.family == AddressFamily::Ipv4 => {
+                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+                        exprs.extend(match_ip_net_v4(16, *net4));
+                        exprs.extend(meta_u8_eq(MetaKey::L4Proto, l4));
+                        exprs.extend(payload_eq(
+                            PayloadBase::Transport,
+                            2,
+                            &dnat.original_port.to_be_bytes(),
+                        ));
+                        if let IpAddr::V4(t4) = dnat.translate_to {
+                            push_dnat_v4(&mut exprs, t4, Some(dnat.translate_port));
+                            rules.push(NftRuleSpec {
+                                chain: "nat_prerouting".to_owned(),
+                                comment: format!("dnat-{}-{iif}", dnat.id),
+                                exprs,
+                            });
+                        }
                     }
-                }
-                IpNet::V6(net6) if dnat.family == AddressFamily::Ipv6 => {
-                    exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
-                    exprs.extend(match_ip_net_v6(24, net6));
-                    exprs.extend(meta_u8_eq(MetaKey::L4Proto, l4));
-                    exprs.extend(payload_eq(
-                        PayloadBase::Transport,
-                        2,
-                        &dnat.original_port.to_be_bytes(),
-                    ));
-                    if let IpAddr::V6(t6) = dnat.translate_to {
-                        push_dnat_v6(&mut exprs, t6, Some(dnat.translate_port));
-                        rules.push(NftRuleSpec {
-                            chain: "nat_prerouting".to_owned(),
-                            comment: format!("dnat-{}", dnat.id),
-                            exprs,
-                        });
+                    IpNet::V6(net6) if dnat.family == AddressFamily::Ipv6 => {
+                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+                        exprs.extend(match_ip_net_v6(24, *net6));
+                        exprs.extend(meta_u8_eq(MetaKey::L4Proto, l4));
+                        exprs.extend(payload_eq(
+                            PayloadBase::Transport,
+                            2,
+                            &dnat.original_port.to_be_bytes(),
+                        ));
+                        if let IpAddr::V6(t6) = dnat.translate_to {
+                            push_dnat_v6(&mut exprs, t6, Some(dnat.translate_port));
+                            rules.push(NftRuleSpec {
+                                chain: "nat_prerouting".to_owned(),
+                                comment: format!("dnat-{}-{iif}", dnat.id),
+                                exprs,
+                            });
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
 
     for nat11 in &ir.one_to_one_nat {
         if let (IpAddr::V4(ext4), IpAddr::V4(int4)) = (nat11.external_ip, nat11.internal_ip) {
-            let mut exprs = Vec::new();
-            exprs.extend(meta_eq_str(MetaKey::IifName, &nat11.external_interface));
+            let mut exprs = meta_eq_str(MetaKey::IifName, &nat11.external_interface);
             exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
             exprs.extend(payload_eq(PayloadBase::Network, 16, &ext4.octets()));
             push_dnat_v4(&mut exprs, int4, None);
@@ -429,8 +1003,7 @@ pub fn compile_policy_to_nft(
             });
         } else if let (IpAddr::V6(ext6), IpAddr::V6(int6)) = (nat11.external_ip, nat11.internal_ip)
         {
-            let mut exprs = Vec::new();
-            exprs.extend(meta_eq_str(MetaKey::IifName, &nat11.external_interface));
+            let mut exprs = meta_eq_str(MetaKey::IifName, &nat11.external_interface);
             exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
             exprs.extend(payload_eq(PayloadBase::Network, 24, &ext6.octets()));
             push_dnat_v6(&mut exprs, int6, None);
@@ -444,52 +1017,85 @@ pub fn compile_policy_to_nft(
 
     // ==================== FILTER INPUT (Zero-Trust Management Plane) ====================
     // 1. iif "lo" accept
-    rules.push(NftRuleSpec {
-        chain: "filter_input".to_owned(),
-        comment: "input-lo-accept".to_owned(),
-        exprs: vec![
-            meta_eq_str(MetaKey::IifName, "lo"),
-            vec![NftExpr::ImmediateVerdict(VerdictCode::Accept)],
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-    });
-    // 2. ct state invalid drop
-    rules.push(NftRuleSpec {
-        chain: "filter_input".to_owned(),
-        comment: "input-ct-invalid-drop".to_owned(),
-        exprs: ct_state_mask_rule(NFT_CT_STATE_INVALID, VerdictCode::Drop),
-    });
-    // 3. @revoked_rule_gens СТРОГО ДО established,related
-    rules.push(NftRuleSpec {
-        chain: "filter_input".to_owned(),
-        comment: "input-revoked-ct-label-drop".to_owned(),
-        exprs: vec![
-            NftExpr::CtLoad {
-                key: CtLoadKey::Labels,
-                dreg: NFT_REG_1,
-            },
-            NftExpr::Lookup {
-                set_name: "revoked_rule_gens".to_owned(),
-                sreg: NFT_REG_1,
-                invert: false,
-            },
-            NftExpr::Counter,
-            NftExpr::ImmediateVerdict(VerdictCode::Drop),
-        ],
-    });
-    // 4. ct state established,related accept
-    rules.push(NftRuleSpec {
-        chain: "filter_input".to_owned(),
-        comment: "input-ct-estab-accept".to_owned(),
-        exprs: ct_state_mask_rule(
-            NFT_CT_STATE_ESTABLISHED | NFT_CT_STATE_RELATED,
-            VerdictCode::Accept,
-        ),
-    });
+    {
+        let mut exprs = meta_eq_str(MetaKey::IifName, "lo");
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+        rules.push(NftRuleSpec {
+            chain: "filter_input".to_owned(),
+            comment: "input-lo-accept".to_owned(),
+            exprs,
+        });
+    }
 
-    // 5. floating_vips с input_policy: drop
+    // 2. Ролевой допуск untracked ICMPv6 NDP и MLD СТРОГО ВЫШЕ @vip_input_drop и ct state invalid!
+    for ndp_type in [135u8, 136] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(payload_eq(PayloadBase::Network, 7, &[255u8]));
+        exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+        exprs.extend(payload_eq(PayloadBase::Transport, 0, &[ndp_type, 0u8]));
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+        rules.push(NftRuleSpec {
+            chain: "filter_input".to_owned(),
+            comment: format!("input-ndp-{ndp_type}"),
+            exprs,
+        });
+    }
+    for iface in &ir.network.ordered_interfaces {
+        if iface.ipv6_ra_server {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+            exprs.extend(payload_eq(PayloadBase::Network, 7, &[255u8]));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &[133u8, 0u8]));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+            rules.push(NftRuleSpec {
+                chain: "filter_input".to_owned(),
+                comment: format!("input-ndp-rs-{}", iface.name),
+                exprs,
+            });
+        }
+        if iface.wan_slaac {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+            exprs.extend(payload_eq(PayloadBase::Network, 7, &[255u8]));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &[134u8, 0u8]));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+            rules.push(NftRuleSpec {
+                chain: "filter_input".to_owned(),
+                comment: format!("input-ndp-slaac-ra-{}", iface.name),
+                exprs,
+            });
+        }
+    }
+    // Безусловный drop Rogue RA (134) на прочих интерфейсах и ICMPv6 Redirect (137)
+    for bad_ndp in [134u8, 137] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+        exprs.extend(payload_eq(PayloadBase::Transport, 0, &[bad_ndp]));
+        exprs.push(NftExpr::Counter);
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "filter_input".to_owned(),
+            comment: format!("input-drop-icmpv6-{bad_ndp}"),
+            exprs,
+        });
+    }
+    // MLD (130, 131, 132, 143, hoplimit=1)
+    for mld_type in [130u8, 131, 132, 143] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(payload_eq(PayloadBase::Network, 7, &[1u8]));
+        exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+        exprs.extend(payload_eq(PayloadBase::Transport, 0, &[mld_type]));
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+        rules.push(NftRuleSpec {
+            chain: "filter_input".to_owned(),
+            comment: format!("input-mld-{mld_type}"),
+            exprs,
+        });
+    }
+
+    // 3. floating_vips с input_policy: drop (после NDP, но до ct established и порталов)
     for vip in &ir.network.vip_input_drop_ips {
         let mut exprs = Vec::new();
         match vip {
@@ -511,30 +1117,94 @@ pub fn compile_policy_to_nft(
         });
     }
 
-    // 6. ICMPv6 NDP (RS/RA/NS/NA: type 133..=136) для базовой связности IPv6
-    for icmpv6_type in [133u8, 134, 135, 136] {
-        let mut exprs = Vec::new();
-        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
-        exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
-        exprs.extend(payload_eq(PayloadBase::Transport, 0, &[icmpv6_type]));
-        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
-        rules.push(NftRuleSpec {
-            chain: "filter_input".to_owned(),
-            comment: format!("input-ndp-{icmpv6_type}"),
-            exprs,
-        });
+    // 3b. Pre-invalid SYNPROXY для Input правил с synproxy_enabled (ct state invalid,untracked)
+    for r in &ir.rules {
+        if r.chain == RuleChain::Input
+            && r.synproxy_enabled
+            && r.schedule_active
+            && r.action == RuleAction::Allow
+        {
+            emit_synproxy_filter_rules(
+                r,
+                "filter_input",
+                ir,
+                env,
+                &ifaces_by_zone,
+                &mut sets,
+                &mut set_counter,
+                &mut rules,
+            )?;
+        }
     }
 
-    // 7. management_auth (Web Portal + SSH через vrf-mgmt или разрешённые зоны + Dual-Bind порты)
+    // 4. ct state invalid drop
+    rules.push(NftRuleSpec {
+        chain: "filter_input".to_owned(),
+        comment: "input-ct-invalid-drop".to_owned(),
+        exprs: ct_state_mask_rule(NFT_CT_STATE_INVALID, VerdictCode::Drop),
+    });
+
+    // 5. @revoked_rule_gens СТРОГО ДО established,related
+    rules.push(NftRuleSpec {
+        chain: "filter_input".to_owned(),
+        comment: "input-revoked-ct-label-drop".to_owned(),
+        exprs: revoked_ct_label_drop_exprs(),
+    });
+
+    // 6. ct state established,related accept
+    rules.push(NftRuleSpec {
+        chain: "filter_input".to_owned(),
+        comment: "input-ct-estab-accept".to_owned(),
+        exprs: ct_state_mask_rule(
+            NFT_CT_STATE_ESTABLISHED | NFT_CT_STATE_RELATED,
+            VerdictCode::Accept,
+        ),
+    });
+
+    // 7. DHCPv4 клиент (UDP 67 -> 68 на dhcp4_client) и DHCPv6 клиент (UDP 547 -> 546 от fe80::/10 на wan_slaac)
+    for iface in &ir.network.ordered_interfaces {
+        if iface.dhcp4_client {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &67u16.to_be_bytes()));
+            exprs.extend(payload_eq(PayloadBase::Transport, 2, &68u16.to_be_bytes()));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+            rules.push(NftRuleSpec {
+                chain: "filter_input".to_owned(),
+                comment: format!("input-dhcp4-client-{}", iface.name),
+                exprs,
+            });
+        }
+        if iface.wan_slaac
+            && let Ok(fe80_net) = "fe80::/10".parse::<ipnet::Ipv6Net>()
+        {
+            let mut exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+            exprs.extend(match_ip_net_v6(8, fe80_net));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &547u16.to_be_bytes()));
+            exprs.extend(payload_eq(PayloadBase::Transport, 2, &546u16.to_be_bytes()));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+            rules.push(NftRuleSpec {
+                chain: "filter_input".to_owned(),
+                comment: format!("input-dhcp6-client-{}", iface.name),
+                exprs,
+            });
+        }
+    }
+
+    // 8. Раздельные правила Web Portal (`web_portal.allowed_cidrs`) и SSH (`ssh.allowed_cidrs`)
     emit_management_input_rules(ir, env, &ifaces_by_zone, &mut rules);
 
-    // 8. Явные INPUT правила из PolicyIr
+    // 9. Явные INPUT правила из PolicyIr
     for r in &ir.rules {
         if r.chain == RuleChain::Input && r.schedule_active {
             compile_policy_rule(
                 r,
                 "filter_input",
                 ir,
+                env,
                 &ifaces_by_zone,
                 &mut sets,
                 &mut set_counter,
@@ -544,25 +1214,17 @@ pub fn compile_policy_to_nft(
     }
 
     // ==================== FILTER FORWARD (Канонический порядок Edition 33) ====================
-    // Стадия 2: ct state invalid drop
-    rules.push(NftRuleSpec {
-        chain: "filter_forward".to_owned(),
-        comment: "fwd-ct-invalid-drop".to_owned(),
-        exprs: ct_state_mask_rule(NFT_CT_STATE_INVALID, VerdictCode::Drop),
-    });
-
-    // EDL аварийные блокировки (src или dst в @edl_deny_v4/v6)
-    for (dir_name, offset4, offset6) in [("src", 12u32, 8u32), ("dst", 16u32, 24u32)] {
-        let mut e4 = Vec::new();
-        e4.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+    // Стадия 0: запрет транзита link-local / multicast / broadcast / unspecified (src и dst)
+    for (dir_name, off4, off6) in [("src", 12u32, 8u32), ("dst", 16u32, 24u32)] {
+        let mut e4 = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4);
         e4.push(NftExpr::PayloadLoad {
             base: PayloadBase::Network,
-            offset: offset4,
+            offset: off4,
             len: 4,
             dreg: NFT_REG_1,
         });
         e4.push(NftExpr::Lookup {
-            set_name: "edl_deny_v4".to_owned(),
+            set_name: "transit_drop_v4".to_owned(),
             sreg: NFT_REG_1,
             invert: false,
         });
@@ -570,20 +1232,19 @@ pub fn compile_policy_to_nft(
         e4.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
         rules.push(NftRuleSpec {
             chain: "filter_forward".to_owned(),
-            comment: format!("fwd-edl-v4-{dir_name}"),
+            comment: format!("fwd-stage0-transit-v4-{dir_name}"),
             exprs: e4,
         });
 
-        let mut e6 = Vec::new();
-        e6.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+        let mut e6 = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
         e6.push(NftExpr::PayloadLoad {
             base: PayloadBase::Network,
-            offset: offset6,
+            offset: off6,
             len: 16,
             dreg: NFT_REG_1,
         });
         e6.push(NftExpr::Lookup {
-            set_name: "edl_deny_v6".to_owned(),
+            set_name: "transit_drop_v6".to_owned(),
             sreg: NFT_REG_1,
             invert: false,
         });
@@ -591,48 +1252,114 @@ pub fn compile_policy_to_nft(
         e6.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
         rules.push(NftRuleSpec {
             chain: "filter_forward".to_owned(),
-            comment: format!("fwd-edl-v6-{dir_name}"),
+            comment: format!("fwd-stage0-transit-v6-{dir_name}"),
             exprs: e6,
         });
     }
+    // Стадия 0b: запрет утечки fullbogons наружу через строгий WAN (`oifname in strict_wan && daddr in @fullbogons`)
+    for ifname in &strict_wan_ifaces {
+        let mut e4 = meta_eq_str(MetaKey::OifName, ifname);
+        e4.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+        e4.push(NftExpr::PayloadLoad {
+            base: PayloadBase::Network,
+            offset: 16,
+            len: 4,
+            dreg: NFT_REG_1,
+        });
+        e4.push(NftExpr::Lookup {
+            set_name: "fullbogons_v4".to_owned(),
+            sreg: NFT_REG_1,
+            invert: false,
+        });
+        e4.push(NftExpr::Counter);
+        e4.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "filter_forward".to_owned(),
+            comment: format!("fwd-stage0-egress-bogon-v4-{ifname}"),
+            exprs: e4,
+        });
+
+        let mut e6 = meta_eq_str(MetaKey::OifName, ifname);
+        e6.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+        e6.push(NftExpr::PayloadLoad {
+            base: PayloadBase::Network,
+            offset: 24,
+            len: 16,
+            dreg: NFT_REG_1,
+        });
+        e6.push(NftExpr::Lookup {
+            set_name: "fullbogons_v6".to_owned(),
+            sreg: NFT_REG_1,
+            invert: false,
+        });
+        e6.push(NftExpr::Counter);
+        e6.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "filter_forward".to_owned(),
+            comment: format!("fwd-stage0-egress-bogon-v6-{ifname}"),
+            exprs: e6,
+        });
+    }
+
+    // Стадия 1b: Pre-invalid SYNPROXY для Forward правил с synproxy_enabled (ct state invalid,untracked)
+    for r in &ir.rules {
+        if r.chain == RuleChain::Forward
+            && r.synproxy_enabled
+            && r.schedule_active
+            && r.action == RuleAction::Allow
+        {
+            emit_synproxy_filter_rules(
+                r,
+                "filter_forward",
+                ir,
+                env,
+                &ifaces_by_zone,
+                &mut sets,
+                &mut set_counter,
+                &mut rules,
+            )?;
+        }
+    }
+
+    // Стадия 2: ct state invalid drop
+    rules.push(NftRuleSpec {
+        chain: "filter_forward".to_owned(),
+        comment: "fwd-ct-invalid-drop".to_owned(),
+        exprs: ct_state_mask_rule(NFT_CT_STATE_INVALID, VerdictCode::Drop),
+    });
+
+    // EDL аварийные блокировки (src и dst в @edl_deny_v4/v6)
+    emit_edl_drop_rules("filter_forward", "fwd-edl", &mut rules);
 
     // Стадия 3: Pre-established отзыв по @revoked_rule_gens СТРОГО ДО established,related (RULE-05)
     rules.push(NftRuleSpec {
         chain: "filter_forward".to_owned(),
         comment: "fwd-revoked-ct-label-drop".to_owned(),
-        exprs: vec![
-            NftExpr::CtLoad {
-                key: CtLoadKey::Labels,
-                dreg: NFT_REG_1,
-            },
-            NftExpr::Lookup {
-                set_name: "revoked_rule_gens".to_owned(),
-                sreg: NFT_REG_1,
-                invert: false,
-            },
-            NftExpr::Counter,
-            NftExpr::ImmediateVerdict(VerdictCode::Drop),
-        ],
-    });
-
-    // Стадия 4: ct state established,related accept
-    rules.push(NftRuleSpec {
-        chain: "filter_forward".to_owned(),
-        comment: "fwd-ct-estab-accept".to_owned(),
-        exprs: ct_state_mask_rule(
-            NFT_CT_STATE_ESTABLISHED | NFT_CT_STATE_RELATED,
-            VerdictCode::Accept,
-        ),
+        exprs: revoked_ct_label_drop_exprs(),
     });
 
     // Динамический Path-MTU MSS Clamping (PATH-01):
-    // tcp flags syn / syn,rst tcp option maxseg size set rt mtu
-    rules.push(NftRuleSpec {
-        chain: "filter_forward".to_owned(),
-        comment: "fwd-dynamic-mss-clamp".to_owned(),
-        exprs: vec![
-            meta_u8_eq(MetaKey::L4Proto, PROTO_TCP),
-            vec![
+    // В Linux 6.12 `nft_exthdr_tcp_set_eval` нативно проверяет `if (ntohs(old) <= ntohs(new)) return;`,
+    // поэтому никогда не увеличивает меньший клиентский MSS.
+    // Зажимаем по входящему MTU (`iif`) и по динамическому Path-MTU маршрута (`oif`, `rt tcpmss`).
+    for iface in &ir.network.ordered_interfaces {
+        if matches!(iface.kind, InterfaceKind::VrfMgmt | InterfaceKind::Loopback)
+            || iface.untagged_trunk
+            || iface.master_vrf.is_some()
+        {
+            continue;
+        }
+        let max_mss_v4 = iface.mtu.saturating_sub(40).max(536);
+        let max_mss_v6 = iface.mtu.saturating_sub(60).max(1220);
+        for (tag, nfproto, max_mss) in [
+            ("v4", NFPROTO_IPV4, max_mss_v4),
+            ("v6", NFPROTO_IPV6, max_mss_v6),
+        ] {
+            // 1) Ingress clamp по MTU входного интерфейса (`iif`) — покрывает асимметрию `iif.mtu < oif.mtu`
+            let mut in_exprs = meta_eq_str(MetaKey::IifName, &iface.name);
+            in_exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
+            in_exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_TCP));
+            in_exprs.extend([
                 NftExpr::PayloadLoad {
                     base: PayloadBase::Transport,
                     offset: 13,
@@ -649,7 +1376,42 @@ pub fn compile_policy_to_nft(
                 NftExpr::Cmp {
                     sreg: NFT_REG_1,
                     op: CmpOp::Eq,
-                    data: vec![0x02], // == SYN
+                    data: vec![0x02],
+                },
+                NftExpr::ImmediateData {
+                    dreg: NFT_REG_1,
+                    data: max_mss.to_be_bytes().to_vec(),
+                },
+                NftExpr::ExthdrWriteTcpOptMss { sreg: NFT_REG_1 },
+            ]);
+            rules.push(NftRuleSpec {
+                chain: "filter_forward".to_owned(),
+                comment: format!("fwd-iif-mss-clamp-{tag}-{}", iface.name),
+                exprs: in_exprs,
+            });
+
+            // 2) Egress dynamic clamp по `rt tcpmss` маршрута (`oif`) — покрывает route PMTU < oif.mtu
+            let mut out_exprs = meta_eq_str(MetaKey::OifName, &iface.name);
+            out_exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
+            out_exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_TCP));
+            out_exprs.extend([
+                NftExpr::PayloadLoad {
+                    base: PayloadBase::Transport,
+                    offset: 13,
+                    len: 1,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::BitwiseMaskXor {
+                    sreg: NFT_REG_1,
+                    dreg: NFT_REG_1,
+                    len: 1,
+                    mask: vec![0x06], // SYN(0x02) | RST(0x04)
+                    xor: vec![0x00],
+                },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Eq,
+                    data: vec![0x02],
                 },
                 NftExpr::RtLoadTcpMss { dreg: NFT_REG_1 },
                 NftExpr::ByteorderHton16 {
@@ -657,62 +1419,24 @@ pub fn compile_policy_to_nft(
                     dreg: NFT_REG_1,
                 },
                 NftExpr::ExthdrWriteTcpOptMss { sreg: NFT_REG_1 },
-            ],
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-    });
-
-    // Запрет прямого обращения к внутреннему IP translate_to с внешней зоны без DNAT (`ct status & dnat == 0`)
-    let ext_zones: BTreeSet<String> = ir
-        .zones
-        .iter()
-        .filter(|z| z.role == ZoneRole::External)
-        .map(|z| z.name.clone())
-        .collect();
-    for dnat in ir.dnat_rules.values() {
-        for ext_z in &ext_zones {
-            let ext_iifs = ifaces_by_zone.get(ext_z).cloned().unwrap_or_default();
-            for ext_iif in ext_iifs {
-                let mut exprs = Vec::new();
-                exprs.extend(meta_eq_str(MetaKey::IifName, &ext_iif));
-                exprs.push(NftExpr::CtLoad {
-                    key: CtLoadKey::Status,
-                    dreg: NFT_REG_1,
-                });
-                exprs.push(NftExpr::BitwiseMaskXor {
-                    sreg: NFT_REG_1,
-                    dreg: NFT_REG_1,
-                    len: 4,
-                    mask: crate::uapi::IPS_DST_NAT.to_ne_bytes().to_vec(),
-                    xor: 0u32.to_ne_bytes().to_vec(),
-                });
-                exprs.push(NftExpr::Cmp {
-                    sreg: NFT_REG_1,
-                    op: CmpOp::Eq,
-                    data: 0u32.to_ne_bytes().to_vec(),
-                });
-                match dnat.translate_to {
-                    IpAddr::V4(v4) => {
-                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
-                        exprs.extend(payload_eq(PayloadBase::Network, 16, &v4.octets()));
-                    }
-                    IpAddr::V6(v6) => {
-                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
-                        exprs.extend(payload_eq(PayloadBase::Network, 24, &v6.octets()));
-                    }
-                }
-                exprs.push(NftExpr::Counter);
-                exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
-                rules.push(NftRuleSpec {
-                    chain: "filter_forward".to_owned(),
-                    comment: format!("fwd-anti-dnat-bypass-{}-{}", dnat.id, ext_iif),
-                    exprs,
-                });
-            }
+            ]);
+            rules.push(NftRuleSpec {
+                chain: "filter_forward".to_owned(),
+                comment: format!("fwd-dynamic-mss-clamp-{tag}-{}", iface.name),
+                exprs: out_exprs,
+            });
         }
     }
+
+    // Стадия 4: ct state established,related accept
+    rules.push(NftRuleSpec {
+        chain: "filter_forward".to_owned(),
+        comment: "fwd-ct-estab-accept".to_owned(),
+        exprs: ct_state_mask_rule(
+            NFT_CT_STATE_ESTABLISHED | NFT_CT_STATE_RELATED,
+            VerdictCode::Accept,
+        ),
+    });
 
     // Fail-closed: блокируем новые пакеты через динамический WAN интерфейс без IP
     for iface in &ir.network.ordered_interfaces {
@@ -723,8 +1447,7 @@ pub fn compile_policy_to_nft(
                 .get(&iface.name)
                 .is_none_or(Vec::is_empty)
         {
-            let mut exprs = Vec::new();
-            exprs.extend(meta_eq_str(MetaKey::OifName, &iface.name));
+            let mut exprs = meta_eq_str(MetaKey::OifName, &iface.name);
             exprs.push(NftExpr::Counter);
             exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
             rules.push(NftRuleSpec {
@@ -742,6 +1465,7 @@ pub fn compile_policy_to_nft(
                 r,
                 "filter_forward",
                 ir,
+                env,
                 &ifaces_by_zone,
                 &mut sets,
                 &mut set_counter,
@@ -750,13 +1474,132 @@ pub fn compile_policy_to_nft(
         }
     }
 
-    // ==================== FILTER OUTPUT ====================
+    // ==================== FILTER OUTPUT (policy DROP, PATH-02) ====================
+    // 1. oif "lo" accept
+    {
+        let mut exprs = meta_eq_str(MetaKey::OifName, "lo");
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+        rules.push(NftRuleSpec {
+            chain: "filter_output".to_owned(),
+            comment: "output-lo-accept".to_owned(),
+            exprs,
+        });
+    }
+    // 2. ICMPv6 NDP: 133/135/136 (hl=255, code=0), 134 СТРОГО на внутренних ipv6_ra_server, drop Rogue RA & 137!
+    for ndp_type in [133u8, 135, 136] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(payload_eq(PayloadBase::Network, 7, &[255u8]));
+        exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+        exprs.extend(payload_eq(PayloadBase::Transport, 0, &[ndp_type, 0u8]));
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+        rules.push(NftRuleSpec {
+            chain: "filter_output".to_owned(),
+            comment: format!("output-ndp-{ndp_type}"),
+            exprs,
+        });
+    }
+    for iface in &ir.network.ordered_interfaces {
+        let is_external = iface
+            .zone
+            .as_deref()
+            .and_then(|z| zones_by_name.get(z))
+            .is_some_and(|zc| matches!(zc.role, ZoneRole::External | ZoneRole::ExternalDedicated));
+        if iface.ipv6_ra_server && !is_external {
+            let mut exprs = meta_eq_str(MetaKey::OifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+            exprs.extend(payload_eq(PayloadBase::Network, 7, &[255u8]));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &[134u8, 0u8]));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+            rules.push(NftRuleSpec {
+                chain: "filter_output".to_owned(),
+                comment: format!("output-ra-lan-{}", iface.name),
+                exprs,
+            });
+        }
+    }
+    // Безусловный запрет исходящего Rogue RA (134) на WAN/прочих и Redirect (137)
+    for bad_out in [134u8, 137] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+        exprs.extend(payload_eq(PayloadBase::Transport, 0, &[bad_out]));
+        exprs.push(NftExpr::Counter);
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: "filter_output".to_owned(),
+            comment: format!("output-drop-icmpv6-{bad_out}"),
+            exprs,
+        });
+    }
+    for mld_type in [130u8, 131, 132, 143] {
+        let mut exprs = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        exprs.extend(payload_eq(PayloadBase::Network, 7, &[1u8]));
+        exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_ICMPV6));
+        exprs.extend(payload_eq(PayloadBase::Transport, 0, &[mld_type]));
+        exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+        rules.push(NftRuleSpec {
+            chain: "filter_output".to_owned(),
+            comment: format!("output-mld-{mld_type}"),
+            exprs,
+        });
+    }
+    // 3. ct state invalid -> @edl_deny -> @revoked_rule_gens -> established,related
+    rules.push(NftRuleSpec {
+        chain: "filter_output".to_owned(),
+        comment: "output-ct-invalid-drop".to_owned(),
+        exprs: ct_state_mask_rule(NFT_CT_STATE_INVALID, VerdictCode::Drop),
+    });
+    emit_edl_drop_rules("filter_output", "output-edl", &mut rules);
+    rules.push(NftRuleSpec {
+        chain: "filter_output".to_owned(),
+        comment: "output-revoked-ct-label-drop".to_owned(),
+        exprs: revoked_ct_label_drop_exprs(),
+    });
+    rules.push(NftRuleSpec {
+        chain: "filter_output".to_owned(),
+        comment: "output-ct-estab-accept".to_owned(),
+        exprs: ct_state_mask_rule(
+            NFT_CT_STATE_ESTABLISHED | NFT_CT_STATE_RELATED,
+            VerdictCode::Accept,
+        ),
+    });
+    // 4. DHCPv4 клиент (UDP 68 -> 67) и DHCPv6 клиент (UDP 546 -> 547 на wan_slaac)
+    for iface in &ir.network.ordered_interfaces {
+        if iface.dhcp4_client {
+            let mut exprs = meta_eq_str(MetaKey::OifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &68u16.to_be_bytes()));
+            exprs.extend(payload_eq(PayloadBase::Transport, 2, &67u16.to_be_bytes()));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+            rules.push(NftRuleSpec {
+                chain: "filter_output".to_owned(),
+                comment: format!("output-dhcp4-client-{}", iface.name),
+                exprs,
+            });
+        }
+        if iface.wan_slaac {
+            let mut exprs = meta_eq_str(MetaKey::OifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &546u16.to_be_bytes()));
+            exprs.extend(payload_eq(PayloadBase::Transport, 2, &547u16.to_be_bytes()));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+            rules.push(NftRuleSpec {
+                chain: "filter_output".to_owned(),
+                comment: format!("output-dhcp6-client-{}", iface.name),
+                exprs,
+            });
+        }
+    }
+    // 5. Явные правила OUTPUT
     for r in &ir.rules {
         if r.chain == RuleChain::Output && r.schedule_active {
             compile_policy_rule(
                 r,
                 "filter_output",
                 ir,
+                env,
                 &ifaces_by_zone,
                 &mut sets,
                 &mut set_counter,
@@ -784,11 +1627,10 @@ pub fn compile_policy_to_nft(
                 }
             }
         }
-        // 1) Same-subnet hairpin: всегда masquerade для исключения асимметрии L2
         for ifname in same_subnet_iifs {
-            let mut exprs = Vec::new();
-            exprs.extend(meta_eq_str(MetaKey::IifName, &ifname));
+            let mut exprs = meta_eq_str(MetaKey::IifName, &ifname);
             exprs.extend(meta_eq_str(MetaKey::OifName, &ifname));
+            exprs.extend(ct_status_dnat_check(true));
             match dnat.translate_to {
                 IpAddr::V4(v4) => {
                     exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
@@ -806,7 +1648,6 @@ pub fn compile_policy_to_nft(
                 exprs,
             });
         }
-        // 2) Cross-VLAN hairpin: если GatewayIp -> masquerade, если PreserveClientIp -> оставляем IP клиента
         if dnat.hairpin.cross_vlan_snat == CrossVlanHairpinSnat::GatewayIp {
             let mut dst_iifs = Vec::new();
             for iface in &ir.network.ordered_interfaces {
@@ -820,9 +1661,9 @@ pub fn compile_policy_to_nft(
             }
             for src_if in cross_vlan_iifs {
                 for dst_if in &dst_iifs {
-                    let mut exprs = Vec::new();
-                    exprs.extend(meta_eq_str(MetaKey::IifName, &src_if));
+                    let mut exprs = meta_eq_str(MetaKey::IifName, &src_if);
                     exprs.extend(meta_eq_str(MetaKey::OifName, dst_if));
+                    exprs.extend(ct_status_dnat_check(true));
                     match dnat.translate_to {
                         IpAddr::V4(v4) => {
                             exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
@@ -844,10 +1685,8 @@ pub fn compile_policy_to_nft(
         }
     }
 
-    // 1:1 Outbound SNAT
     for nat11 in &ir.one_to_one_nat {
-        let mut exprs = Vec::new();
-        exprs.extend(meta_eq_str(MetaKey::OifName, &nat11.external_interface));
+        let mut exprs = meta_eq_str(MetaKey::OifName, &nat11.external_interface);
         match (nat11.internal_ip, nat11.external_ip) {
             (IpAddr::V4(int4), IpAddr::V4(ext4)) => {
                 exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
@@ -873,7 +1712,6 @@ pub fn compile_policy_to_nft(
         }
     }
 
-    // Явные SNAT правила
     for snat in &ir.snat_rules {
         if snat.mode == SnatMode::None {
             continue;
@@ -905,7 +1743,25 @@ pub fn compile_policy_to_nft(
                 match snat.mode {
                     SnatMode::None => {}
                     SnatMode::InterfaceIp => {
-                        exprs.push(NftExpr::Masquerade);
+                        // В HA и при наличии floating_vips нужного семейства используем явный VIP SNAT вместо masquerade!
+                        let matching_vip = ir.network.by_name.get(&oif).and_then(|iface| {
+                            iface.floating_vips.iter().find_map(|v| {
+                                match (v.address, snat.family) {
+                                    (IpNet::V4(v4), AddressFamily::Ipv4) => {
+                                        Some(IpAddr::V4(v4.addr()))
+                                    }
+                                    (IpNet::V6(v6), AddressFamily::Ipv6) => {
+                                        Some(IpAddr::V6(v6.addr()))
+                                    }
+                                    _ => None,
+                                }
+                            })
+                        });
+                        match matching_vip {
+                            Some(IpAddr::V4(v4)) => push_snat_v4(&mut exprs, v4, None),
+                            Some(IpAddr::V6(v6)) => push_snat_v6(&mut exprs, v6, None),
+                            None => exprs.push(NftExpr::Masquerade),
+                        }
                     }
                     SnatMode::StaticIp | SnatMode::StaticPool => {
                         if let Some(pool) = snat.static_source {
@@ -938,16 +1794,370 @@ pub fn compile_policy_to_nft(
 
     Ok(CompiledNftTable {
         table_name: table_name.to_owned(),
+        table_family: NFPROTO_INET,
         sets,
         chains,
         rules,
     })
 }
 
+fn emit_edl_drop_rules(chain: &str, comment_prefix: &str, rules: &mut Vec<NftRuleSpec>) {
+    for (dir_name, offset4, offset6) in [("src", 12u32, 8u32), ("dst", 16u32, 24u32)] {
+        let mut e4 = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4);
+        e4.push(NftExpr::PayloadLoad {
+            base: PayloadBase::Network,
+            offset: offset4,
+            len: 4,
+            dreg: NFT_REG_1,
+        });
+        e4.push(NftExpr::Lookup {
+            set_name: "edl_deny_v4".to_owned(),
+            sreg: NFT_REG_1,
+            invert: false,
+        });
+        e4.push(NftExpr::Counter);
+        e4.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: chain.to_owned(),
+            comment: format!("{comment_prefix}-v4-{dir_name}"),
+            exprs: e4,
+        });
+
+        let mut e6 = meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6);
+        e6.push(NftExpr::PayloadLoad {
+            base: PayloadBase::Network,
+            offset: offset6,
+            len: 16,
+            dreg: NFT_REG_1,
+        });
+        e6.push(NftExpr::Lookup {
+            set_name: "edl_deny_v6".to_owned(),
+            sreg: NFT_REG_1,
+            invert: false,
+        });
+        e6.push(NftExpr::Counter);
+        e6.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+        rules.push(NftRuleSpec {
+            chain: chain.to_owned(),
+            comment: format!("{comment_prefix}-v6-{dir_name}"),
+            exprs: e6,
+        });
+    }
+}
+
+fn revoked_ct_label_drop_exprs() -> Vec<NftExpr> {
+    vec![
+        NftExpr::CtLoad {
+            key: CtLoadKey::Labels,
+            dreg: NFT_REG_1,
+        },
+        NftExpr::Lookup {
+            set_name: "revoked_rule_gens".to_owned(),
+            sreg: NFT_REG_1,
+            invert: false,
+        },
+        NftExpr::Counter,
+        NftExpr::ImmediateVerdict(VerdictCode::Drop),
+    ]
+}
+
+fn ct_status_dnat_check(require_dnat: bool) -> Vec<NftExpr> {
+    vec![
+        NftExpr::CtLoad {
+            key: CtLoadKey::Status,
+            dreg: NFT_REG_1,
+        },
+        NftExpr::BitwiseMaskXor {
+            sreg: NFT_REG_1,
+            dreg: NFT_REG_1,
+            len: 4,
+            mask: IPS_DST_NAT.to_ne_bytes().to_vec(),
+            xor: 0u32.to_ne_bytes().to_vec(),
+        },
+        NftExpr::Cmp {
+            sreg: NFT_REG_1,
+            op: if require_dnat { CmpOp::Neq } else { CmpOp::Eq },
+            data: 0u32.to_ne_bytes().to_vec(),
+        },
+    ]
+}
+
+fn resolve_ipv6_prefixes_from_iface(
+    iface_name: &str,
+    ir: &PolicyIr,
+    env: &NftCompileEnv,
+) -> Vec<[u8; 8]> {
+    let mut prefixes: BTreeSet<[u8; 8]> = BTreeSet::new();
+    let mut push_v6 = |v6: Ipv6Addr| {
+        if v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_multicast()
+            || v6.is_unicast_link_local()
+        {
+            return;
+        }
+        let octs = v6.octets();
+        let mut p = [0u8; 8];
+        p.copy_from_slice(&octs[..8]);
+        prefixes.insert(p);
+    };
+    if let Some(iface) = ir.network.by_name.get(iface_name) {
+        for n in &iface.node_addresses {
+            if let IpNet::V6(v6) = n {
+                push_v6(v6.addr());
+            }
+        }
+        for v in &iface.floating_vips {
+            if let IpNet::V6(v6) = v.address {
+                push_v6(v6.addr());
+            }
+        }
+    }
+    if let Some(dyn_ips) = env.dynamic_iface_ips.get(iface_name) {
+        for ip in dyn_ips {
+            if let IpAddr::V6(v6) = ip {
+                push_v6(*v6);
+            }
+        }
+    }
+    prefixes.into_iter().collect()
+}
+
+fn input_iface_meta_key(ifname: &str, ir: &PolicyIr) -> MetaKey {
+    if ir
+        .network
+        .by_name
+        .get(ifname)
+        .is_some_and(|i| i.master_vrf.is_some())
+    {
+        MetaKey::SdifName
+    } else {
+        MetaKey::IifName
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_synproxy_notrack_rules(
+    rule: &CompiledRule,
+    ir: &PolicyIr,
+    env: &NftCompileEnv,
+    ifaces_by_zone: &BTreeMap<String, Vec<String>>,
+    sets: &mut Vec<NftSetSpec>,
+    set_counter: &mut u32,
+    out_rules: &mut Vec<NftRuleSpec>,
+) -> Result<(), NetlinkError> {
+    let iifs = collect_rule_ifaces(
+        &rule.ingress_zone,
+        rule.ingress_interface.as_deref(),
+        ifaces_by_zone,
+    );
+    if iifs.is_empty() {
+        return Ok(());
+    }
+    let prefix_variants: Vec<Option<[u8; 8]>> = if let Some(p_iface) = &rule.prefix_from_interface
+        && rule.family == AddressFamily::Ipv6
+    {
+        let resolved = resolve_ipv6_prefixes_from_iface(p_iface, ir, env);
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        resolved.into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let src_exprs = build_endpoint_exprs(&rule.source, rule.family, true, ir, sets, set_counter)?;
+    let dst_exprs =
+        build_endpoint_exprs(&rule.destination, rule.family, false, ir, sets, set_counter)?;
+    let dst_port_exprs =
+        build_ports_exprs(&rule.destination_ports, 2, "sp_dports", sets, set_counter);
+    let src_port_exprs = build_ports_exprs(&rule.src_ports, 0, "sp_sports", sets, set_counter);
+    let nfproto = match rule.family {
+        AddressFamily::Ipv4 => NFPROTO_IPV4,
+        AddressFamily::Ipv6 => NFPROTO_IPV6,
+    };
+
+    for iname in &iifs {
+        for &prefix8 in &prefix_variants {
+            let mut exprs = meta_eq_str(MetaKey::IifName, iname);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
+            exprs.extend(src_exprs.clone());
+            exprs.extend(dst_exprs.clone());
+            if let Some(p8) = prefix8 {
+                exprs.extend(payload_eq(PayloadBase::Network, 24, &p8));
+            }
+            if let Some(suffix) = rule.destination_ipv6_suffix
+                && rule.family == AddressFamily::Ipv6
+            {
+                exprs.extend(payload_eq(
+                    PayloadBase::Network,
+                    32,
+                    &suffix.octets()[8..16],
+                ));
+            }
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_TCP));
+            exprs.extend(src_port_exprs.clone());
+            exprs.extend(dst_port_exprs.clone());
+            // Только чистый TCP SYN (FIN=0x01, SYN=0x02, RST=0x04, ACK=0x10 -> mask 0x17 == 0x02)
+            exprs.extend([
+                NftExpr::PayloadLoad {
+                    base: PayloadBase::Transport,
+                    offset: 13,
+                    len: 1,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::BitwiseMaskXor {
+                    sreg: NFT_REG_1,
+                    dreg: NFT_REG_1,
+                    len: 1,
+                    mask: vec![0x17],
+                    xor: vec![0x00],
+                },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Eq,
+                    data: vec![0x02],
+                },
+                NftExpr::Notrack,
+            ]);
+            out_rules.push(NftRuleSpec {
+                chain: "raw_prerouting".to_owned(),
+                comment: format!("raw-synproxy-notrack-{}", rule.id),
+                exprs,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_synproxy_filter_rules(
+    rule: &CompiledRule,
+    target_chain: &str,
+    ir: &PolicyIr,
+    env: &NftCompileEnv,
+    ifaces_by_zone: &BTreeMap<String, Vec<String>>,
+    sets: &mut Vec<NftSetSpec>,
+    set_counter: &mut u32,
+    out_rules: &mut Vec<NftRuleSpec>,
+) -> Result<(), NetlinkError> {
+    let iifs = collect_rule_ifaces(
+        &rule.ingress_zone,
+        rule.ingress_interface.as_deref(),
+        ifaces_by_zone,
+    );
+    if iifs.is_empty() {
+        return Ok(());
+    }
+    let oifs: Vec<Option<String>> = if rule.chain == RuleChain::Input {
+        vec![None]
+    } else {
+        let list = collect_rule_ifaces(
+            &rule.egress_zone,
+            rule.egress_interface.as_deref(),
+            ifaces_by_zone,
+        );
+        if list.is_empty() {
+            return Ok(());
+        }
+        list.into_iter().map(Some).collect()
+    };
+    let prefix_variants: Vec<Option<[u8; 8]>> = if let Some(p_iface) = &rule.prefix_from_interface
+        && rule.family == AddressFamily::Ipv6
+    {
+        let resolved = resolve_ipv6_prefixes_from_iface(p_iface, ir, env);
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        resolved.into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let src_exprs = build_endpoint_exprs(&rule.source, rule.family, true, ir, sets, set_counter)?;
+    let dst_exprs =
+        build_endpoint_exprs(&rule.destination, rule.family, false, ir, sets, set_counter)?;
+    let dst_port_exprs =
+        build_ports_exprs(&rule.destination_ports, 2, "spf_dports", sets, set_counter);
+    let src_port_exprs = build_ports_exprs(&rule.src_ports, 0, "spf_sports", sets, set_counter);
+    let nfproto = match rule.family {
+        AddressFamily::Ipv4 => NFPROTO_IPV4,
+        AddressFamily::Ipv6 => NFPROTO_IPV6,
+    };
+
+    for iname in &iifs {
+        let in_meta = if rule.chain == RuleChain::Input {
+            input_iface_meta_key(iname, ir)
+        } else {
+            MetaKey::IifName
+        };
+        for oif in &oifs {
+            let eff_mtu = compute_effective_mtu(Some(iname.as_str()), oif.as_deref(), ir);
+            let mss = match rule.family {
+                AddressFamily::Ipv4 => eff_mtu.saturating_sub(40).max(536),
+                AddressFamily::Ipv6 => eff_mtu.saturating_sub(60).max(1220),
+            };
+            for &prefix8 in &prefix_variants {
+                let mut exprs = meta_eq_str(in_meta, iname);
+                if let Some(oname) = oif {
+                    exprs.extend(meta_eq_str(MetaKey::OifName, oname));
+                }
+                exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
+                exprs.extend(src_exprs.clone());
+                exprs.extend(dst_exprs.clone());
+                if let Some(p8) = prefix8 {
+                    exprs.extend(payload_eq(PayloadBase::Network, 24, &p8));
+                }
+                if let Some(suffix) = rule.destination_ipv6_suffix
+                    && rule.family == AddressFamily::Ipv6
+                {
+                    exprs.extend(payload_eq(
+                        PayloadBase::Network,
+                        32,
+                        &suffix.octets()[8..16],
+                    ));
+                }
+                exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_TCP));
+                exprs.extend(src_port_exprs.clone());
+                exprs.extend(dst_port_exprs.clone());
+                // `ct state invalid,untracked` СТРОГО ДО ct state invalid drop!
+                exprs.extend([
+                    NftExpr::CtLoad {
+                        key: CtLoadKey::State,
+                        dreg: NFT_REG_1,
+                    },
+                    NftExpr::BitwiseMaskXor {
+                        sreg: NFT_REG_1,
+                        dreg: NFT_REG_1,
+                        len: 4,
+                        mask: (NFT_CT_STATE_INVALID | NFT_CT_STATE_UNTRACKED)
+                            .to_ne_bytes()
+                            .to_vec(),
+                        xor: 0u32.to_ne_bytes().to_vec(),
+                    },
+                    NftExpr::Cmp {
+                        sreg: NFT_REG_1,
+                        op: CmpOp::Neq,
+                        data: 0u32.to_ne_bytes().to_vec(),
+                    },
+                    NftExpr::Synproxy { mss, wscale: 7 },
+                    NftExpr::Counter,
+                ]);
+                out_rules.push(NftRuleSpec {
+                    chain: target_chain.to_owned(),
+                    comment: format!("synproxy-{}", rule.id),
+                    exprs,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_policy_rule(
     rule: &CompiledRule,
     target_chain: &str,
     ir: &PolicyIr,
+    env: &NftCompileEnv,
     ifaces_by_zone: &BTreeMap<String, Vec<String>>,
     sets: &mut Vec<NftSetSpec>,
     set_counter: &mut u32,
@@ -981,103 +2191,281 @@ fn compile_policy_rule(
         list.into_iter().map(Some).collect()
     };
 
-    let src_exprs = build_endpoint_exprs(&rule.source, rule.family, true, ir, sets, set_counter)?;
-    let dst_exprs = if rule.nat_mode == NatMode::Dnat
-        && let Some(dnat_id) = &rule.dnat_ref
-        && let Some(dnat) = ir.dnat_rules.get(dnat_id)
+    // Fail-closed разрешение динамического IPv6 /64 префикса интерфейса (`prefix_from_interface`)
+    let prefix_variants: Vec<Option<[u8; 8]>> = if let Some(p_iface) = &rule.prefix_from_interface
+        && rule.family == AddressFamily::Ipv6
     {
-        let mut e = Vec::new();
-        // После nat_prerouting dst IP уже переписан на dnat.translate_to!
-        match dnat.translate_to {
-            IpAddr::V4(v4) => e.extend(payload_eq(PayloadBase::Network, 16, &v4.octets())),
-            IpAddr::V6(v6) => e.extend(payload_eq(PayloadBase::Network, 24, &v6.octets())),
+        let resolved = resolve_ipv6_prefixes_from_iface(p_iface, ir, env);
+        if resolved.is_empty() {
+            return Ok(());
         }
-        e
+        resolved.into_iter().map(Some).collect()
     } else {
-        build_endpoint_exprs(&rule.destination, rule.family, false, ir, sets, set_counter)?
+        vec![None]
     };
 
-    let port_exprs = build_ports_exprs(&rule.destination_ports, sets, set_counter);
+    let src_exprs = build_endpoint_exprs(&rule.source, rule.family, true, ir, sets, set_counter)?;
+    let dnat_target = if rule.nat_mode == NatMode::Dnat
+        && let Some(dnat_id) = &rule.dnat_ref
+    {
+        ir.dnat_rules.get(dnat_id)
+    } else {
+        None
+    };
+    let nat11_target = if rule.nat_mode == NatMode::Dnat
+        && dnat_target.is_none()
+        && let Some(dnat_id) = &rule.dnat_ref
+    {
+        ir.one_to_one_nat.iter().find(|b| b.id == *dnat_id)
+    } else {
+        None
+    };
+
+    let mut dst_exprs = Vec::new();
+    if let Some(dnat) = dnat_target {
+        // После nat_prerouting dst IP уже переписан на dnat.translate_to!
+        match dnat.translate_to {
+            IpAddr::V4(v4) => dst_exprs.extend(payload_eq(PayloadBase::Network, 16, &v4.octets())),
+            IpAddr::V6(v6) => dst_exprs.extend(payload_eq(PayloadBase::Network, 24, &v6.octets())),
+        }
+        // Не игнорируем дополнительный предикат rule.destination, если он задан!
+        if rule.destination != EndpointMatch::Any {
+            dst_exprs.extend(build_endpoint_exprs(
+                &rule.destination,
+                rule.family,
+                false,
+                ir,
+                sets,
+                set_counter,
+            )?);
+        }
+    } else if let Some(nat11) = nat11_target {
+        match nat11.internal_ip {
+            IpAddr::V4(v4) => dst_exprs.extend(payload_eq(PayloadBase::Network, 16, &v4.octets())),
+            IpAddr::V6(v6) => dst_exprs.extend(payload_eq(PayloadBase::Network, 24, &v6.octets())),
+        }
+        if rule.destination != EndpointMatch::Any {
+            dst_exprs.extend(build_endpoint_exprs(
+                &rule.destination,
+                rule.family,
+                false,
+                ir,
+                sets,
+                set_counter,
+            )?);
+        }
+    } else {
+        dst_exprs.extend(build_endpoint_exprs(
+            &rule.destination,
+            rule.family,
+            false,
+            ir,
+            sets,
+            set_counter,
+        )?);
+    }
+
+    let dst_port_exprs = if rule.destination_ports.is_empty() {
+        Vec::new()
+    } else {
+        build_ports_exprs(&rule.destination_ports, 2, "dports", sets, set_counter)
+    };
+    let src_port_exprs = build_ports_exprs(&rule.src_ports, 0, "sports", sets, set_counter);
+    let syn_limit_expr = rule.per_src_syn_rate.as_deref().and_then(parse_rate_limit);
+
+    // Если задано несколько icmp_types — генерируем по варианту на каждый тип (или один без типа).
+    let icmp_variants: Vec<Option<u8>> = if rule.icmp_types.is_empty() {
+        vec![None]
+    } else {
+        rule.icmp_types.iter().copied().map(Some).collect()
+    };
 
     for iif in &iifs {
         for oif in &oifs {
-            let mut exprs = Vec::new();
-            if let Some(iname) = iif {
-                exprs.extend(meta_eq_str(MetaKey::IifName, iname));
-            }
-            if let Some(oname) = oif {
-                exprs.extend(meta_eq_str(MetaKey::OifName, oname));
-            }
-            let nfproto = match rule.family {
-                AddressFamily::Ipv4 => NFPROTO_IPV4,
-                AddressFamily::Ipv6 => NFPROTO_IPV6,
-            };
-            exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
-            exprs.extend(src_exprs.clone());
-            exprs.extend(dst_exprs.clone());
+            for &prefix8 in &prefix_variants {
+                for &maybe_icmp_type in &icmp_variants {
+                    let mut base_exprs = Vec::new();
+                    if let Some(iname) = iif {
+                        let in_meta = if rule.chain == RuleChain::Input {
+                            input_iface_meta_key(iname, ir)
+                        } else {
+                            MetaKey::IifName
+                        };
+                        base_exprs.extend(meta_eq_str(in_meta, iname));
+                    }
+                    if let Some(oname) = oif {
+                        base_exprs.extend(meta_eq_str(MetaKey::OifName, oname));
+                    }
+                    let nfproto = match rule.family {
+                        AddressFamily::Ipv4 => NFPROTO_IPV4,
+                        AddressFamily::Ipv6 => NFPROTO_IPV6,
+                    };
+                    base_exprs.extend(meta_u8_eq(MetaKey::NfProto, nfproto));
+                    base_exprs.extend(src_exprs.clone());
+                    base_exprs.extend(dst_exprs.clone());
 
-            if let Some(proto) = rule.protocol {
-                exprs.extend(meta_u8_eq(MetaKey::L4Proto, l4_proto_to_iana(proto)));
-            }
-            exprs.extend(port_exprs.clone());
+                    // Динамический верхний /64 префикс интерфейса (`prefix_from_interface`: offset 24, len 8)
+                    if let Some(p8) = prefix8 {
+                        base_exprs.extend(payload_eq(PayloadBase::Network, 24, &p8));
+                    }
 
-            if rule.nat_mode == NatMode::Dnat {
-                exprs.push(NftExpr::CtLoad {
-                    key: CtLoadKey::Status,
-                    dreg: NFT_REG_1,
-                });
-                exprs.push(NftExpr::BitwiseMaskXor {
-                    sreg: NFT_REG_1,
-                    dreg: NFT_REG_1,
-                    len: 4,
-                    mask: crate::uapi::IPS_DST_NAT.to_ne_bytes().to_vec(),
-                    xor: 0u32.to_ne_bytes().to_vec(),
-                });
-                exprs.push(NftExpr::Cmp {
-                    sreg: NFT_REG_1,
-                    op: CmpOp::Neq,
-                    data: 0u32.to_ne_bytes().to_vec(),
-                });
-            }
+                    // Поддержка динамического IPv6 суффикса (нижние 64 бита IPv6 dst: offset 32, len 8)
+                    if let Some(suffix) = rule.destination_ipv6_suffix
+                        && rule.family == AddressFamily::Ipv6
+                    {
+                        let octs = suffix.octets();
+                        base_exprs.extend(payload_eq(PayloadBase::Network, 32, &octs[8..16]));
+                    }
 
-            if rule.synproxy_enabled {
-                exprs.push(NftExpr::Synproxy {
-                    mss: 1460,
-                    wscale: 7,
-                });
-            }
+                    if let Some(proto) = rule.protocol {
+                        base_exprs.extend(meta_u8_eq(MetaKey::L4Proto, l4_proto_to_iana(proto)));
+                    } else if let Some(dnat) = dnat_target {
+                        base_exprs.extend(meta_u8_eq(
+                            MetaKey::L4Proto,
+                            l4_proto_to_iana(dnat.protocol),
+                        ));
+                    }
 
-            if rule.action == RuleAction::Allow {
-                // Навешиваем 128-бит CtRuleLabel (rule_uid || rule_gen)
-                exprs.push(NftExpr::ImmediateData {
-                    dreg: NFT_REG_1,
-                    data: rule.ct_label.to_be_bytes().to_vec(),
-                });
-                exprs.push(NftExpr::CtSetLabel { sreg: NFT_REG_1 });
-            }
+                    base_exprs.extend(src_port_exprs.clone());
+                    if let Some(dnat) = dnat_target {
+                        // Жёсткая проверка dnat.translate_port на L4 dport И доп. rule.destination_ports (если заданы)
+                        base_exprs.extend(payload_eq(
+                            PayloadBase::Transport,
+                            2,
+                            &dnat.translate_port.to_be_bytes(),
+                        ));
+                        base_exprs.extend(dst_port_exprs.clone());
+                    } else {
+                        base_exprs.extend(dst_port_exprs.clone());
+                    }
 
-            exprs.push(NftExpr::Counter);
-            if rule.log_enabled {
-                exprs.push(NftExpr::Log {
-                    group: 10,
-                    prefix: format!("fw:{} ", rule.id),
-                });
-            }
-            let verdict = match rule.action {
-                RuleAction::Allow => VerdictCode::Accept,
-                RuleAction::Deny | RuleAction::Drop | RuleAction::Reject => VerdictCode::Drop,
-            };
-            exprs.push(NftExpr::ImmediateVerdict(verdict));
+                    if let Some(itype) = maybe_icmp_type {
+                        base_exprs.extend(payload_eq(PayloadBase::Transport, 0, &[itype]));
+                    }
 
-            out_rules.push(NftRuleSpec {
-                chain: target_chain.to_owned(),
-                comment: format!("rule:{}", rule.id),
-                exprs,
-            });
+                    // В FORWARD жёстко разделяем NatMode::Dnat (ct status & IPS_DST_NAT != 0)
+                    // и NatMode::Routed (ct status & IPS_DST_NAT == 0)!
+                    if rule.chain == RuleChain::Forward {
+                        match rule.nat_mode {
+                            NatMode::Dnat => base_exprs.extend(ct_status_dnat_check(true)),
+                            NatMode::Routed => base_exprs.extend(ct_status_dnat_check(false)),
+                        }
+                    }
+
+                    // Для Allow-правила с per_src_syn_rate сначала эмитим правило `limit rate over ... drop`,
+                    // чтобы превышение лимита немедленно отбрасывалось, а не проваливалось в нижние правила!
+                    if rule.action == RuleAction::Allow
+                        && let Some(NftExpr::Limit {
+                            rate,
+                            unit_secs,
+                            burst,
+                            ..
+                        }) = syn_limit_expr
+                    {
+                        let mut drop_exprs = base_exprs.clone();
+                        drop_exprs.push(NftExpr::Limit {
+                            rate,
+                            unit_secs,
+                            burst,
+                            invert: true,
+                        });
+                        drop_exprs.push(NftExpr::Counter);
+                        drop_exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+                        out_rules.push(NftRuleSpec {
+                            chain: target_chain.to_owned(),
+                            comment: format!("rule:{}:ratelimit-drop", rule.id),
+                            exprs: drop_exprs,
+                        });
+                    }
+
+                    let mut exprs = base_exprs;
+                    if rule.action != RuleAction::Allow
+                        && let Some(lim) = &syn_limit_expr
+                    {
+                        exprs.push(lim.clone());
+                    }
+
+                    if rule.action == RuleAction::Allow {
+                        // Навешиваем 128-бит CtRuleLabel (rule_uid || rule_gen)
+                        exprs.push(NftExpr::ImmediateData {
+                            dreg: NFT_REG_1,
+                            data: rule.ct_label.to_be_bytes().to_vec(),
+                        });
+                        exprs.push(NftExpr::CtSetLabel { sreg: NFT_REG_1 });
+                    }
+
+                    exprs.push(NftExpr::Counter);
+                    if rule.log_enabled {
+                        exprs.push(NftExpr::Log {
+                            group: 10,
+                            prefix: format!("fw:{} ", rule.id),
+                        });
+                    }
+
+                    match rule.action {
+                        RuleAction::Allow => {
+                            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+                        }
+                        RuleAction::Deny | RuleAction::Drop => {
+                            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+                        }
+                        RuleAction::Reject => {
+                            let (reject_type, icmp_code) = if rule.protocol == Some(L4Proto::Tcp) {
+                                (NFT_REJECT_TCP_RST, 0)
+                            } else {
+                                (NFT_REJECT_ICMPX_UNREACH, NFT_REJECT_ICMPX_ADMIN_PROHIBITED)
+                            };
+                            exprs.push(NftExpr::Reject {
+                                reject_type,
+                                icmp_code,
+                            });
+                        }
+                    }
+
+                    out_rules.push(NftRuleSpec {
+                        chain: target_chain.to_owned(),
+                        comment: format!("rule:{}", rule.id),
+                        exprs,
+                    });
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+fn compute_effective_mtu(iif: Option<&str>, oif: Option<&str>, ir: &PolicyIr) -> u16 {
+    let m_in = iif.and_then(|n| ir.network.by_name.get(n)).map(|i| i.mtu);
+    let m_out = oif.and_then(|n| ir.network.by_name.get(n)).map(|i| i.mtu);
+    match (m_in, m_out) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => 1500,
+    }
+}
+
+/// Разбирает строку лимита вида `"50/second"`, `"100/s"`, `"600/minute"` в `NftExpr::Limit`.
+fn parse_rate_limit(spec: &str) -> Option<NftExpr> {
+    let (num_str, unit_str) = spec.trim().split_once('/')?;
+    let rate: u64 = num_str.trim().parse().ok()?;
+    if rate == 0 {
+        return None;
+    }
+    let unit_secs = match unit_str.trim().to_ascii_lowercase().as_str() {
+        "s" | "sec" | "second" | "seconds" => 1,
+        "m" | "min" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hour" | "hours" => 3600,
+        _ => return None,
+    };
+    let burst = u32::try_from(rate.clamp(5, 1024)).unwrap_or(5);
+    Some(NftExpr::Limit {
+        rate,
+        unit_secs,
+        burst,
+        invert: false,
+    })
 }
 
 fn emit_management_input_rules(
@@ -1100,47 +2488,72 @@ fn emit_management_input_rules(
         }
     }
 
-    let mut web_ports: BTreeSet<u16> = env.dual_bind_web_ports.iter().copied().collect();
+    // 1. Web Portal — строго по `web_portal.allowed_cidrs` (и 0 правил, если web_portal выключен или CIDRs пусты)
     if ir.management_auth.web_portal.enabled {
+        let mut web_ports: BTreeSet<u16> = env.dual_bind_web_ports.iter().copied().collect();
         web_ports.insert(ir.management_auth.web_portal.port);
-    }
-
-    let mut ssh_ports: BTreeSet<u16> = env.dual_bind_ssh_ports.iter().copied().collect();
-    if ir.management_auth.ssh.mode != SshMode::Disabled {
-        ssh_ports.insert(ir.management_auth.ssh.port);
-    }
-
-    let mut all_ports: BTreeSet<u16> = web_ports;
-    all_ports.extend(ssh_ports);
-
-    for ifname in allowed_ifaces {
-        for port in &all_ports {
-            for cidr in &ir.management_auth.web_portal.allowed_cidrs {
-                let mut exprs = Vec::new();
-                // В `vrf-mgmt` ядро доставляет ingress-пакет в LOCAL_IN с `iifname == "vrf-mgmt"` или slave.
-                exprs.extend(meta_eq_str(MetaKey::IifName, &ifname));
-                match cidr {
-                    IpNet::V4(v4) => {
-                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
-                        exprs.extend(match_ip_net_v4(12, *v4));
-                    }
-                    IpNet::V6(v6) => {
-                        exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
-                        exprs.extend(match_ip_net_v6(8, *v6));
-                    }
+        for ifname in &allowed_ifaces {
+            for port in &web_ports {
+                for cidr in &ir.management_auth.web_portal.allowed_cidrs {
+                    emit_mgmt_port_rule(
+                        ifname,
+                        *cidr,
+                        *port,
+                        &format!("mgmt-web-{ifname}-{port}"),
+                        rules,
+                    );
                 }
-                exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_TCP));
-                exprs.extend(payload_eq(PayloadBase::Transport, 2, &port.to_be_bytes()));
-                exprs.push(NftExpr::Counter);
-                exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
-                rules.push(NftRuleSpec {
-                    chain: "filter_input".to_owned(),
-                    comment: format!("mgmt-{ifname}-{port}"),
-                    exprs,
-                });
             }
         }
     }
+
+    // 2. OpenSSH — строго по `ssh.allowed_cidrs` (0 правил при `SshMode::Disabled` или пустых `ssh.allowed_cidrs`)
+    if ir.management_auth.ssh.mode != SshMode::Disabled {
+        let mut ssh_ports: BTreeSet<u16> = env.dual_bind_ssh_ports.iter().copied().collect();
+        ssh_ports.insert(ir.management_auth.ssh.port);
+        for ifname in &allowed_ifaces {
+            for port in &ssh_ports {
+                for cidr in &ir.management_auth.ssh.allowed_cidrs {
+                    emit_mgmt_port_rule(
+                        ifname,
+                        *cidr,
+                        *port,
+                        &format!("mgmt-ssh-{ifname}-{port}"),
+                        rules,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn emit_mgmt_port_rule(
+    ifname: &str,
+    cidr: IpNet,
+    port: u16,
+    comment: &str,
+    rules: &mut Vec<NftRuleSpec>,
+) {
+    let mut exprs = meta_eq_str(MetaKey::IifName, ifname);
+    match cidr {
+        IpNet::V4(v4) => {
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+            exprs.extend(match_ip_net_v4(12, v4));
+        }
+        IpNet::V6(v6) => {
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+            exprs.extend(match_ip_net_v6(8, v6));
+        }
+    }
+    exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_TCP));
+    exprs.extend(payload_eq(PayloadBase::Transport, 2, &port.to_be_bytes()));
+    exprs.push(NftExpr::Counter);
+    exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+    rules.push(NftRuleSpec {
+        chain: "filter_input".to_owned(),
+        comment: comment.to_owned(),
+        exprs,
+    });
 }
 
 fn build_endpoint_exprs(
@@ -1225,6 +2638,8 @@ fn build_endpoint_exprs(
 
 fn build_ports_exprs(
     ports: &[PortRange],
+    transport_offset: u32,
+    set_hint: &str,
     sets: &mut Vec<NftSetSpec>,
     set_counter: &mut u32,
 ) -> Vec<NftExpr> {
@@ -1232,9 +2647,13 @@ fn build_ports_exprs(
         return Vec::new();
     }
     if ports.len() == 1 && ports[0].start == ports[0].end {
-        return payload_eq(PayloadBase::Transport, 2, &ports[0].start.to_be_bytes());
+        return payload_eq(
+            PayloadBase::Transport,
+            transport_offset,
+            &ports[0].start.to_be_bytes(),
+        );
     }
-    let set_name = next_set_name(set_counter, "ports");
+    let set_name = next_set_name(set_counter, set_hint);
     let elements = build_port_interval_elements(ports);
     sets.push(NftSetSpec {
         name: set_name.clone(),
@@ -1246,7 +2665,7 @@ fn build_ports_exprs(
     vec![
         NftExpr::PayloadLoad {
             base: PayloadBase::Transport,
-            offset: 2,
+            offset: transport_offset,
             len: 2,
             dreg: NFT_REG_1,
         },
@@ -1496,6 +2915,15 @@ fn build_v4_interval_and_range_elements(
         .collect();
     merge_ranges(&mut ranges);
     let mut elems = Vec::new();
+    // По контракту Linux `nft_set_rbtree`/`pipapo`: если первый интервал начинается > 0, нужен замыкающий 0-элемент с INTERVAL_END!
+    if let Some(&(first_start, _)) = ranges.first()
+        && first_start > 0
+    {
+        elems.push(SetElemSpec {
+            key: vec![0u8; 4],
+            is_interval_end: true,
+        });
+    }
     for (start, end) in ranges {
         elems.push(SetElemSpec {
             key: Ipv4Addr::from(start).octets().to_vec(),
@@ -1530,6 +2958,14 @@ fn build_v6_interval_and_range_elements(
         .collect();
     merge_ranges(&mut ranges);
     let mut elems = Vec::new();
+    if let Some(&(first_start, _)) = ranges.first()
+        && first_start > 0
+    {
+        elems.push(SetElemSpec {
+            key: vec![0u8; 16],
+            is_interval_end: true,
+        });
+    }
     for (start, end) in ranges {
         elems.push(SetElemSpec {
             key: Ipv6Addr::from(start).octets().to_vec(),
@@ -1549,6 +2985,14 @@ fn build_port_interval_elements(ports: &[PortRange]) -> Vec<SetElemSpec> {
     let mut ranges: Vec<(u16, u16)> = ports.iter().map(|p| (p.start, p.end)).collect();
     merge_ranges(&mut ranges);
     let mut elems = Vec::new();
+    if let Some(&(first_start, _)) = ranges.first()
+        && first_start > 0
+    {
+        elems.push(SetElemSpec {
+            key: vec![0u8; 2],
+            is_interval_end: true,
+        });
+    }
     for (start, end) in ranges {
         elems.push(SetElemSpec {
             key: start.to_be_bytes().to_vec(),

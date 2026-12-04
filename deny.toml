@@ -1,4 +1,7 @@
-# Политика зависимостей и лицензий (Apache-2.0, запрет GPL/C-библиотек вроде libnftables/libnftnl)
+# Политика зависимостей и лицензий:
+# - собственный код workspace: AGPL-3.0-only (+ опциональная коммерческая лицензия);
+# - сторонние зависимости: строго пермиссивные (запрет сторонних GPL/AGPL/LGPL и C-библиотек вроде
+#   libnftables/libnftnl/SQLite/libpcap/OpenSSL), чтобы сохранять 100% право на коммерческое перелицензирование.
 
 [advisories]
 version = 2
@@ -17,12 +20,27 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
-    "OpenSSL",
     "CC0-1.0",
     "Apache-2.0 WITH LLVM-exception",
 ]
 confidence-threshold = 0.8
-exceptions = []
+# Разрешаем AGPL-3.0-only ИСКЛЮЧИТЕЛЬНО для собственных first-party крейтов workspace,
+# чтобы ни один сторонний copyleft-крейт не попал в граф зависимостей.
+exceptions = [
+    { crate = "packet-core", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-crypto", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-config", allow = ["AGPL-3.0-only"] },
+    { crate = "policy-ir", allow = ["AGPL-3.0-only"] },
+    { crate = "policy-core", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-netlink", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-privileged", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-agent", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-telemetry", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-diag", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-api", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-update", allow = ["AGPL-3.0-only"] },
+    { crate = "firewall-cli", allow = ["AGPL-3.0-only"] },
+]
 
 [bans]
 multiple-versions = "warn"
@@ -31,6 +49,10 @@ allow-wildcard-paths = true
 deny = [
     { name = "nftnl" },
     { name = "nftnl-sys" },
+    { name = "rusqlite" },
+    { name = "libsqlite3-sys" },
+    { name = "pcap" },
+    { name = "openssl-sys" },
 ]
 
 [sources]

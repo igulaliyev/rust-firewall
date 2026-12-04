@@ -1,4 +1,6 @@
 //! Безопасный диспетчер `SSH_ORIGINAL_COMMAND` для `_fwcli` без вызова `/bin/sh`.
+//! Блокирует любые shell-метасимволы, переопределение сокетов (`--broker-sock`/`--agent-sock`),
+//! обход каталогов (`..`) и неподдерживаемые подкоманды.
 
 use std::fmt;
 
@@ -8,7 +10,26 @@ const FORBIDDEN_METACHARS: &[char] = &[
 ];
 
 const ALLOWED_SUBCOMMANDS: &[&str] = &[
-    "status", "validate", "diff", "simulate", "confirm", "rollback", "revoke",
+    "status",
+    "validate",
+    "diff",
+    "simulate",
+    "confirm",
+    "rollback",
+    "revoke",
+    "crypto-shred",
+];
+
+/// Флаги, переопределение которых строго запрещено через SSH ForceCommand.
+const FORBIDDEN_SSH_FLAGS: &[&str] = &[
+    "--ssh-dispatch",
+    "--direct-broker",
+    "--broker-sock",
+    "--agent-sock",
+    "--state-dir",
+    "--esp-loader-dir",
+    "--luks2-header",
+    "-f",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,6 +38,7 @@ pub enum SshDispatchError {
     ForbiddenMetacharacter(char),
     UnmatchedQuote,
     SubcommandNotAllowed(String),
+    ForbiddenArgument(String),
     TooManyArguments,
 }
 
@@ -34,6 +56,9 @@ impl fmt::Display for SshDispatchError {
                     "подкоманда '{cmd}' не входит в белый список SSH ForceCommand"
                 )
             }
+            Self::ForbiddenArgument(arg) => {
+                write!(f, "запрещённый аргумент SSH ForceCommand: '{arg}'")
+            }
             Self::TooManyArguments => write!(f, "превышен лимит аргументов (32)"),
         }
     }
@@ -43,7 +68,10 @@ impl std::error::Error for SshDispatchError {}
 
 /// Разбирает `SSH_ORIGINAL_COMMAND` в массив `argv` без участия `/bin/sh`.
 pub fn parse_ssh_dispatch_args(raw: &str) -> Result<Vec<String>, SshDispatchError> {
-    if let Some(bad) = raw.chars().find(|c| FORBIDDEN_METACHARS.contains(c)) {
+    if let Some(bad) = raw
+        .chars()
+        .find(|c| FORBIDDEN_METACHARS.contains(c) || c.is_control())
+    {
         return Err(SshDispatchError::ForbiddenMetacharacter(bad));
     }
 
@@ -103,10 +131,19 @@ pub fn parse_ssh_dispatch_args(raw: &str) -> Result<Vec<String>, SshDispatchErro
         return Err(SshDispatchError::TooManyArguments);
     }
 
-    // При передаче `"firewall-cli status ..."` допускаем ведущий префикс бинаря, но лучше строгий whitelist.
     let subcmd = &args[0];
     if !ALLOWED_SUBCOMMANDS.contains(&subcmd.as_str()) {
         return Err(SshDispatchError::SubcommandNotAllowed(subcmd.clone()));
+    }
+
+    for arg in &args[1..] {
+        if arg.contains("..") {
+            return Err(SshDispatchError::ForbiddenArgument(arg.clone()));
+        }
+        let flag_name = arg.split('=').next().unwrap_or(arg.as_str());
+        if FORBIDDEN_SSH_FLAGS.contains(&flag_name) {
+            return Err(SshDispatchError::ForbiddenArgument(arg.clone()));
+        }
     }
 
     Ok(args)

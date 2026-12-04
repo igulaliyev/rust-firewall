@@ -24,6 +24,7 @@ body {
   background: var(--surface);
 }
 .topbar h1 { margin: 0; font-size: 1.1rem; }
+.topbar-actions { display: flex; align-items: center; gap: 10px; }
 .banner {
   background: var(--warn);
   color: #111;
@@ -44,7 +45,7 @@ body {
 }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
 label { display: block; margin-bottom: 10px; font-size: 0.9rem; color: var(--muted); }
-input {
+input, textarea {
   width: 100%;
   margin-top: 4px;
   padding: 8px 10px;
@@ -52,7 +53,9 @@ input {
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
+  font-family: inherit;
 }
+textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
 button {
   cursor: pointer;
   border: none;

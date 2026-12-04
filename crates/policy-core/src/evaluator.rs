@@ -1,4 +1,5 @@
-//! Независимый эталонный интерпретатор полного тракта пакета (`raw -> nat -> fib -> filter -> postrouting`).
+//! Независимый эталонный интерпретатор полного тракта пакета (`raw -> nat -> fib -> filter -> postrouting`),
+//! строго синхронизированный с компилятором `firewall-netlink::nft_compiler`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -10,9 +11,9 @@ use firewall_config::{
 use ipnet::IpNet;
 use packet_core::{
     PROTO_ICMP, PROTO_ICMPV6, PROTO_SCTP, PROTO_TCP, PROTO_UDP, SimulatedConnState,
-    SimulatedPacket, clamp_tcp_mss, is_v6_loopback_or_v4_mapped,
+    SimulatedPacket, clamp_tcp_mss,
 };
-use policy_ir::{CompiledNetwork, CtRuleLabel, PolicyIr};
+use policy_ir::{CompiledNetwork, CompiledRule, CtRuleLabel, PolicyIr};
 use serde::{Deserialize, Serialize};
 
 /// Динамический контекст среды исполнения, передаваемый симулятору / оракулу.
@@ -29,6 +30,29 @@ pub struct RuntimeEvaluationEnv {
     /// Дополнительные временные порты управления (`Dual-Bind Commit-Confirm`).
     pub dual_bind_web_ports: Vec<u16>,
     pub dual_bind_ssh_ports: Vec<u16>,
+    /// Текущее время Unix (сек) для проверки `expires_at_unix` в `RevocationOverlayV1`.
+    pub now_unix: Option<u64>,
+}
+
+impl RuntimeEvaluationEnv {
+    fn is_ip_edl_blocked(&self, ip: IpAddr) -> bool {
+        if ip_in_nets(ip, &self.emergency_edl_deny) {
+            return true;
+        }
+        self.revocation_overlay.revoked_cidrs.iter().any(|entry| {
+            let not_expired = match (self.now_unix, entry.expires_at_unix) {
+                (Some(now), Some(exp)) => exp > now,
+                _ => true,
+            };
+            not_expired && entry.cidr.contains(&ip)
+        })
+    }
+
+    fn is_ct_label_revoked(&self, uid: u32, rgen: u32) -> bool {
+        self.revoked_ct_labels
+            .contains(&CtRuleLabel::new(uid, rgen))
+            || self.revocation_overlay.is_ct_label_revoked(uid, rgen)
+    }
 }
 
 /// Финальный вердикт эталонного интерпретатора.
@@ -49,6 +73,7 @@ pub enum DecisionStage {
     RoutingUnreachableOrBlackhole,
     FilterInputPrologue,
     FilterInputMgmtPortal,
+    FilterInputRuleMatch,
     FilterInputDefaultDrop,
     FilterForwardStage0Prologue,
     FilterForwardInvalid,
@@ -90,6 +115,18 @@ pub fn evaluate_packet(
     env: &RuntimeEvaluationEnv,
     pkt: &SimulatedPacket,
 ) -> EvaluationTrace {
+    // Локально сгенерированный трафик самого устройства сразу идёт по тракту OUTPUT (PATH-02),
+    // минуя raw_prerouting и filter_forward!
+    if pkt.ingress_iface == "self" {
+        if pkt.dst_ip.is_loopback() || is_local_gateway_ip(pkt.dst_ip, &ir.network) {
+            return evaluate_output(ir, env, pkt, &Some("lo".to_owned()));
+        }
+        let mgmt_vrf = resolve_mgmt_vrf_info(ir);
+        let in_vrf = pkt.vrf_name.as_deref() == mgmt_vrf.as_ref().map(|(n, _)| n.as_str());
+        let oif = resolve_route_interface(pkt.dst_ip, in_vrf, mgmt_vrf.as_ref(), &ir.network);
+        return evaluate_output(ir, env, pkt, &oif);
+    }
+
     let zones_by_name: BTreeMap<&str, &ZoneConfig> =
         ir.zones.iter().map(|z| (z.name.as_str(), z)).collect();
 
@@ -131,6 +168,7 @@ pub fn evaluate_packet(
     }
 
     let is_vrf_master = in_iface.is_some_and(|i| i.kind == firewall_config::InterfaceKind::VrfMgmt);
+    let is_vrf_member = is_vrf_master || in_iface.is_some_and(|i| i.master_vrf.is_some());
     if !is_vrf_master && pkt.src_ip == pkt.dst_ip {
         return drop_trace(
             DecisionStage::RawPreroutingAntiSpoof,
@@ -140,19 +178,32 @@ pub fn evaluate_packet(
         );
     }
 
-    // Аварийный @edl_deny и IP из RevocationOverlay проверяются СТРОГО ДО любых WAN bootstrap-исключений!
-    if ip_in_nets(pkt.src_ip, &env.emergency_edl_deny)
-        || env
-            .revocation_overlay
-            .revoked_cidrs
-            .iter()
-            .any(|c| c.cidr.contains(&pkt.src_ip))
-    {
+    if is_fake_pmtud(pkt) {
+        return drop_trace(
+            DecisionStage::RawPreroutingAntiSpoof,
+            pkt,
+            ingress_zone,
+            "Fake PMTUD drop в raw_prerouting",
+        );
+    }
+
+    // Аварийный @edl_deny и IP из RevocationOverlay проверяются по src И dst СТРОГО ДО check_wan_bogons!
+    if env.is_ip_edl_blocked(pkt.src_ip) || env.is_ip_edl_blocked(pkt.dst_ip) {
         return drop_trace(
             DecisionStage::RawPreroutingEdlOrRevoke,
             pkt,
             ingress_zone,
-            "источник заблокирован в @edl_deny / RevocationOverlay до check_wan_bogons",
+            "источник или назначение заблокированы в @edl_deny / RevocationOverlay до check_wan_bogons",
+        );
+    }
+
+    // Антиспуфинг локальных адресов шлюза вне lo (зеркало `fib saddr type == RTN_LOCAL`)
+    if !is_vrf_member && is_local_gateway_ip(pkt.src_ip, &ir.network) {
+        return drop_trace(
+            DecisionStage::RawPreroutingAntiSpoof,
+            pkt,
+            ingress_zone,
+            "антиспуфинг: src_ip является локальным адресом шлюза вне lo",
         );
     }
 
@@ -199,10 +250,12 @@ pub fn evaluate_packet(
         }
     }
 
-    // 4. Определение маршрута (INPUT vs FORWARD, изоляция vrf-mgmt table 250 vs main, routed_nat_pools blackhole)
-    let in_vrf_mgmt = in_iface.is_some_and(|i| {
-        i.master_vrf.as_deref() == Some("vrf-mgmt")
-            || i.kind == firewall_config::InterfaceKind::VrfMgmt
+    // 4. Определение маршрута (INPUT vs FORWARD, изоляция management VRF vs main, routed_nat_pools blackhole)
+    let mgmt_vrf = resolve_mgmt_vrf_info(ir);
+    let in_vrf_mgmt = mgmt_vrf.as_ref().is_some_and(|(vrf_name, _)| {
+        in_iface.is_some_and(|i| {
+            i.name == *vrf_name || i.master_vrf.as_deref() == Some(vrf_name.as_str())
+        })
     });
 
     // Проверка попадания в локальный адрес шлюза (INPUT). Важно: routed_nat_pools НЕ входят в local!
@@ -234,15 +287,16 @@ pub fn evaluate_packet(
         );
     }
 
-    // Разрешение выходного интерфейса с учётом изоляции vrf-mgmt (table 250)
-    let route_iface_opt = resolve_route_interface(eff_dst, in_vrf_mgmt, &ir.network);
+    // Разрешение выходного интерфейса с учётом изоляции management VRF
+    let route_iface_opt =
+        resolve_route_interface(eff_dst, in_vrf_mgmt, mgmt_vrf.as_ref(), &ir.network);
     let Some(egress_iface_name) = route_iface_opt else {
         return drop_trace(
             DecisionStage::RoutingUnreachableOrBlackhole,
             pkt,
             ingress_zone,
             if in_vrf_mgmt {
-                "unreachable default в vrf-mgmt (table 250)"
+                "unreachable default в management VRF"
             } else {
                 "нет маршрута до получателя"
             },
@@ -261,36 +315,88 @@ pub fn evaluate_packet(
         eff_dport,
         dnat_applied,
         matched_dnat_id,
-        ingress_zone,
-        egress_zone,
+        ingress_zone.clone(),
+        egress_zone.clone(),
         egress_iface_name,
         &zones_by_name,
     );
 
-    // 6. nat_postrouting (односегментный Hairpin SNAT строго при iif == oif && dnat_applied)
+    // 6. nat_postrouting (Hairpin SNAT, 1:1 Outbound SNAT, SNAT правила — строго синхронно с nft_compiler)
     if fwd_trace.verdict == Verdict::Allow
         && let Some(ref oif_name) = fwd_trace.egress_interface
     {
         if dnat_applied
-            && &pkt.ingress_iface == oif_name
-            && let Some(gw_ip) = first_interface_ip(out_iface, eff_dst)
-        {
-            fwd_trace.translated_src = gw_ip;
-            fwd_trace.hairpin_snat_applied = true;
-        } else if dnat_applied
             && let Some(dnat_id) = &fwd_trace.matched_dnat_id
             && let Some(dnat) = ir.dnat_rules.get(dnat_id)
-            && dnat.hairpin.cross_vlan_snat == CrossVlanHairpinSnat::GatewayIp
-            && let Some(gw_ip) = first_interface_ip(out_iface, eff_dst)
+            && ingress_zone
+                .as_deref()
+                .is_some_and(|iz| dnat.hairpin.zones.iter().any(|hz| hz == iz))
         {
-            fwd_trace.translated_src = gw_ip;
-            fwd_trace.hairpin_snat_applied = true;
+            if &pkt.ingress_iface == oif_name
+                && let Some(gw_ip) = first_interface_ip(out_iface, eff_dst, env)
+            {
+                fwd_trace.translated_src = gw_ip;
+                fwd_trace.hairpin_snat_applied = true;
+            } else if dnat.hairpin.cross_vlan_snat == CrossVlanHairpinSnat::GatewayIp
+                && let Some(gw_ip) = first_interface_ip(out_iface, eff_dst, env)
+            {
+                fwd_trace.translated_src = gw_ip;
+                fwd_trace.hairpin_snat_applied = true;
+            }
         }
-    }
 
-    // Проверка OUTPUT для локально сгенерированных пакетов (PATH-02)
-    if pkt.ingress_iface == "self" {
-        return evaluate_output(ir, pkt, &fwd_trace.egress_interface);
+        if !fwd_trace.hairpin_snat_applied {
+            // 1:1 Outbound SNAT
+            let mut snat_applied = false;
+            for nat11 in &ir.one_to_one_nat {
+                if oif_name == &nat11.external_interface && pkt.src_ip == nat11.internal_ip {
+                    fwd_trace.translated_src = nat11.external_ip;
+                    snat_applied = true;
+                    break;
+                }
+            }
+            // Явные SNAT правила (VIP SNAT -> node_address -> dynamic_iface_ips / StaticIp / StaticPool)
+            if !snat_applied && let Some(pkt_family) = packet_family(pkt.src_ip, eff_dst) {
+                for snat in &ir.snat_rules {
+                    if snat.mode == firewall_config::SnatMode::None || snat.family != pkt_family {
+                        continue;
+                    }
+                    if egress_zone.as_deref() != Some(snat.egress_zone.as_str()) {
+                        continue;
+                    }
+                    if let Some(req_oif) = &snat.egress_interface
+                        && req_oif != oif_name
+                    {
+                        continue;
+                    }
+                    if !snat.ingress_zones.is_empty()
+                        && !ingress_zone
+                            .as_deref()
+                            .is_some_and(|iz| snat.ingress_zones.iter().any(|sz| sz == iz))
+                    {
+                        continue;
+                    }
+                    match snat.mode {
+                        firewall_config::SnatMode::None => {}
+                        firewall_config::SnatMode::InterfaceIp => {
+                            if let Some(src_ip) =
+                                preferred_snat_interface_ip(out_iface, pkt.src_ip, env)
+                            {
+                                fwd_trace.translated_src = src_ip;
+                            }
+                            break;
+                        }
+                        firewall_config::SnatMode::StaticIp
+                        | firewall_config::SnatMode::StaticPool => {
+                            if let Some(pool) = snat.static_source {
+                                fwd_trace.translated_src = pool.network();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fwd_trace
@@ -303,7 +409,23 @@ pub fn evaluate_output_packet(
     pkt: &SimulatedPacket,
     egress_iface: &str,
 ) -> EvaluationTrace {
-    evaluate_output(ir, pkt, &Some(egress_iface.to_owned()))
+    evaluate_output(
+        ir,
+        &RuntimeEvaluationEnv::default(),
+        pkt,
+        &Some(egress_iface.to_owned()),
+    )
+}
+
+/// Эталонная оценка локально исходящего трафика устройства с учётом динамической среды `env`.
+#[must_use]
+pub fn evaluate_output_packet_with_env(
+    ir: &PolicyIr,
+    env: &RuntimeEvaluationEnv,
+    pkt: &SimulatedPacket,
+    egress_iface: &str,
+) -> EvaluationTrace {
+    evaluate_output(ir, env, pkt, &Some(egress_iface.to_owned()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,7 +439,9 @@ fn evaluate_input(
     in_vrf_mgmt: bool,
     matched_dnat_id: Option<String>,
 ) -> EvaluationTrace {
-    // 2) Ролевой допуск untracked ICMPv6 NDP (135/136) и MLD СТРОГО ДО @vip_input_drop и ДО ct state invalid!
+    let in_iface = ir.network.by_name.get(&pkt.ingress_iface);
+
+    // 2) Ролевой допуск untracked ICMPv6 NDP и MLD СТРОГО ДО @vip_input_drop и ДО ct state invalid!
     if pkt.proto == PROTO_ICMPV6 {
         let itype = pkt.icmp_type.unwrap_or(0);
         let icode = pkt.icmp_code.unwrap_or(255);
@@ -340,6 +464,29 @@ fn evaluate_input(
                 "допуск ICMPv6 NS/NA (hoplimit=255) выше @vip_input_drop",
             );
         }
+        if itype == 133
+            && in_iface.is_some_and(|i| i.ipv6_ra_server)
+            && pkt.hoplimit_or_ttl == 255
+            && icode == 0
+        {
+            return make_trace(
+                Verdict::Allow,
+                DecisionStage::FilterInputPrologue,
+                pkt,
+                pkt.src_ip,
+                eff_dst,
+                eff_dport,
+                ingress_zone,
+                None,
+                None,
+                None,
+                matched_dnat_id,
+                None,
+                false,
+                None,
+                "допуск ICMPv6 RS на ipv6_ra_server",
+            );
+        }
         if itype == 137 {
             return drop_trace(
                 DecisionStage::FilterInputPrologue,
@@ -349,13 +496,8 @@ fn evaluate_input(
             );
         }
         if itype == 134 {
-            let ra_ok = ir
-                .network
-                .by_name
-                .get(&pkt.ingress_iface)
-                .is_some_and(|i| i.wan_slaac)
-                && pkt.hoplimit_or_ttl == 255
-                && icode == 0;
+            let ra_ok =
+                in_iface.is_some_and(|i| i.wan_slaac) && pkt.hoplimit_or_ttl == 255 && icode == 0;
             return make_trace(
                 if ra_ok { Verdict::Allow } else { Verdict::Drop },
                 DecisionStage::FilterInputPrologue,
@@ -378,6 +520,25 @@ fn evaluate_input(
                 },
             );
         }
+        if matches!(itype, 130 | 131 | 132 | 143) && pkt.hoplimit_or_ttl == 1 {
+            return make_trace(
+                Verdict::Allow,
+                DecisionStage::FilterInputPrologue,
+                pkt,
+                pkt.src_ip,
+                eff_dst,
+                eff_dport,
+                ingress_zone,
+                None,
+                None,
+                None,
+                matched_dnat_id,
+                None,
+                false,
+                None,
+                "допуск ICMPv6 MLD (hoplimit=1)",
+            );
+        }
     }
 
     // 3) @vip_input_drop_v4/v6 для floating_vips с input_policy: drop
@@ -390,6 +551,7 @@ fn evaluate_input(
         );
     }
 
+    // 4) ct state invalid
     if pkt.conn_state == SimulatedConnState::Invalid {
         return drop_trace(
             DecisionStage::FilterInputPrologue,
@@ -399,6 +561,19 @@ fn evaluate_input(
         );
     }
 
+    // 5) @revoked_rule_gens СТРОГО ДО established,related!
+    if let (Some(uid), Some(rule_gen)) = (pkt.ct_rule_uid, pkt.ct_rule_gen)
+        && env.is_ct_label_revoked(uid, rule_gen)
+    {
+        return drop_trace(
+            DecisionStage::FilterInputPrologue,
+            pkt,
+            ingress_zone,
+            "входящая сессия мгновенно оборвана по @revoked_rule_gens (ct label)",
+        );
+    }
+
+    // 6) ct state established,related
     if matches!(
         pkt.conn_state,
         SimulatedConnState::Established | SimulatedConnState::Related
@@ -430,8 +605,63 @@ fn evaluate_input(
         );
     }
 
-    // 6) Раздельный допуск Web Portal и SSH строго в vrf-mgmt (AUTH-05)
-    if in_vrf_mgmt
+    // 7) DHCPv4 клиент (UDP 67 -> 68 на dhcp4_client) и DHCPv6 клиент (UDP 547 -> 546 от fe80::/10 на wan_slaac)
+    if in_iface.is_some_and(|i| i.dhcp4_client)
+        && pkt.proto == PROTO_UDP
+        && pkt.src_port == Some(67)
+        && eff_dport == Some(68)
+    {
+        return make_trace(
+            Verdict::Allow,
+            DecisionStage::FilterInputPrologue,
+            pkt,
+            pkt.src_ip,
+            eff_dst,
+            eff_dport,
+            ingress_zone,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            "DHCPv4 client accept",
+        );
+    }
+    if in_iface.is_some_and(|i| i.wan_slaac)
+        && matches!(pkt.src_ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+        && pkt.proto == PROTO_UDP
+        && pkt.src_port == Some(547)
+        && eff_dport == Some(546)
+    {
+        return make_trace(
+            Verdict::Allow,
+            DecisionStage::FilterInputPrologue,
+            pkt,
+            pkt.src_ip,
+            eff_dst,
+            eff_dport,
+            ingress_zone,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            "DHCPv6 client accept",
+        );
+    }
+
+    // 8) Раздельный допуск Web Portal и SSH (vrf-mgmt или in-band зона mgmt; fail-closed при пустых allowed_cidrs!)
+    let mgmt_iface_ok = if ir.management_auth.listen_vrf == "in-band" {
+        ingress_zone.as_deref() == Some("mgmt")
+    } else {
+        in_vrf_mgmt
+    };
+
+    if mgmt_iface_ok
         && pkt.proto == PROTO_TCP
         && let Some(dport) = eff_dport
     {
@@ -439,8 +669,8 @@ fn evaluate_input(
         let web_port_match = auth.web_portal.enabled
             && (dport == auth.web_portal.port || env.dual_bind_web_ports.contains(&dport));
         if web_port_match
-            && (auth.web_portal.allowed_cidrs.is_empty()
-                || ip_in_nets(pkt.src_ip, &auth.web_portal.allowed_cidrs))
+            && !auth.web_portal.allowed_cidrs.is_empty()
+            && ip_in_nets(pkt.src_ip, &auth.web_portal.allowed_cidrs)
         {
             return make_trace(
                 Verdict::Allow,
@@ -464,8 +694,8 @@ fn evaluate_input(
         let ssh_port_match = auth.ssh.mode != SshMode::Disabled
             && (dport == auth.ssh.port || env.dual_bind_ssh_ports.contains(&dport));
         if ssh_port_match
-            && (auth.ssh.allowed_cidrs.is_empty()
-                || ip_in_nets(pkt.src_ip, &auth.ssh.allowed_cidrs))
+            && !auth.ssh.allowed_cidrs.is_empty()
+            && ip_in_nets(pkt.src_ip, &auth.ssh.allowed_cidrs)
         {
             return make_trace(
                 Verdict::Allow,
@@ -483,6 +713,47 @@ fn evaluate_input(
                 false,
                 None,
                 "vrf-mgmt OpenSSH (_fwcli) accept",
+            );
+        }
+    }
+
+    // 9) Явные пользовательские правила RuleChain::Input
+    if let (Some(in_z), Some(pkt_family)) =
+        (ingress_zone.as_deref(), packet_family(pkt.src_ip, eff_dst))
+    {
+        for rule in &ir.rules {
+            if rule.chain != RuleChain::Input || !rule.schedule_active || rule.family != pkt_family
+            {
+                continue;
+            }
+            if rule.ingress_zone != in_z {
+                continue;
+            }
+            if let Some(req_iif) = &rule.ingress_interface
+                && req_iif != &pkt.ingress_iface
+            {
+                continue;
+            }
+            if !match_common_l3_l4_predicates(rule, pkt, eff_dst, eff_dport, ir, env) {
+                continue;
+            }
+            let verdict = action_to_verdict(rule.action);
+            return make_trace(
+                verdict,
+                DecisionStage::FilterInputRuleMatch,
+                pkt,
+                pkt.src_ip,
+                eff_dst,
+                eff_dport,
+                ingress_zone,
+                None,
+                None,
+                Some(rule.id.clone()),
+                matched_dnat_id,
+                (verdict == Verdict::Allow).then_some(rule.ct_label),
+                false,
+                None,
+                format!("input rule '{}'", rule.id),
             );
         }
     }
@@ -570,17 +841,26 @@ fn evaluate_forward(
         );
     }
 
+    // Повторная проверка EDL после DNAT (мог смениться eff_dst)
+    if env.is_ip_edl_blocked(pkt.src_ip) || env.is_ip_edl_blocked(eff_dst) {
+        return drop_trace(
+            DecisionStage::FilterForwardRevocationOrLabel,
+            pkt,
+            ingress_zone,
+            "транзитный поток заблокирован @edl_deny",
+        );
+    }
+
     // Стадия 3: Pre-established отзыв по RevocationOverlay и 128-бит CtRuleLabel (СТРОГО ДО Established!)
-    if let (Some(uid), Some(rule_gen)) = (pkt.ct_rule_uid, pkt.ct_rule_gen) {
-        let lbl = CtRuleLabel::new(uid, rule_gen);
-        if env.revoked_ct_labels.contains(&lbl) {
-            return drop_trace(
-                DecisionStage::FilterForwardRevocationOrLabel,
-                pkt,
-                ingress_zone,
-                "сессия мгновенно оборвана по @revoked_rule_gens (ct label)",
-            );
-        }
+    if let (Some(uid), Some(rule_gen)) = (pkt.ct_rule_uid, pkt.ct_rule_gen)
+        && env.is_ct_label_revoked(uid, rule_gen)
+    {
+        return drop_trace(
+            DecisionStage::FilterForwardRevocationOrLabel,
+            pkt,
+            ingress_zone,
+            "сессия мгновенно оборвана по @revoked_rule_gens (ct label)",
+        );
     }
 
     // Стадия 4: ct state established,related
@@ -594,17 +874,6 @@ fn evaluate_forward(
                 pkt,
                 ingress_zone,
                 "отклонён транзитный Fake PMTUD",
-            );
-        }
-        if matches!(pkt.proto, PROTO_ICMP | PROTO_ICMPV6)
-            && matches!(pkt.icmp_type, Some(0 | 8 | 128 | 129))
-            && pkt.icmp_payload_len > 128
-        {
-            return drop_trace(
-                DecisionStage::FilterForwardEstablished,
-                pkt,
-                ingress_zone,
-                "превышен лимит ICMP Echo payload > 128 Б",
             );
         }
         let clamped_mss = compute_clamped_mss(pkt, in_iface, out_iface);
@@ -639,17 +908,13 @@ fn evaluate_forward(
         );
     };
 
-    let pkt_family = match (pkt.src_ip, eff_dst) {
-        (IpAddr::V4(_), IpAddr::V4(_)) => AddressFamily::Ipv4,
-        (IpAddr::V6(_), IpAddr::V6(_)) => AddressFamily::Ipv6,
-        _ => {
-            return drop_trace(
-                DecisionStage::FilterForwardStage0Prologue,
-                pkt,
-                ingress_zone,
-                "несогласованные семейства IPv4/IPv6",
-            );
-        }
+    let Some(pkt_family) = packet_family(pkt.src_ip, eff_dst) else {
+        return drop_trace(
+            DecisionStage::FilterForwardStage0Prologue,
+            pkt,
+            ingress_zone,
+            "несогласованные семейства IPv4/IPv6",
+        );
     };
 
     for rule in &ir.rules {
@@ -687,52 +952,30 @@ fn evaluate_forward(
                 if matched_dnat_id.as_deref() != Some(expected_dnat.as_str()) {
                     continue;
                 }
-                if let Some(dnat_cfg) = ir.dnat_rules.get(expected_dnat)
-                    && (eff_dst != dnat_cfg.translate_to
-                        || eff_dport != Some(dnat_cfg.translate_port))
+                if let Some(dnat_cfg) = ir.dnat_rules.get(expected_dnat) {
+                    if eff_dst != dnat_cfg.translate_to
+                        || eff_dport != Some(dnat_cfg.translate_port)
+                    {
+                        continue;
+                    }
+                } else if let Some(nat11_cfg) =
+                    ir.one_to_one_nat.iter().find(|b| b.id == *expected_dnat)
                 {
+                    if eff_dst != nat11_cfg.internal_ip {
+                        continue;
+                    }
+                } else {
                     continue;
                 }
             }
         }
 
-        if !match_endpoint(&rule.source, pkt.src_ip, ir) {
+        if !match_common_l3_l4_predicates(rule, pkt, eff_dst, eff_dport, ir, env) {
             continue;
-        }
-        if !match_endpoint(&rule.destination, eff_dst, ir) {
-            continue;
-        }
-        if let Some(suffix) = rule.destination_ipv6_suffix {
-            match eff_dst {
-                IpAddr::V6(v6) => {
-                    let mask = u128::from(suffix);
-                    if (u128::from(v6) & 0xFFFF_FFFF_FFFF_FFFF) != (mask & 0xFFFF_FFFF_FFFF_FFFF) {
-                        continue;
-                    }
-                }
-                IpAddr::V4(_) => continue,
-            }
-        }
-        if let Some(proto) = rule.protocol
-            && l4_proto_to_iana(proto) != pkt.proto
-        {
-            continue;
-        }
-        if !rule.destination_ports.is_empty() {
-            let Some(dp) = eff_dport else {
-                continue;
-            };
-            if !rule.destination_ports.iter().any(|pr| pr.contains(dp)) {
-                continue;
-            }
         }
 
         // Совпадение first-match найдено!
-        let verdict = match rule.action {
-            RuleAction::Allow => Verdict::Allow,
-            RuleAction::Deny | RuleAction::Drop => Verdict::Drop,
-            RuleAction::Reject => Verdict::Reject,
-        };
+        let verdict = action_to_verdict(rule.action);
         let clamped_mss = if verdict == Verdict::Allow {
             compute_clamped_mss(pkt, in_iface, out_iface)
         } else {
@@ -751,18 +994,13 @@ fn evaluate_forward(
             Some(egress_iface_name),
             Some(rule.id.clone()),
             matched_dnat_id,
-            if verdict == Verdict::Allow {
-                Some(rule.ct_label)
-            } else {
-                None
-            },
+            (verdict == Verdict::Allow).then_some(rule.ct_label),
             false,
             clamped_mss,
             format!("first-match rule '{}'", rule.id),
         );
     }
 
-    // Если включён default_intra_zone_deny и не сработало явное правило — всё равно default drop!
     let reason = if in_z == out_z {
         "отброшен внутризонный трафик (default_intra_zone: deny)"
     } else {
@@ -778,6 +1016,7 @@ fn evaluate_forward(
 
 fn evaluate_output(
     ir: &PolicyIr,
+    env: &RuntimeEvaluationEnv,
     pkt: &SimulatedPacket,
     egress_iface: &Option<String>,
 ) -> EvaluationTrace {
@@ -802,21 +1041,53 @@ fn evaluate_output(
         );
     }
 
+    // 0. Аварийные блокировки EDL (raw_output) проверяются СТРОГО после lo и ДО NDP/MLD!
+    if env.is_ip_edl_blocked(pkt.src_ip) || env.is_ip_edl_blocked(pkt.dst_ip) {
+        return drop_trace(
+            DecisionStage::FilterOutputPrologue,
+            pkt,
+            None,
+            "исходящий трафик заблокирован @edl_deny в raw_output",
+        );
+    }
+
     let out_iface = ir.network.by_name.get(out_name);
     let out_zone_role = out_iface
         .and_then(|i| i.zone.as_deref())
         .and_then(|z| ir.zones.iter().find(|zc| zc.name == z))
         .map(|zc| zc.role);
 
+    // 1. ICMPv6 NDP / RA / MLD (PATH-02)
     if pkt.proto == PROTO_ICMPV6 {
         let itype = pkt.icmp_type.unwrap_or(0);
-        // PATH-02: nd-router-advert (134) разрешён СТРОГО на объявленные внутренние @ipv6_ra_server_ifaces и запрещён на WAN!
+        let icode = pkt.icmp_code.unwrap_or(255);
+        if matches!(itype, 133 | 135 | 136) && pkt.hoplimit_or_ttl == 255 && icode == 0 {
+            return make_trace(
+                Verdict::Allow,
+                DecisionStage::FilterOutputPrologue,
+                pkt,
+                pkt.src_ip,
+                pkt.dst_ip,
+                pkt.dst_port,
+                None,
+                out_iface.and_then(|i| i.zone.clone()),
+                egress_iface.clone(),
+                None,
+                None,
+                None,
+                false,
+                None,
+                "допуск исходящего ICMPv6 NDP (RS/NS/NA)",
+            );
+        }
         if itype == 134 {
             let allowed = out_iface.is_some_and(|i| i.ipv6_ra_server)
                 && !matches!(
                     out_zone_role,
                     Some(ZoneRole::External | ZoneRole::ExternalDedicated)
-                );
+                )
+                && pkt.hoplimit_or_ttl == 255
+                && icode == 0;
             return make_trace(
                 if allowed {
                     Verdict::Allow
@@ -843,8 +1114,64 @@ fn evaluate_output(
                 },
             );
         }
+        if itype == 137 {
+            return drop_trace(
+                DecisionStage::FilterOutputPrologue,
+                pkt,
+                None,
+                "запрещён исходящий ICMPv6 Redirect (137)",
+            );
+        }
+        if matches!(itype, 130 | 131 | 132 | 143) && pkt.hoplimit_or_ttl == 1 {
+            return make_trace(
+                Verdict::Allow,
+                DecisionStage::FilterOutputPrologue,
+                pkt,
+                pkt.src_ip,
+                pkt.dst_ip,
+                pkt.dst_port,
+                None,
+                out_iface.and_then(|i| i.zone.clone()),
+                egress_iface.clone(),
+                None,
+                None,
+                None,
+                false,
+                None,
+                "допуск исходящего MLD (hoplimit=1)",
+            );
+        }
     }
 
+    // 2. ct state invalid / @edl_deny / @revoked_rule_gens
+    if pkt.conn_state == SimulatedConnState::Invalid {
+        return drop_trace(
+            DecisionStage::FilterOutputPrologue,
+            pkt,
+            None,
+            "silent drop ct state invalid в filter_output",
+        );
+    }
+    if env.is_ip_edl_blocked(pkt.src_ip) || env.is_ip_edl_blocked(pkt.dst_ip) {
+        return drop_trace(
+            DecisionStage::FilterOutputPrologue,
+            pkt,
+            None,
+            "исходящий трафик заблокирован @edl_deny",
+        );
+    }
+    if let (Some(uid), Some(rule_gen)) = (pkt.ct_rule_uid, pkt.ct_rule_gen)
+        && env.is_ct_label_revoked(uid, rule_gen)
+    {
+        return drop_trace(
+            DecisionStage::FilterOutputPrologue,
+            pkt,
+            None,
+            "исходящая сессия оборвана по @revoked_rule_gens",
+        );
+    }
+
+    // 3. established,related
     if matches!(
         pkt.conn_state,
         SimulatedConnState::Established | SimulatedConnState::Related
@@ -868,14 +1195,73 @@ fn evaluate_output(
         );
     }
 
+    // 4. DHCPv4 клиент (UDP 68 -> 67) и DHCPv6 клиент (UDP 546 -> 547 на wan_slaac)
+    if out_iface.is_some_and(|i| i.dhcp4_client)
+        && pkt.proto == PROTO_UDP
+        && pkt.src_port == Some(68)
+        && pkt.dst_port == Some(67)
+    {
+        return make_trace(
+            Verdict::Allow,
+            DecisionStage::FilterOutputPrologue,
+            pkt,
+            pkt.src_ip,
+            pkt.dst_ip,
+            pkt.dst_port,
+            None,
+            out_iface.and_then(|i| i.zone.clone()),
+            egress_iface.clone(),
+            None,
+            None,
+            None,
+            false,
+            None,
+            "output DHCPv4 client accept",
+        );
+    }
+    if out_iface.is_some_and(|i| i.wan_slaac)
+        && pkt.proto == PROTO_UDP
+        && pkt.src_port == Some(546)
+        && pkt.dst_port == Some(547)
+    {
+        return make_trace(
+            Verdict::Allow,
+            DecisionStage::FilterOutputPrologue,
+            pkt,
+            pkt.src_ip,
+            pkt.dst_ip,
+            pkt.dst_port,
+            None,
+            out_iface.and_then(|i| i.zone.clone()),
+            egress_iface.clone(),
+            None,
+            None,
+            None,
+            false,
+            None,
+            "output DHCPv6 client accept",
+        );
+    }
+
+    // 5. Явные правила RuleChain::Output со ВСЕМИ предикатами (family, oif, src, dst, prefix/suffix, proto, dports, sports, icmp_types)!
     let out_zone = out_iface.and_then(|i| i.zone.as_deref()).unwrap_or("");
-    for r in &ir.rules {
-        if r.chain == RuleChain::Output && r.schedule_active && r.egress_zone == out_zone {
-            let verdict = match r.action {
-                RuleAction::Allow => Verdict::Allow,
-                RuleAction::Deny | RuleAction::Drop => Verdict::Drop,
-                RuleAction::Reject => Verdict::Reject,
-            };
+    if let Some(pkt_family) = packet_family(pkt.src_ip, pkt.dst_ip) {
+        for r in &ir.rules {
+            if r.chain != RuleChain::Output || !r.schedule_active || r.family != pkt_family {
+                continue;
+            }
+            if r.egress_zone != out_zone {
+                continue;
+            }
+            if let Some(req_oif) = &r.egress_interface
+                && req_oif != out_name
+            {
+                continue;
+            }
+            if !match_common_l3_l4_predicates(r, pkt, pkt.dst_ip, pkt.dst_port, ir, env) {
+                continue;
+            }
+            let verdict = action_to_verdict(r.action);
             return make_trace(
                 verdict,
                 DecisionStage::FilterOutputRuleMatch,
@@ -888,7 +1274,7 @@ fn evaluate_output(
                 egress_iface.clone(),
                 Some(r.id.clone()),
                 None,
-                Some(r.ct_label),
+                (verdict == Verdict::Allow).then_some(r.ct_label),
                 false,
                 None,
                 format!("output rule '{}'", r.id),
@@ -904,6 +1290,135 @@ fn evaluate_output(
     )
 }
 
+fn packet_family(src: IpAddr, dst: IpAddr) -> Option<AddressFamily> {
+    match (src, dst) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => Some(AddressFamily::Ipv4),
+        (IpAddr::V6(_), IpAddr::V6(_)) => Some(AddressFamily::Ipv6),
+        _ => None,
+    }
+}
+
+const fn action_to_verdict(action: RuleAction) -> Verdict {
+    match action {
+        RuleAction::Allow => Verdict::Allow,
+        RuleAction::Deny | RuleAction::Drop => Verdict::Drop,
+        RuleAction::Reject => Verdict::Reject,
+    }
+}
+
+fn resolve_ipv6_prefixes_from_iface(
+    iface_name: &str,
+    ir: &PolicyIr,
+    env: &RuntimeEvaluationEnv,
+) -> Vec<[u8; 8]> {
+    let mut prefixes: BTreeSet<[u8; 8]> = BTreeSet::new();
+    let mut push_v6 = |v6: Ipv6Addr| {
+        if v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_multicast()
+            || v6.is_unicast_link_local()
+        {
+            return;
+        }
+        let octs = v6.octets();
+        let mut p = [0u8; 8];
+        p.copy_from_slice(&octs[..8]);
+        prefixes.insert(p);
+    };
+    if let Some(iface) = ir.network.by_name.get(iface_name) {
+        for n in &iface.node_addresses {
+            if let IpNet::V6(v6) = n {
+                push_v6(v6.addr());
+            }
+        }
+        for v in &iface.floating_vips {
+            if let IpNet::V6(v6) = v.address {
+                push_v6(v6.addr());
+            }
+        }
+    }
+    if let Some(dyn_ips) = env.dynamic_iface_ips.get(iface_name) {
+        for ip in dyn_ips {
+            if let IpAddr::V6(v6) = ip {
+                push_v6(*v6);
+            }
+        }
+    }
+    prefixes.into_iter().collect()
+}
+
+fn match_common_l3_l4_predicates(
+    rule: &CompiledRule,
+    pkt: &SimulatedPacket,
+    eff_dst: IpAddr,
+    eff_dport: Option<u16>,
+    ir: &PolicyIr,
+    env: &RuntimeEvaluationEnv,
+) -> bool {
+    if !match_endpoint(&rule.source, pkt.src_ip, ir) {
+        return false;
+    }
+    if !match_endpoint(&rule.destination, eff_dst, ir) {
+        return false;
+    }
+    if let Some(p_iface) = &rule.prefix_from_interface {
+        match eff_dst {
+            IpAddr::V6(v6) => {
+                let prefixes = resolve_ipv6_prefixes_from_iface(p_iface, ir, env);
+                if prefixes.is_empty() {
+                    return false;
+                }
+                let octs = v6.octets();
+                if !prefixes.iter().any(|p| p == &octs[..8]) {
+                    return false;
+                }
+            }
+            IpAddr::V4(_) => return false,
+        }
+    }
+    if let Some(suffix) = rule.destination_ipv6_suffix {
+        match eff_dst {
+            IpAddr::V6(v6) => {
+                let mask = u128::from(suffix);
+                if (u128::from(v6) & 0xFFFF_FFFF_FFFF_FFFF) != (mask & 0xFFFF_FFFF_FFFF_FFFF) {
+                    return false;
+                }
+            }
+            IpAddr::V4(_) => return false,
+        }
+    }
+    if let Some(proto) = rule.protocol
+        && l4_proto_to_iana(proto) != pkt.proto
+    {
+        return false;
+    }
+    if !rule.destination_ports.is_empty() {
+        let Some(dp) = eff_dport else {
+            return false;
+        };
+        if !rule.destination_ports.iter().any(|pr| pr.contains(dp)) {
+            return false;
+        }
+    }
+    if !rule.src_ports.is_empty() {
+        let Some(sp) = pkt.src_port else {
+            return false;
+        };
+        if !rule.src_ports.iter().any(|pr| pr.contains(sp)) {
+            return false;
+        }
+    }
+    if !rule.icmp_types.is_empty() {
+        let Some(it) = pkt.icmp_type else {
+            return false;
+        };
+        if !rule.icmp_types.contains(&it) {
+            return false;
+        }
+    }
+    true
+}
+
 fn match_dnat_rule(
     d: &firewall_config::DnatRuleConfig,
     pkt: &SimulatedPacket,
@@ -911,15 +1426,19 @@ fn match_dnat_rule(
     net: &CompiledNetwork,
     env: &RuntimeEvaluationEnv,
 ) -> Option<(IpAddr, u16)> {
-    let zone_match = ingress_zone == Some(d.ingress_zone.as_str())
-        || ingress_zone.is_some_and(|z| d.hairpin.zones.iter().any(|hz| hz == z));
-    if !zone_match {
+    let family_ok = matches!(
+        (pkt.dst_ip, d.family),
+        (IpAddr::V4(_), AddressFamily::Ipv4) | (IpAddr::V6(_), AddressFamily::Ipv6)
+    );
+    if !family_ok {
         return None;
     }
-    if let Some(req_iif) = &d.ingress_interface
-        && ingress_zone == Some(d.ingress_zone.as_str())
-        && req_iif != &pkt.ingress_iface
-    {
+    let in_primary_ok = ingress_zone == Some(d.ingress_zone.as_str())
+        && d.ingress_interface
+            .as_deref()
+            .is_none_or(|req_iif| req_iif == pkt.ingress_iface);
+    let in_hairpin_ok = ingress_zone.is_some_and(|z| d.hairpin.zones.iter().any(|hz| hz == z));
+    if !in_primary_ok && !in_hairpin_ok {
         return None;
     }
     if l4_proto_to_iana(d.protocol) != pkt.proto || pkt.dst_port != Some(d.original_port) {
@@ -972,7 +1491,38 @@ fn wan_bootstrap_return_allowed(
             _ => {}
         }
     }
-    false
+    // 2b) DHCPv6 клиент на wan_slaac (UDP 547 -> 546 от fe80::/10)
+    if in_iface.is_some_and(|i| i.wan_slaac)
+        && matches!(pkt.src_ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+        && pkt.proto == PROTO_UDP
+        && pkt.src_port == Some(547)
+        && pkt.dst_port == Some(546)
+    {
+        return true;
+    }
+    // 3) MLD (130, 131, 132, 143) при hoplimit == 1 и saddr == :: или fe80::/10 (RFC 2710/3810)
+    let mld_src_ok = matches!(
+        pkt.src_ip,
+        IpAddr::V6(v6) if v6 == Ipv6Addr::UNSPECIFIED || v6.is_unicast_link_local()
+    );
+    mld_src_ok
+        && pkt.proto == PROTO_ICMPV6
+        && pkt.hoplimit_or_ttl == 1
+        && matches!(pkt.icmp_type, Some(130 | 131 | 132 | 143))
+}
+
+fn resolve_mgmt_vrf_info(ir: &PolicyIr) -> Option<(String, u32)> {
+    let vrf_name = ir.management_auth.listen_vrf.as_str();
+    if vrf_name == "in-band" {
+        return None;
+    }
+    let table_id = ir
+        .network
+        .by_name
+        .get(vrf_name)
+        .and_then(|i| i.vrf_table_id)
+        .unwrap_or(250);
+    Some((vrf_name.to_owned(), table_id))
 }
 
 fn is_local_gateway_ip(ip: IpAddr, net: &CompiledNetwork) -> bool {
@@ -985,23 +1535,23 @@ fn is_local_gateway_ip(ip: IpAddr, net: &CompiledNetwork) -> bool {
 fn resolve_route_interface(
     dst: IpAddr,
     in_vrf_mgmt: bool,
+    mgmt_vrf: Option<&(String, u32)>,
     net: &CompiledNetwork,
 ) -> Option<String> {
-    if in_vrf_mgmt {
-        // В vrf-mgmt (table 250) допустимы только интерфейсы/маршруты внутри vrf-mgmt; иначе unreachable default!
+    if in_vrf_mgmt && let Some((vrf_name, table_id)) = mgmt_vrf {
         for iface in &net.ordered_interfaces {
-            if iface.master_vrf.as_deref() == Some("vrf-mgmt")
+            if iface.master_vrf.as_deref() == Some(vrf_name.as_str())
                 && (iface.node_addresses.iter().any(|a| a.contains(&dst))
                     || iface.floating_vips.iter().any(|v| v.address.contains(&dst)))
             {
                 return Some(iface.name.clone());
             }
         }
-        return best_route_in_table(dst, 250, net);
+        return best_route_in_table(dst, *table_id, net);
     }
 
     for iface in &net.ordered_interfaces {
-        if iface.untagged_trunk || iface.master_vrf.as_deref() == Some("vrf-mgmt") {
+        if iface.untagged_trunk || iface.master_vrf.is_some() {
             continue;
         }
         if iface.node_addresses.iter().any(|a| a.contains(&dst))
@@ -1044,11 +1594,12 @@ fn match_endpoint(ep: &EndpointMatch, ip: IpAddr, ir: &PolicyIr) -> bool {
             .address_sets
             .get(id)
             .is_some_and(|s| s.contains_ip(ip)),
-        EndpointMatch::NegatedObjectRef(id) => !ir
+        // Fail-closed: неизвестный или не-адресный объект при отрицании не даёт совпадения!
+        EndpointMatch::NegatedObjectRef(id) => ir
             .objects
             .address_sets
             .get(id)
-            .is_some_and(|s| s.contains_ip(ip)),
+            .is_some_and(|s| !s.contains_ip(ip)),
     }
 }
 
@@ -1073,6 +1624,7 @@ fn compute_clamped_mss(
 fn first_interface_ip(
     iface: Option<&policy_ir::CompiledInterface>,
     match_family: IpAddr,
+    env: &RuntimeEvaluationEnv,
 ) -> Option<IpAddr> {
     let iface = iface?;
     iface
@@ -1080,6 +1632,35 @@ fn first_interface_ip(
         .iter()
         .map(|n| n.addr())
         .chain(iface.floating_vips.iter().map(|v| v.address.addr()))
+        .chain(
+            env.dynamic_iface_ips
+                .get(&iface.name)
+                .into_iter()
+                .flatten()
+                .copied(),
+        )
+        .find(|&a| a.is_ipv4() == match_family.is_ipv4())
+}
+
+fn preferred_snat_interface_ip(
+    iface: Option<&policy_ir::CompiledInterface>,
+    match_family: IpAddr,
+    env: &RuntimeEvaluationEnv,
+) -> Option<IpAddr> {
+    let iface = iface?;
+    // Приоритет: floating_vip нужного семейства (синхронно с VIP SNAT в nft_compiler) -> node_address -> dynamic_iface_ips.
+    iface
+        .floating_vips
+        .iter()
+        .map(|v| v.address.addr())
+        .chain(iface.node_addresses.iter().map(|n| n.addr()))
+        .chain(
+            env.dynamic_iface_ips
+                .get(&iface.name)
+                .into_iter()
+                .flatten()
+                .copied(),
+        )
         .find(|&a| a.is_ipv4() == match_family.is_ipv4())
 }
 
@@ -1094,7 +1675,8 @@ fn is_fake_pmtud(pkt: &SimulatedPacket) -> bool {
 fn is_loopback_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => is_v6_loopback_or_v4_mapped(v6),
+        // Синхронно с `nft_compiler` (`raw-drop-v4mapped-*`): отклоняем `::1` и ВЕСЬ `::ffff:0:0/96`!
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some(),
     }
 }
 
@@ -1119,6 +1701,7 @@ fn is_fullbogon(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_unspecified()
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+                || v4.octets()[0] >= 240
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()

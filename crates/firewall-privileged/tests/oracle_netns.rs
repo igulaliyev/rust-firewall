@@ -56,6 +56,7 @@ fn net(s: &str) -> IpNet {
 
 fn build_lab_config() -> FirewallConfig {
     let mut cfg = empty_test_config("lab-fw", "cluster-p0");
+    cfg.cluster_shared.management_auth.listen_vrf = "vrf-mgmt".to_owned();
     cfg.cluster_shared.zones = vec![
         ZoneConfig {
             name: "wan".to_owned(),
@@ -290,6 +291,15 @@ fn differential_netns_roundtrip_and_live_traffic_and_revocation_oracle() {
         "/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal",
     ]);
     assert_eq!(be_lib.trim(), "0");
+    let tcp_loose = run_sudo(&[
+        "ip",
+        "netns",
+        "exec",
+        "lab-fw",
+        "cat",
+        "/proc/sys/net/netfilter/nf_conntrack_tcp_loose",
+    ]);
+    assert_eq!(tcp_loose.trim(), "0");
     let routes_out = run_sudo(&["ip", "netns", "exec", "lab-fw", "ip", "route", "show"]);
     assert!(
         routes_out.contains("blackhole 203.0.113.0/28"),
@@ -338,6 +348,8 @@ fn differential_netns_roundtrip_and_live_traffic_and_revocation_oracle() {
     }
     for required_chain in [
         "raw_prerouting",
+        "raw_output",
+        "check_wan_bogons",
         "nat_prerouting",
         "filter_input",
         "filter_forward",
@@ -349,6 +361,22 @@ fn differential_netns_roundtrip_and_live_traffic_and_revocation_oracle() {
             "missing chain {required_chain} in {chain_names:?}"
         );
     }
+    let arp_json_raw = run_sudo(&[
+        "ip",
+        "netns",
+        "exec",
+        "lab-fw",
+        "/usr/sbin/nft",
+        "-j",
+        "list",
+        "table",
+        "arp",
+        "firewall",
+    ]);
+    assert!(
+        arp_json_raw.contains("arp_input"),
+        "missing table arp firewall chain arp_input: {arp_json_raw}"
+    );
     for required_set in ["revoked_rule_gens", "edl_deny_v4", "edl_deny_v6"] {
         assert!(
             set_names.iter().any(|s| s == required_set),

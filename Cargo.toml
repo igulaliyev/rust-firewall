@@ -23,7 +23,9 @@ exclude = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+authors = ["Gulaliyev Ilkin Ilyar oglu <igulaliyev@outlook.com>"]
+repository = "https://github.com/igulaliyev/rust-firewall"
+license = "AGPL-3.0-only"
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -53,6 +55,14 @@ rustix = { version = "1.1.6", features = ["net", "fs", "process", "time", "param
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal", "fs"] }
 clap = { version = "4", features = ["derive"] }
 proptest = "1.12.0"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+picky-asn1 = "0.10.2"
+picky-asn1-der = "0.5.8"
+picky-asn1-x509 = "0.15.6"
+semver = "1.0.28"
+crossbeam-queue = "0.3.14"
+subtle = "2.6.1"
+hex = "0.4.3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -2,7 +2,11 @@
 name = "firewall-ebpf"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+authors = ["Gulaliyev Ilkin Ilyar oglu <igulaliyev@outlook.com>"]
+# Изолированный ядерный eBPF-крейт использует двойную лицензию MIT OR GPL-2.0-only ("Dual MIT/GPL"),
+# чтобы проходить верификатор Linux eBPF для GPL-only хелперов (BPF_MAP_TYPE_RINGBUF, kfree_skb_reason),
+# не затрагивая лицензию userspace-компонентов (AGPL-3.0-only + коммерческая лицензия).
+license = "MIT OR GPL-2.0-only"
 
 # Изолированный пакет P2 XDP/TC eBPF (исключён из корневого workspace)
 [lib]

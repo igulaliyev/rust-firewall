@@ -34,7 +34,10 @@ pub const AF_INET6: u8 = 10;
 pub const NFPROTO_UNSPEC: u8 = 0;
 pub const NFPROTO_INET: u8 = 1;
 pub const NFPROTO_IPV4: u8 = 2;
+pub const NFPROTO_ARP: u8 = 3;
 pub const NFPROTO_IPV6: u8 = 10;
+
+pub const NF_ARP_IN: u32 = 0;
 
 pub const NFNETLINK_V0: u8 = 0;
 
@@ -246,6 +249,7 @@ pub const NFT_CT_LABELS: u32 = 13;
 pub const NFT_CT_STATE_INVALID: u32 = 1 << 0;
 pub const NFT_CT_STATE_ESTABLISHED: u32 = 1 << 1;
 pub const NFT_CT_STATE_RELATED: u32 = 1 << 2;
+pub const NFT_CT_STATE_UNTRACKED: u32 = 1 << 6;
 pub const IPS_DST_NAT: u32 = 1 << 5; // 0x20: соединение прошло через DNAT
 
 // fib
@@ -292,6 +296,31 @@ pub const NF_SYNPROXY_OPT_MSS: u32 = 1;
 pub const NF_SYNPROXY_OPT_WSCALE: u32 = 2;
 pub const NF_SYNPROXY_OPT_SACK_PERM: u32 = 4;
 pub const NF_SYNPROXY_OPT_TIMESTAMP: u32 = 8;
+
+// limit (`enum nft_limit_attributes` / `enum nft_limit_type`)
+pub const NFTA_LIMIT_RATE: u16 = 1;
+pub const NFTA_LIMIT_UNIT: u16 = 2;
+pub const NFTA_LIMIT_BURST: u16 = 3;
+pub const NFTA_LIMIT_TYPE: u16 = 4;
+pub const NFTA_LIMIT_FLAGS: u16 = 5;
+pub const NFT_LIMIT_PKTS: u32 = 0;
+pub const NFT_LIMIT_PKT_BYTES: u32 = 1;
+pub const NFT_LIMIT_F_INV: u32 = 1 << 0;
+
+// reject (`enum nft_reject_attributes` / `enum nft_reject_types` / `enum nft_reject_inet_code`)
+pub const NFTA_REJECT_TYPE: u16 = 1;
+pub const NFTA_REJECT_ICMP_CODE: u16 = 2;
+pub const NFT_REJECT_ICMP_UNREACH: u32 = 0;
+pub const NFT_REJECT_TCP_RST: u32 = 1;
+pub const NFT_REJECT_ICMPX_UNREACH: u32 = 2;
+pub const NFT_REJECT_ICMPX_NO_ROUTE: u8 = 0;
+pub const NFT_REJECT_ICMPX_PORT_UNREACH: u8 = 1;
+pub const NFT_REJECT_ICMPX_HOST_UNREACH: u8 = 2;
+pub const NFT_REJECT_ICMPX_ADMIN_PROHIBITED: u8 = 3;
+
+// RTN addrtype для `fib daddr type`
+pub const RTN_LOCAL: u8 = 2;
+pub const RTN_BROADCAST: u8 = 3;
 
 // ---- ctnetlink (`NFNL_SUBSYS_CTNETLINK`) ----
 pub const IPCTNL_MSG_CT_GET: u8 = 1;

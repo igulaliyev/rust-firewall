@@ -1,0 +1,6 @@
+disable nftables.service
+enable firewall-privileged.service
+enable firewall-agent.service
+enable firewall-api.service
+enable firewall-telemetry.service
+enable firewall-update-health.service

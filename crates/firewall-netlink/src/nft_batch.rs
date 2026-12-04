@@ -1,4 +1,4 @@
-//! Транзакционный клиент `NFNL_SUBSYS_NFTABLES`: Shadow Dry-Run и Atomic Replace таблицы `inet firewall`.
+//! Транзакционный клиент `NFNL_SUBSYS_NFTABLES`: Shadow Dry-Run и Atomic Replace таблиц `inet`/`arp`.
 
 use policy_ir::CtRuleLabel;
 
@@ -33,7 +33,7 @@ impl NftNetlinkClient {
     }
 
     /// Проверяет скомпилированную политику в ядре во временной неактивной (`NFT_TABLE_F_DORMANT`)
-    /// таблице `firewall_dryrun_<seq>` и немедленно удаляет её, не затрагивая боевой трафик.
+    /// таблице `fw_dryrun_<seq>` и немедленно удаляет её, не затрагивая боевой трафик.
     pub fn shadow_dry_run(&mut self, plan: &CompiledNftTable) -> Result<(), NetlinkError> {
         let mut dry = plan.clone();
         dry.table_name = format!("fw_dryrun_{}", self.sock.next_seq());
@@ -59,7 +59,8 @@ impl NftNetlinkClient {
             });
         }
 
-        let (del_bytes, del_seqs) = self.build_delete_table_batch(&dry.table_name);
+        let (del_bytes, del_seqs) =
+            self.build_delete_table_batch_with_family(&dry.table_name, dry.table_family);
         self.sock.transact_ack(&del_bytes, &del_seqs)
     }
 
@@ -89,9 +90,18 @@ impl NftNetlinkClient {
         Ok(())
     }
 
-    /// Удаляет таблицу по имени (идемпотентно через `NFT_MSG_DESTROYTABLE`).
+    /// Удаляет таблицу `inet` по имени.
     pub fn destroy_table(&mut self, table_name: &str) -> Result<(), NetlinkError> {
-        let (bytes, ack_seqs) = self.build_delete_table_batch(table_name);
+        self.destroy_table_with_family(table_name, NFPROTO_INET)
+    }
+
+    /// Удаляет таблицу заданного семейства (`NFPROTO_INET` / `NFPROTO_ARP`) по имени.
+    pub fn destroy_table_with_family(
+        &mut self,
+        table_name: &str,
+        family: u8,
+    ) -> Result<(), NetlinkError> {
+        let (bytes, ack_seqs) = self.build_delete_table_batch_with_family(table_name, family);
         self.sock.transact_ack(&bytes, &ack_seqs)
     }
 
@@ -154,6 +164,7 @@ impl NftNetlinkClient {
         let mut buf = NlBuf::new();
         let mut ack_seqs = Vec::new();
         let mut labels = Vec::new();
+        let family = plan.table_family;
 
         let seq_begin = self.sock.next_seq();
         push_batch_begin(&mut buf, seq_begin);
@@ -167,7 +178,7 @@ impl NftNetlinkClient {
                 ack_flags(0),
                 s,
             );
-            buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+            buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
             buf.attr_str(NFTA_TABLE_NAME, &plan.table_name);
             buf.end_nlmsg(m);
         }
@@ -182,7 +193,7 @@ impl NftNetlinkClient {
                 ack_flags(NLM_F_CREATE | NLM_F_EXCL),
                 s,
             );
-            buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+            buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
             buf.attr_str(NFTA_TABLE_NAME, &plan.table_name);
             if dormant {
                 buf.attr_be32(NFTA_TABLE_FLAGS, NFT_TABLE_F_DORMANT);
@@ -201,7 +212,7 @@ impl NftNetlinkClient {
                 ack_flags(NLM_F_CREATE | NLM_F_EXCL),
                 s,
             );
-            buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+            buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
             buf.attr_str(NFTA_SET_TABLE, &plan.table_name);
             buf.attr_str(NFTA_SET_NAME, &set.name);
             buf.attr_be32(NFTA_SET_FLAGS, set.flags);
@@ -211,7 +222,7 @@ impl NftNetlinkClient {
             buf.end_nlmsg(m);
 
             if !set.elements.is_empty() {
-                for chunk in set.elements.chunks(128) {
+                for chunk in split_set_elem_chunks(&set.elements, 128) {
                     let se = self.sock.next_seq();
                     ack_seqs.push(se);
                     labels.push((se, format!("NEWSETELEM {}", set.name)));
@@ -220,7 +231,7 @@ impl NftNetlinkClient {
                         ack_flags(NLM_F_CREATE),
                         se,
                     );
-                    buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+                    buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
                     buf.attr_str(NFTA_SET_ELEM_LIST_TABLE, &plan.table_name);
                     buf.attr_str(NFTA_SET_ELEM_LIST_SET, &set.name);
                     buf.nested(NFTA_SET_ELEM_LIST_ELEMENTS, |elems| {
@@ -243,7 +254,7 @@ impl NftNetlinkClient {
             }
         }
 
-        // 3. NEWCHAIN
+        // 3. NEWCHAIN (поддерживает базовые hook-цепочки и обычные подцепочки, например `check_wan_bogons`)
         for ch in &plan.chains {
             let s = self.sock.next_seq();
             ack_seqs.push(s);
@@ -253,15 +264,17 @@ impl NftNetlinkClient {
                 ack_flags(NLM_F_CREATE | NLM_F_EXCL),
                 s,
             );
-            buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+            buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
             buf.attr_str(NFTA_CHAIN_TABLE, &plan.table_name);
             buf.attr_str(NFTA_CHAIN_NAME, &ch.name);
-            buf.nested(NFTA_CHAIN_HOOK, |h| {
-                h.attr_be32(NFTA_HOOK_HOOKNUM, ch.hooknum);
-                h.attr_be32_signed(NFTA_HOOK_PRIORITY, ch.priority);
-            });
-            buf.attr_be32(NFTA_CHAIN_POLICY, ch.policy);
-            buf.attr_str(NFTA_CHAIN_TYPE, &ch.chain_type);
+            if let Some(hook) = &ch.hook {
+                buf.nested(NFTA_CHAIN_HOOK, |h| {
+                    h.attr_be32(NFTA_HOOK_HOOKNUM, hook.hooknum);
+                    h.attr_be32_signed(NFTA_HOOK_PRIORITY, hook.priority);
+                });
+                buf.attr_be32(NFTA_CHAIN_POLICY, hook.policy);
+                buf.attr_str(NFTA_CHAIN_TYPE, &hook.chain_type);
+            }
             buf.end_nlmsg(m);
         }
 
@@ -275,14 +288,13 @@ impl NftNetlinkClient {
                 ack_flags(NLM_F_CREATE | NLM_F_APPEND),
                 s,
             );
-            buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+            buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
             buf.attr_str(NFTA_RULE_TABLE, &plan.table_name);
             buf.attr_str(NFTA_RULE_CHAIN, &rule.chain);
             buf.nested(NFTA_RULE_EXPRESSIONS, |ex| {
                 serialize_expressions(ex, &rule.exprs);
             });
             if !rule.comment.is_empty() {
-                // `nft` хранит comment в NFTA_RULE_USERDATA с TLV type=0 (NFTNL_UDATA_RULE_COMMENT)
                 let bytes = rule.comment.as_bytes();
                 let udata_len = bytes.len().min(120);
                 let mut udata = Vec::with_capacity(2 + udata_len + 1);
@@ -303,6 +315,15 @@ impl NftNetlinkClient {
 
     #[must_use]
     pub fn build_delete_table_batch(&mut self, table_name: &str) -> (Vec<u8>, Vec<u32>) {
+        self.build_delete_table_batch_with_family(table_name, NFPROTO_INET)
+    }
+
+    #[must_use]
+    pub fn build_delete_table_batch_with_family(
+        &mut self,
+        table_name: &str,
+        family: u8,
+    ) -> (Vec<u8>, Vec<u32>) {
         let mut buf = NlBuf::new();
         let mut seqs = Vec::new();
         let s_begin = self.sock.next_seq();
@@ -315,12 +336,65 @@ impl NftNetlinkClient {
             ack_flags(0),
             s_del,
         );
-        buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+        buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
         buf.attr_str(NFTA_TABLE_NAME, table_name);
         buf.end_nlmsg(m);
 
         let s_end = self.sock.next_seq();
         push_batch_end(&mut buf, s_end);
         (buf.into_vec(), seqs)
+    }
+}
+
+/// Разбивает элементы набора на чанки `NEWSETELEM` так, чтобы никогда не разрезать
+/// интервальную пару `[start, end+1)` между двумя Netlink-сообщениями (защита от `EINVAL` при >= 64 элементах).
+pub(crate) fn split_set_elem_chunks(
+    elems: &[crate::nft_compiler::SetElemSpec],
+    max_chunk: usize,
+) -> Vec<&[crate::nft_compiler::SetElemSpec]> {
+    let step = max_chunk.max(2);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let len = elems.len();
+    while start < len {
+        let mut end = (start + step).min(len);
+        if end < len && elems[end].is_interval_end {
+            end += 1;
+        }
+        chunks.push(&elems[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nft_compiler::SetElemSpec;
+
+    #[test]
+    fn interval_set_chunking_never_splits_interval_pair_across_messages() {
+        // 70 непересекающихся IPv4 /24 начинающихся с > 0 (вкл. начальный замыкающий 0.0.0.0 END = 141 элемент)
+        let mut elems = Vec::with_capacity(141);
+        elems.push(SetElemSpec {
+            key: vec![0, 0, 0, 0],
+            is_interval_end: true,
+        });
+        for i in 1..=70u8 {
+            elems.push(SetElemSpec {
+                key: vec![10, 0, i, 0],
+                is_interval_end: false,
+            });
+            elems.push(SetElemSpec {
+                key: vec![10, 0, i + 1, 0],
+                is_interval_end: true,
+            });
+        }
+        let chunks = split_set_elem_chunks(&elems, 128);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 129);
+        assert!(chunks[0].last().is_some_and(|e| e.is_interval_end));
+        assert!(chunks[1].first().is_some_and(|e| !e.is_interval_end));
+        assert_eq!(chunks[0].len() + chunks[1].len(), elems.len());
     }
 }

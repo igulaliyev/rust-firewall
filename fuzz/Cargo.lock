@@ -400,6 +400,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crypto-bigint"
 version = "0.7.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -420,6 +435,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom",
  "hybrid-array",
  "rand_core",
 ]
@@ -591,16 +607,21 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 name = "firewall-agent"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "firewall-config",
  "firewall-crypto",
  "firewall-netlink",
  "firewall-privileged",
+ "firewall-telemetry",
  "ipnet",
+ "packet-core",
  "policy-core",
  "policy-ir",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -613,6 +634,7 @@ dependencies = [
  "firewall-crypto",
  "firewall-netlink",
  "firewall-privileged",
+ "firewall-update",
  "ipnet",
  "packet-core",
  "policy-core",
@@ -620,6 +642,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -640,9 +663,14 @@ dependencies = [
  "age",
  "aws-lc-rs",
  "base64",
+ "chacha20poly1305",
+ "picky-asn1",
+ "picky-asn1-der",
+ "picky-asn1-x509",
  "ryu-js",
  "serde",
  "serde_json",
+ "subtle",
  "tss-esapi",
  "zeroize",
 ]
@@ -677,12 +705,41 @@ name = "firewall-privileged"
 version = "0.1.0"
 dependencies = [
  "firewall-config",
+ "firewall-crypto",
  "firewall-netlink",
+ "firewall-telemetry",
  "policy-ir",
  "rustix",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "firewall-telemetry"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-queue",
+ "firewall-crypto",
+ "packet-core",
+ "rustix",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "firewall-update"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "firewall-config",
+ "firewall-crypto",
+ "hex",
+ "semver",
+ "serde",
+ "serde_json",
+ "subtle",
 ]
 
 [[package]]
@@ -858,6 +915,12 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hkdf"
@@ -1398,7 +1461,10 @@ dependencies = [
 name = "policy-ir"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "firewall-config",
+ "firewall-crypto",
+ "hex",
  "ipnet",
  "serde",
  "serde_json",

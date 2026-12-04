@@ -4,19 +4,33 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Оркестратор политики, Barrier-First Saga (commit-confirm, Dual-Bind), Secure Time Floor и OpenSSH конфиг"
+description = "Оркестратор политики, Barrier-First Saga (commit-confirm, Dual-Bind), Secure Time Floor, OpenSSH конфиг и IPC-демон"
+
+[features]
+default = []
+appliance-release = [
+    "firewall-crypto/appliance-release",
+    "firewall-config/appliance-release",
+    "firewall-privileged/appliance-release",
+]
+dev-mock-hsm = ["firewall-crypto/dev-mock-hsm"]
 
 [dependencies]
+base64.workspace = true
 firewall-config.workspace = true
 firewall-crypto.workspace = true
 firewall-netlink.workspace = true
 firewall-privileged.workspace = true
+firewall-telemetry.workspace = true
 ipnet.workspace = true
+packet-core.workspace = true
 policy-core.workspace = true
 policy-ir.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 firewall-crypto = { workspace = true, features = ["dev-mock-hsm"] }

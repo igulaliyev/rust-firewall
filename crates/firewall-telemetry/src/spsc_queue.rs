@@ -1,16 +1,16 @@
-//! Неблокирующая bounded-очередь телеметрии (`OBS-01`) со счётчиком `telemetry_dropped_events_total`.
+//! Lock-free неблокирующая bounded-очередь телеметрии (`OBS-01`) со счётчиком `telemetry_dropped_events_total`
+//! и дельтой потерь `take_dropped_delta()` для записей цепочки аудита.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, TryLockError};
 
-/// Кольцевая неблокирующая очередь фиксированной ёмкости (100% safe Rust, без `unsafe`).
-/// При заполнении буфера или занятости потребителя продюсер немедленно инкрементирует
-/// `dropped_events_total` и возвращается без блокировки data plane.
+use crossbeam_queue::ArrayQueue;
+
+/// Lock-free кольцевая неблокирующая очередь фиксированной ёмкости (100% safe Rust, без `Mutex` и без `unsafe`).
+/// При заполнении буфера продюсер немедленно инкрементирует счётчики потерь и возвращается без блокировки data plane.
 pub struct BoundedTelemetryQueue<T> {
-    capacity: usize,
-    inner: Mutex<VecDeque<T>>,
+    inner: ArrayQueue<T>,
     dropped_total: AtomicU64,
+    dropped_delta: AtomicU64,
 }
 
 impl<T> BoundedTelemetryQueue<T> {
@@ -18,54 +18,61 @@ impl<T> BoundedTelemetryQueue<T> {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
-            capacity: cap,
-            inner: Mutex::new(VecDeque::with_capacity(cap)),
+            inner: ArrayQueue::new(cap),
             dropped_total: AtomicU64::new(0),
+            dropped_delta: AtomicU64::new(0),
         }
     }
 
     /// Пытается поставить событие в очередь неблокирующим образом. Возвращает `false` при переполнении.
     pub fn try_push(&self, item: T) -> bool {
-        let mut guard = match self.inner.try_lock() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => {
-                self.dropped_total.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        };
-        if guard.len() >= self.capacity {
+        if self.inner.push(item).is_ok() {
+            true
+        } else {
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
-            return false;
+            self.dropped_delta.fetch_add(1, Ordering::Relaxed);
+            false
         }
-        guard.push_back(item);
-        true
     }
 
+    /// Извлекает до `max_items` элементов без блокировки продюсеров.
     pub fn drain_batch(&self, max_items: usize) -> Vec<T> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let n = guard.len().min(max_items);
-        guard.drain(..n).collect()
+        let cap = self.inner.len().min(max_items);
+        let mut out = Vec::with_capacity(cap);
+        for _ in 0..max_items {
+            match self.inner.pop() {
+                Some(v) => out.push(v),
+                None => break,
+            }
+        }
+        out
     }
 
+    /// Атомарно забирает и обнуляет число событий, отброшенных с момента предыдущего вызова
+    /// (для передачи `dropped_delta` в `AuditRing::append_event`).
+    #[must_use]
+    pub fn take_dropped_delta(&self) -> u64 {
+        self.dropped_delta.swap(0, Ordering::AcqRel)
+    }
+
+    /// Накопленный с запуска процесса счётчик `telemetry_dropped_events_total`.
     #[must_use]
     pub fn dropped_events_total(&self) -> u64 {
         self.dropped_total.load(Ordering::Relaxed)
     }
 
     #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
-        match self.inner.lock() {
-            Ok(g) => g.len(),
-            Err(p) => p.into_inner().len(),
-        }
+        self.inner.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.inner.is_empty()
     }
 }

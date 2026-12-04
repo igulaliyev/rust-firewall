@@ -1,4 +1,5 @@
-//! Двойной CSRF-барьер (`AUTH-03`) и Rate-Limit по `/32` IPv4 и `/64` IPv6 (`AUTH-04`).
+//! Двойной CSRF-барьер (`AUTH-03`: `Sec-Fetch-Site` + `Origin` + `X-Firewall-CSRF`)
+//! и ограниченный по памяти Rate-Limit по `/32` IPv4 и `/64` IPv6 (`AUTH-04`).
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -6,29 +7,95 @@ use std::net::{IpAddr, Ipv6Addr};
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use ipnet::IpNet;
 
-/// Проверяет двойную CSRF-защиту для мутирующих запросов (`POST`, `PUT`, `DELETE`, `PATCH`):
-/// 1) `Sec-Fetch-Site` (если передан браузером) обязан быть `"same-origin"`;
-/// 2) `X-CSRF-Token` обязан совпадать с токеном активной сессии в constant-time.
+/// Максимальное число хранимых бакетов rate-limiter'а (защита от исчерпания памяти).
+pub const MAX_RATE_LIMIT_BUCKETS: usize = 16_384;
+
+/// Проверяет `Sec-Fetch-Site` на GET/HEAD/SSE запросах к API (отклоняет cross-site/same-site утечки).
+#[must_use]
+pub fn validate_read_sec_fetch(sec_fetch_site: Option<&str>) -> bool {
+    match sec_fetch_site {
+        None => true,
+        Some(sfs) => sfs.eq_ignore_ascii_case("same-origin") || sfs.eq_ignore_ascii_case("none"),
+    }
+}
+
+/// Проверяет same-origin для pre-auth POST-эндпоинтов (`/auth/bootstrap`, `/auth/login`, `/auth/webauthn/*`)
+/// ДО обращения к rate-limiter, чтобы cross-site CSRF-страница не могла устроить DoS-блокировку подсети админа.
+#[must_use]
+pub fn validate_preauth_same_origin(
+    sec_fetch_site: Option<&str>,
+    origin: Option<&str>,
+    host: Option<&str>,
+) -> bool {
+    if let Some(sfs) = sec_fetch_site
+        && !sfs.eq_ignore_ascii_case("same-origin")
+        && !sfs.eq_ignore_ascii_case("none")
+    {
+        return false;
+    }
+    if let Some(orig) = origin
+        && !origin_matches_host(orig, host)
+    {
+        return false;
+    }
+    true
+}
+
+/// Проверяет двойную CSRF-защиту для всех запросов API:
+/// - На `GET`/`HEAD`/`OPTIONS`: проверяет `Sec-Fetch-Site` (`same-origin` или `none`);
+/// - На мутирующих (`POST`/`PUT`/`DELETE`/`PATCH`):
+///   1) `Sec-Fetch-Site` (если передан браузером) обязан быть `"same-origin"`;
+///   2) `Origin` (если передан) обязан совпадать с заголовком `Host`;
+///   3) `X-Firewall-CSRF` обязан совпадать с токеном активной сессии в constant-time.
 #[must_use]
 pub fn validate_double_csrf(
     method: &str,
     sec_fetch_site: Option<&str>,
-    x_csrf_token: Option<&str>,
+    origin: Option<&str>,
+    host: Option<&str>,
+    x_firewall_csrf: Option<&str>,
     expected_csrf: &str,
 ) -> bool {
     let m = method.to_ascii_uppercase();
     if matches!(m.as_str(), "GET" | "HEAD" | "OPTIONS") {
-        return true;
+        return validate_read_sec_fetch(sec_fetch_site);
     }
     if let Some(sfs) = sec_fetch_site
         && !sfs.eq_ignore_ascii_case("same-origin")
     {
         return false;
     }
-    let Some(tok) = x_csrf_token else {
+    if let Some(orig) = origin {
+        if !origin_matches_host(orig, host) {
+            return false;
+        }
+    }
+    let Some(tok) = x_firewall_csrf else {
         return false;
     };
+    if tok.is_empty() || expected_csrf.is_empty() {
+        return false;
+    }
     verify_slices_are_equal(tok.as_bytes(), expected_csrf.as_bytes()).is_ok()
+}
+
+fn origin_matches_host(origin: &str, host: Option<&str>) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.eq_ignore_ascii_case("null") || trimmed.is_empty() {
+        return false;
+    }
+    let Some(expected_host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        // Если Host отсутствует (например, в локальных unit-тестах), допускаем только https://
+        return trimmed.starts_with("https://");
+    };
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"));
+    let Some(origin_authority) = rest else {
+        return false;
+    };
+    let origin_authority = origin_authority.split('/').next().unwrap_or("");
+    origin_authority.eq_ignore_ascii_case(expected_host)
 }
 
 /// Нормализует IP клиента в ключ rate-limiter'а: `/32` для IPv4 и `/64` для IPv6 (`AUTH-04`).
@@ -53,8 +120,8 @@ struct BucketEntry {
     failures: u32,
 }
 
-/// Изолированный Rate-Limiter: при превышении порога блокирует только атакующий префикс `/32` / `/64`,
-/// никогда не блокируя саму учётную запись администратора (`AUTH-04`).
+/// Изолированный ограниченный по памяти Rate-Limiter: блокирует только атакующий `/32` или `/64`,
+/// никогда не блокируя учётную запись администратора (`AUTH-04`).
 pub struct SubnetRateLimiter {
     window_secs: u64,
     max_failures: u32,
@@ -84,6 +151,17 @@ impl SubnetRateLimiter {
     }
 
     pub fn record_failure(&mut self, client_ip: IpAddr, now_sec: u64) {
+        if self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+            self.buckets
+                .retain(|_, v| now_sec.saturating_sub(v.window_start_sec) <= self.window_secs);
+            while self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+                if let Some(first_key) = self.buckets.keys().next().copied() {
+                    self.buckets.remove(&first_key);
+                } else {
+                    break;
+                }
+            }
+        }
         let key = rate_limit_bucket_prefix(client_ip);
         let entry = self.buckets.entry(key).or_insert(BucketEntry {
             window_start_sec: now_sec,

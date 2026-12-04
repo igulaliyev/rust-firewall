@@ -8,39 +8,45 @@ use crate::nl_wire::NlBuf;
 use crate::uapi::{
     NF_ACCEPT, NF_DROP, NF_NAT_RANGE_MAP_IPS, NF_NAT_RANGE_PROTO_SPECIFIED, NF_SYNPROXY_OPT_MSS,
     NF_SYNPROXY_OPT_SACK_PERM, NF_SYNPROXY_OPT_TIMESTAMP, NF_SYNPROXY_OPT_WSCALE, NFPROTO_IPV4,
-    NFPROTO_IPV6, NFT_BITWISE_MASK_XOR, NFT_BYTEORDER_HTON, NFT_CMP_EQ, NFT_CMP_LT, NFT_CMP_NEQ,
-    NFT_CT_LABELS, NFT_CT_STATE, NFT_CT_STATUS, NFT_EXTHDR_OP_TCPOPT, NFT_FIB_RESULT_OIF,
-    NFT_META_IIFNAME, NFT_META_L4PROTO, NFT_META_NFPROTO, NFT_META_NFTRACE, NFT_META_OIFNAME,
-    NFT_META_SDIFNAME, NFT_NAT_DNAT, NFT_NAT_SNAT, NFT_PAYLOAD_NETWORK_HEADER,
-    NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_REG_2, NFT_REG_VERDICT, NFT_RETURN, NFT_RT_TCPMSS,
-    NFTA_BITWISE_DREG, NFTA_BITWISE_LEN, NFTA_BITWISE_MASK, NFTA_BITWISE_OP, NFTA_BITWISE_SREG,
-    NFTA_BITWISE_XOR, NFTA_BYTEORDER_DREG, NFTA_BYTEORDER_LEN, NFTA_BYTEORDER_OP,
-    NFTA_BYTEORDER_SIZE, NFTA_BYTEORDER_SREG, NFTA_CMP_DATA, NFTA_CMP_OP, NFTA_CMP_SREG,
-    NFTA_COUNTER_BYTES, NFTA_COUNTER_PACKETS, NFTA_CT_DREG, NFTA_CT_KEY, NFTA_CT_SREG,
-    NFTA_DATA_VALUE, NFTA_DATA_VERDICT, NFTA_EXPR_DATA, NFTA_EXPR_NAME, NFTA_EXTHDR_LEN,
+    NFPROTO_IPV6, NFT_BITWISE_MASK_XOR, NFT_BYTEORDER_HTON, NFT_CMP_EQ, NFT_CMP_GT, NFT_CMP_GTE,
+    NFT_CMP_LT, NFT_CMP_LTE, NFT_CMP_NEQ, NFT_CT_LABELS, NFT_CT_STATE, NFT_CT_STATUS,
+    NFT_EXTHDR_OP_TCPOPT, NFT_FIB_RESULT_ADDRTYPE, NFT_FIB_RESULT_OIF, NFT_JUMP, NFT_LIMIT_F_INV,
+    NFT_LIMIT_PKTS, NFT_META_IIFNAME, NFT_META_L4PROTO, NFT_META_NFPROTO, NFT_META_NFTRACE,
+    NFT_META_OIFNAME, NFT_META_SDIFNAME, NFT_NAT_DNAT, NFT_NAT_SNAT, NFT_PAYLOAD_LL_HEADER,
+    NFT_PAYLOAD_NETWORK_HEADER, NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_REG_2,
+    NFT_REG_VERDICT, NFT_REJECT_TCP_RST, NFT_RETURN, NFT_RT_TCPMSS, NFTA_BITWISE_DREG,
+    NFTA_BITWISE_LEN, NFTA_BITWISE_MASK, NFTA_BITWISE_OP, NFTA_BITWISE_SREG, NFTA_BITWISE_XOR,
+    NFTA_BYTEORDER_DREG, NFTA_BYTEORDER_LEN, NFTA_BYTEORDER_OP, NFTA_BYTEORDER_SIZE,
+    NFTA_BYTEORDER_SREG, NFTA_CMP_DATA, NFTA_CMP_OP, NFTA_CMP_SREG, NFTA_COUNTER_BYTES,
+    NFTA_COUNTER_PACKETS, NFTA_CT_DREG, NFTA_CT_KEY, NFTA_CT_SREG, NFTA_DATA_VALUE,
+    NFTA_DATA_VERDICT, NFTA_EXPR_DATA, NFTA_EXPR_NAME, NFTA_EXTHDR_DREG, NFTA_EXTHDR_LEN,
     NFTA_EXTHDR_OFFSET, NFTA_EXTHDR_OP, NFTA_EXTHDR_SREG, NFTA_EXTHDR_TYPE, NFTA_FIB_DREG,
-    NFTA_FIB_FLAGS, NFTA_FIB_RESULT, NFTA_IMMEDIATE_DATA, NFTA_IMMEDIATE_DREG, NFTA_LIST_ELEM,
+    NFTA_FIB_FLAGS, NFTA_FIB_RESULT, NFTA_IMMEDIATE_DATA, NFTA_IMMEDIATE_DREG, NFTA_LIMIT_BURST,
+    NFTA_LIMIT_FLAGS, NFTA_LIMIT_RATE, NFTA_LIMIT_TYPE, NFTA_LIMIT_UNIT, NFTA_LIST_ELEM,
     NFTA_LOG_GROUP, NFTA_LOG_PREFIX, NFTA_LOG_QTHRESHOLD, NFTA_LOG_SNAPLEN, NFTA_LOOKUP_FLAGS,
     NFTA_LOOKUP_SET, NFTA_LOOKUP_SREG, NFTA_MASQ_FLAGS, NFTA_META_DREG, NFTA_META_KEY,
     NFTA_META_SREG, NFTA_NAT_FAMILY, NFTA_NAT_FLAGS, NFTA_NAT_REG_ADDR_MAX, NFTA_NAT_REG_ADDR_MIN,
     NFTA_NAT_REG_PROTO_MIN, NFTA_NAT_TYPE, NFTA_PAYLOAD_BASE, NFTA_PAYLOAD_DREG, NFTA_PAYLOAD_LEN,
-    NFTA_PAYLOAD_OFFSET, NFTA_RT_DREG, NFTA_RT_KEY, NFTA_SYNPROXY_FLAGS, NFTA_SYNPROXY_MSS,
-    NFTA_SYNPROXY_WSCALE, NFTA_VERDICT_CODE, TCPOPT_MAXSEG,
+    NFTA_PAYLOAD_OFFSET, NFTA_REJECT_ICMP_CODE, NFTA_REJECT_TYPE, NFTA_RT_DREG, NFTA_RT_KEY,
+    NFTA_SYNPROXY_FLAGS, NFTA_SYNPROXY_MSS, NFTA_SYNPROXY_WSCALE, NFTA_VERDICT_CHAIN,
+    NFTA_VERDICT_CODE, TCPOPT_MAXSEG,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerdictCode {
     Drop,
     Accept,
     Return,
+    Jump(String),
 }
 
 impl VerdictCode {
-    const fn to_raw(self) -> i32 {
+    fn to_raw(&self) -> i32 {
         match self {
             Self::Drop => NF_DROP as i32,
             Self::Accept => NF_ACCEPT as i32,
             Self::Return => NFT_RETURN,
+            Self::Jump(_) => NFT_JUMP,
         }
     }
 }
@@ -50,6 +56,9 @@ pub enum CmpOp {
     Eq,
     Neq,
     Lt,
+    Lte,
+    Gt,
+    Gte,
 }
 
 impl CmpOp {
@@ -58,12 +67,16 @@ impl CmpOp {
             Self::Eq => NFT_CMP_EQ,
             Self::Neq => NFT_CMP_NEQ,
             Self::Lt => NFT_CMP_LT,
+            Self::Lte => NFT_CMP_LTE,
+            Self::Gt => NFT_CMP_GT,
+            Self::Gte => NFT_CMP_GTE,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PayloadBase {
+    LinkLayer,
     Network,
     Transport,
 }
@@ -71,6 +84,7 @@ pub enum PayloadBase {
 impl PayloadBase {
     const fn to_raw(self) -> u32 {
         match self {
+            Self::LinkLayer => NFT_PAYLOAD_LL_HEADER,
             Self::Network => NFT_PAYLOAD_NETWORK_HEADER,
             Self::Transport => NFT_PAYLOAD_TRANSPORT_HEADER,
         }
@@ -165,12 +179,29 @@ pub enum NftExpr {
         sreg: u32,
         dreg: u32,
     },
+    ExthdrLoadTcpOptMss {
+        dreg: u32,
+    },
     ExthdrWriteTcpOptMss {
         sreg: u32,
     },
     FibPresentOif {
         flags: u32,
         dreg: u32,
+    },
+    FibAddrType {
+        flags: u32,
+        dreg: u32,
+    },
+    Limit {
+        rate: u64,
+        unit_secs: u64,
+        burst: u32,
+        invert: bool,
+    },
+    Reject {
+        reject_type: u32,
+        icmp_code: u8,
     },
     Counter,
     Notrack,
@@ -284,6 +315,9 @@ fn serialize_single_expr(buf: &mut NlBuf, expr: &NftExpr) {
             d.nested(NFTA_IMMEDIATE_DATA, |dv| {
                 dv.nested(NFTA_DATA_VERDICT, |vc| {
                     vc.attr_be32_signed(NFTA_VERDICT_CODE, v.to_raw());
+                    if let VerdictCode::Jump(chain_name) = v {
+                        vc.attr_str(NFTA_VERDICT_CHAIN, chain_name);
+                    }
                 });
             });
         }),
@@ -317,6 +351,13 @@ fn serialize_single_expr(buf: &mut NlBuf, expr: &NftExpr) {
             d.attr_be32(NFTA_BYTEORDER_LEN, 2);
             d.attr_be32(NFTA_BYTEORDER_SIZE, 2);
         }),
+        NftExpr::ExthdrLoadTcpOptMss { dreg } => wrap_expr(buf, "exthdr", |d| {
+            d.attr_be32(NFTA_EXTHDR_DREG, *dreg);
+            d.attr_u8(NFTA_EXTHDR_TYPE, TCPOPT_MAXSEG);
+            d.attr_be32(NFTA_EXTHDR_OFFSET, 2);
+            d.attr_be32(NFTA_EXTHDR_LEN, 2);
+            d.attr_be32(NFTA_EXTHDR_OP, NFT_EXTHDR_OP_TCPOPT);
+        }),
         NftExpr::ExthdrWriteTcpOptMss { sreg } => wrap_expr(buf, "exthdr", |d| {
             d.attr_u8(NFTA_EXTHDR_TYPE, TCPOPT_MAXSEG);
             d.attr_be32(NFTA_EXTHDR_OFFSET, 2);
@@ -328,6 +369,34 @@ fn serialize_single_expr(buf: &mut NlBuf, expr: &NftExpr) {
             d.attr_be32(NFTA_FIB_DREG, *dreg);
             d.attr_be32(NFTA_FIB_RESULT, NFT_FIB_RESULT_OIF);
             d.attr_be32(NFTA_FIB_FLAGS, *flags);
+        }),
+        NftExpr::FibAddrType { flags, dreg } => wrap_expr(buf, "fib", |d| {
+            d.attr_be32(NFTA_FIB_DREG, *dreg);
+            d.attr_be32(NFTA_FIB_RESULT, NFT_FIB_RESULT_ADDRTYPE);
+            d.attr_be32(NFTA_FIB_FLAGS, *flags);
+        }),
+        NftExpr::Limit {
+            rate,
+            unit_secs,
+            burst,
+            invert,
+        } => wrap_expr(buf, "limit", |d| {
+            d.attr(NFTA_LIMIT_RATE, &rate.to_be_bytes());
+            d.attr(NFTA_LIMIT_UNIT, &unit_secs.to_be_bytes());
+            d.attr_be32(NFTA_LIMIT_BURST, *burst);
+            d.attr_be32(NFTA_LIMIT_TYPE, NFT_LIMIT_PKTS);
+            if *invert {
+                d.attr_be32(NFTA_LIMIT_FLAGS, NFT_LIMIT_F_INV);
+            }
+        }),
+        NftExpr::Reject {
+            reject_type,
+            icmp_code,
+        } => wrap_expr(buf, "reject", |d| {
+            d.attr_be32(NFTA_REJECT_TYPE, *reject_type);
+            if *reject_type != NFT_REJECT_TCP_RST {
+                d.attr_u8(NFTA_REJECT_ICMP_CODE, *icmp_code);
+            }
         }),
         NftExpr::Counter => wrap_expr(buf, "counter", |d| {
             d.attr(NFTA_COUNTER_BYTES, &0u64.to_be_bytes());
@@ -343,10 +412,6 @@ fn serialize_single_expr(buf: &mut NlBuf, expr: &NftExpr) {
             d.attr_be16(NFTA_LOG_QTHRESHOLD, 0);
         }),
         NftExpr::DnatV4 { addr, port } => {
-            // Загружаем addr -> reg1 и (опц.) port -> reg2 перед nat expr — здесь ожидается,
-            // что `DnatV4` развёрнут через helper `expr_dnat_v4`, поэтому сам enum `DnatV4`
-            // вызывает `nat` на уже загруженных регистрах, либо разворачивается в `expr_dnat_*`.
-            // Для простоты: `DnatV4` сериализует само выражение `nat`, а адрес/порт кладём helper'ами.
             let _ = (addr, port);
             wrap_expr(buf, "nat", |d| {
                 d.attr_be32(NFTA_NAT_TYPE, NFT_NAT_DNAT);

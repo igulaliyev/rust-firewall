@@ -6,9 +6,15 @@ license.workspace = true
 rust-version.workspace = true
 description = "Привилегированный брокер системных границ: SO_PEERCRED, Netlink, Linux 6.12 3-class sysctl и nftrace watchdog"
 
+[features]
+default = []
+appliance-release = ["firewall-config/appliance-release"]
+
 [dependencies]
 firewall-config.workspace = true
+firewall-crypto = { workspace = true, default-features = false }
 firewall-netlink.workspace = true
+firewall-telemetry.workspace = true
 policy-ir.workspace = true
 rustix.workspace = true
 serde.workspace = true

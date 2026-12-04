@@ -7,7 +7,10 @@ rust-version.workspace = true
 description = "Типизированное промежуточное представление политики, Interface/Object DAG, кросс-валидация и 128-бит ct label"
 
 [dependencies]
+aws-lc-rs.workspace = true
 firewall-config.workspace = true
+firewall-crypto = { workspace = true, default-features = false }
+hex.workspace = true
 ipnet.workspace = true
 serde.workspace = true
 serde_json.workspace = true

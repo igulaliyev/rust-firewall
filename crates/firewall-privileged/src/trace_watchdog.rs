@@ -1,10 +1,13 @@
 //! Независимый сторожевой таймер `nftrace` (`DIAG-02`) в процессе `firewall-privileged`:
-//! гарантирует автоотключение отладочного `meta nftrace set 1` не позднее 60 с.
+//! гарантирует автоотключение отладочного `meta nftrace set 1` не позднее 30 с
+//! и запрещает глобальный trace без узкого `NftraceFilter`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use firewall_netlink::{CompiledNftTable, NftCompileEnv, NftNetlinkClient, compile_policy_to_nft};
+use firewall_netlink::{
+    CompiledNftTable, NftCompileEnv, NftNetlinkClient, NftraceFilter, compile_policy_to_nft,
+};
 use policy_ir::PolicyIr;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -12,14 +15,19 @@ use tokio::task::JoinHandle;
 use crate::error::PrivilegedError;
 
 /// Жёсткий потолок времени жизни `nftrace` в секундах (`DIAG-02`).
-pub const MAX_TRACE_TTL_SECS: u64 = 60;
+pub const MAX_TRACE_TTL_SECS: u64 = 30;
 
 #[derive(Clone)]
 pub struct SharedDataplaneState {
     pub last_ir: Option<PolicyIr>,
     pub last_env: Option<NftCompileEnv>,
     pub nftrace_active: bool,
+    pub nftrace_filter: Option<NftraceFilter>,
+    pub boot_lockdown_active: bool,
     pub table_name: String,
+    pub last_flush_at: Option<Instant>,
+    /// Единый мьютекс сериализации всех блокирующих Netlink / sysctl транзакций.
+    pub netlink_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl Default for SharedDataplaneState {
@@ -28,12 +36,16 @@ impl Default for SharedDataplaneState {
             last_ir: None,
             last_env: None,
             nftrace_active: false,
+            nftrace_filter: None,
+            boot_lockdown_active: true,
             table_name: "firewall".to_owned(),
+            last_flush_at: None,
+            netlink_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 }
 
-/// Управляет жизненным циклом `nftrace` с принудительным автосбросом в ядре.
+/// Управляет жизненным циклом `nftrace` с обязательным узким фильтром и принудительным автосбросом в ядре.
 pub struct TraceWatchdog {
     state: Arc<Mutex<SharedDataplaneState>>,
     timer_handle: Option<JoinHandle<()>>,
@@ -48,35 +60,60 @@ impl TraceWatchdog {
         }
     }
 
-    /// Активирует `nftrace` и заводит таймер автосброса (`clamped_ttl <= 60s`).
-    pub async fn enable(&mut self, requested_ttl_secs: u64) -> Result<u64, PrivilegedError> {
+    /// Активирует `nftrace` с обязательным непустым `NftraceFilter` и таймером автосброса (`<= 30s`).
+    pub async fn enable(
+        &mut self,
+        requested_ttl_secs: u64,
+        filter: NftraceFilter,
+    ) -> Result<u64, PrivilegedError> {
+        if !filter.has_any_selector() {
+            return Err(PrivilegedError::InvalidRequest(
+                "nftrace требует минимум один сужающий предикат (iif/src_ip/dst_ip/l4_proto/dst_port)"
+                    .to_owned(),
+            ));
+        }
         let clamped_ttl = requested_ttl_secs.clamp(1, MAX_TRACE_TTL_SECS);
         if let Some(prev) = self.timer_handle.take() {
             prev.abort();
         }
 
-        let plan_opt = {
+        // Удерживаем lock состояния на всё время перекомпиляции и apply_atomic (без TOCTOU-гонок).
+        {
             let mut st = self.state.lock().await;
+            let prev_active = st.nftrace_active;
+            let prev_filter = st.nftrace_filter.clone();
             st.nftrace_active = true;
-            build_recompiled_plan(&st, true)?
-        };
-        if let Some(plan) = plan_opt {
-            apply_plan_blocking(plan).await?;
+            st.nftrace_filter = Some(filter);
+            let plan_opt = match build_recompiled_plan(&st, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    st.nftrace_active = prev_active;
+                    st.nftrace_filter = prev_filter;
+                    return Err(e);
+                }
+            };
+            if let Some(plan) = plan_opt {
+                let nl_lock = Arc::clone(&st.netlink_lock);
+                if let Err(e) = apply_plan_blocking(plan, nl_lock).await {
+                    st.nftrace_active = prev_active;
+                    st.nftrace_filter = prev_filter;
+                    return Err(e);
+                }
+            }
         }
 
         let state_clone = Arc::clone(&self.state);
         self.timer_handle = Some(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(clamped_ttl)).await;
-            let plan_off = {
-                let mut st = state_clone.lock().await;
-                if !st.nftrace_active {
-                    return;
-                }
-                st.nftrace_active = false;
-                build_recompiled_plan(&st, false).ok().flatten()
-            };
-            if let Some(plan) = plan_off {
-                let _ = apply_plan_blocking(plan).await;
+            let mut st = state_clone.lock().await;
+            if !st.nftrace_active {
+                return;
+            }
+            st.nftrace_active = false;
+            st.nftrace_filter = None;
+            if let Ok(Some(plan)) = build_recompiled_plan(&st, false) {
+                let nl_lock = Arc::clone(&st.netlink_lock);
+                let _ = apply_plan_blocking(plan, nl_lock).await;
             }
         }));
 
@@ -88,16 +125,15 @@ impl TraceWatchdog {
         if let Some(prev) = self.timer_handle.take() {
             prev.abort();
         }
-        let plan_opt = {
-            let mut st = self.state.lock().await;
-            if !st.nftrace_active {
-                return Ok(());
-            }
-            st.nftrace_active = false;
-            build_recompiled_plan(&st, false)?
-        };
-        if let Some(plan) = plan_opt {
-            apply_plan_blocking(plan).await?;
+        let mut st = self.state.lock().await;
+        if !st.nftrace_active {
+            return Ok(());
+        }
+        st.nftrace_active = false;
+        st.nftrace_filter = None;
+        if let Some(plan) = build_recompiled_plan(&st, false)? {
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            apply_plan_blocking(plan, nl_lock).await?;
         }
         Ok(())
     }
@@ -112,12 +148,28 @@ fn build_recompiled_plan(
     };
     let mut env_mod = env.clone();
     env_mod.enable_nftrace = enable_trace;
+    env_mod.nftrace_filter = if enable_trace {
+        st.nftrace_filter.clone()
+    } else {
+        None
+    };
+    env_mod.now_unix = Some(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
     let plan = compile_policy_to_nft(ir, &env_mod, &st.table_name)?;
     Ok(Some(plan))
 }
 
-async fn apply_plan_blocking(plan: CompiledNftTable) -> Result<(), PrivilegedError> {
+async fn apply_plan_blocking(
+    plan: CompiledNftTable,
+    nl_lock: Arc<std::sync::Mutex<()>>,
+) -> Result<(), PrivilegedError> {
     tokio::task::spawn_blocking(move || {
+        let _guard = nl_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut client = NftNetlinkClient::open()?;
         client.apply_atomic(&plan)?;
         Ok::<(), PrivilegedError>(())

@@ -4,6 +4,8 @@ node_modules/
 **/node_modules/
 dist/
 **/dist/
+!/ui/gateway-ui/dist/
+!/ui/gateway-ui/dist/**
 *.age
 *.p12
 *.pfx
@@ -17,4 +19,5 @@ dist/
 mkosi.builddir/
 mkosi.cache/
 fuzz/artifacts/
-fuzz/corpus/
+__pycache__/
+*.py[cod]

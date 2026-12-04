@@ -4,7 +4,9 @@ use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use rustix::net::netlink::SocketAddrNetlink;
-use rustix::net::sockopt::{Timeout, set_socket_timeout};
+use rustix::net::sockopt::{
+    Timeout, set_socket_recv_buffer_size, set_socket_send_buffer_size, set_socket_timeout,
+};
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, bind, recv, sendto, socket_with,
 };
@@ -274,6 +276,10 @@ impl NetlinkSocket {
         .map_err(std::io::Error::from)?;
         set_socket_timeout(&fd, Timeout::Recv, Some(Duration::from_secs(5)))
             .map_err(std::io::Error::from)?;
+        // Увеличиваем буферы сокета Netlink до 4 МиБ (best-effort) для крупных транзакций наборов и правил.
+        const NL_SOCK_BUF_BYTES: usize = 4 * 1024 * 1024;
+        let _ = set_socket_send_buffer_size(&fd, NL_SOCK_BUF_BYTES);
+        let _ = set_socket_recv_buffer_size(&fd, NL_SOCK_BUF_BYTES);
         let addr = SocketAddrNetlink::new(0, multicast_groups);
         bind(&fd, &addr).map_err(std::io::Error::from)?;
         Ok(Self { fd, next_seq: 1 })

@@ -4,7 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "HTTPS/REST Control Plane, Bootstrap Token, PBKDF2 + TOTP MFA, Double CSRF, /32 /64 Rate-Limit, Web UI static server"
+description = "HTTPS/REST Control Plane, Bootstrap Token, WebAuthn/CTAP2.1, mTLS x5t#S256, Four-Eyes, RBAC, Double CSRF, /32 /64 Rate-Limit, SSE и Web UI static server"
+
+[features]
+default = []
+appliance-release = [
+    "firewall-crypto/appliance-release",
+    "firewall-config/appliance-release",
+    "firewall-agent/appliance-release",
+]
+dev-mock-hsm = [
+    "firewall-crypto/dev-mock-hsm",
+    "firewall-agent/dev-mock-hsm",
+]
 
 [dependencies]
 aws-lc-rs.workspace = true
@@ -14,18 +26,23 @@ firewall-config.workspace = true
 firewall-crypto.workspace = true
 firewall-diag.workspace = true
 firewall-netlink.workspace = true
+firewall-privileged.workspace = true
 firewall-telemetry.workspace = true
 firewall-update.workspace = true
+hex.workspace = true
 ipnet.workspace = true
 packet-core.workspace = true
 policy-core.workspace = true
 policy-ir.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+age.workspace = true
 firewall-crypto = { workspace = true, features = ["dev-mock-hsm"] }
 tempfile = "3.27.0"
 

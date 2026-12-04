@@ -5,13 +5,18 @@ Requires=firewall-privileged.service
 
 [Service]
 Type=notify
-DynamicUser=yes
+User=_fwagent
+Group=_fwctrl
+SupplementaryGroups=tss
+UMask=0007
 ExecStart=/usr/bin/firewall-agent
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+StateDirectory=firewall
+StateDirectoryMode=0700
 ReadWritePaths=/var/lib/firewall /run/firewall
 SystemCallFilter=@system-service
 WatchdogSec=30

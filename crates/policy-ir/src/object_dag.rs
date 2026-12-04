@@ -1,12 +1,12 @@
 //! Валидация 6 типизированных классов объектов, однородных групп (`Object DAG`, глубина <= 4),
-//! dual-stack разделения и расчёт `in_use` / `ImpactPreview` (`RULE-08`).
+//! dual-stack разделения, разворачивания сервисных групп и расчёт `in_use` / `ImpactPreview` (`RULE-08`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use firewall_config::{
-    AddressFamily, AddressObjectConfig, ClusterSharedConfig, L4Proto, ObjectGroupConfig,
-    ObjectKind, PortRange, ScheduleObjectConfig, ServiceObjectConfig,
+    AddressFamily, AddressObjectConfig, ClusterSharedConfig, IdentityObjectConfig, L4Proto,
+    ObjectGroupConfig, ObjectKind, PortRange, ScheduleObjectConfig, ServiceObjectConfig,
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ impl CompiledAddressSet {
     }
 }
 
-/// Нормализованный объект сервиса (`L4Proto` + порты).
+/// Нормализованный объект сервиса или развёрнутая сервисная группа (`L4Proto` + порты/ICMP-типы).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledService {
     pub id: String,
@@ -79,6 +79,8 @@ pub struct CompiledObjects {
     pub kind_by_id: BTreeMap<String, ObjectKind>,
     pub address_sets: BTreeMap<String, CompiledAddressSet>,
     pub services: BTreeMap<String, CompiledService>,
+    #[serde(default)]
+    pub identity_sets: BTreeMap<String, BTreeSet<String>>,
     pub schedules: BTreeMap<String, ScheduleObjectConfig>,
     pub in_use_refs: BTreeMap<String, Vec<String>>,
 }
@@ -109,6 +111,54 @@ impl CompiledObjects {
     }
 }
 
+/// Возвращает `true`, если протокол L4 имеет порты (`TCP`/`UDP`/`SCTP`).
+#[must_use]
+pub const fn proto_supports_ports(proto: L4Proto) -> bool {
+    matches!(proto, L4Proto::Tcp | L4Proto::Udp | L4Proto::Sctp)
+}
+
+/// Проверяет диапазон портов на корректность (`1..=65535`, `start <= end`).
+pub fn validate_port_ranges(ranges: &[PortRange], path: &str, errors: &mut Vec<ValidationError>) {
+    for pr in ranges {
+        if pr.start == 0 || pr.end == 0 || pr.start > pr.end {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                path,
+                format!(
+                    "некорректный диапазон портов {}..={} (порт 0 и инвертированные границы запрещены)",
+                    pr.start, pr.end
+                ),
+            ));
+        }
+    }
+}
+
+fn register_global_object_id(
+    kind_by_id: &mut BTreeMap<String, ObjectKind>,
+    id: &str,
+    kind: ObjectKind,
+    path: &str,
+    errors: &mut Vec<ValidationError>,
+) {
+    if id.trim().is_empty() {
+        errors.push(ValidationError::new(
+            ValidationCode::ErrInvalidRuleSpec,
+            path,
+            "идентификатор объекта не может быть пустым",
+        ));
+        return;
+    }
+    if let Some(prev_kind) = kind_by_id.insert(id.to_owned(), kind) {
+        errors.push(ValidationError::new(
+            ValidationCode::ErrDuplicateObjectId,
+            path,
+            format!(
+                "дублирующийся глобальный идентификатор объекта '{id}' (уже объявлен как {prev_kind:?})"
+            ),
+        ));
+    }
+}
+
 /// Компилирует и проверяет 6 классов объектов и иерархию однородных групп `Object DAG`.
 pub fn compile_object_dag(
     shared: &ClusterSharedConfig,
@@ -118,32 +168,100 @@ pub fn compile_object_dag(
 
     let mut addr_raw: BTreeMap<&str, &AddressObjectConfig> = BTreeMap::new();
     let mut svc_raw: BTreeMap<&str, &ServiceObjectConfig> = BTreeMap::new();
+    let mut ident_raw: BTreeMap<&str, &IdentityObjectConfig> = BTreeMap::new();
 
     for a in &shared.objects.addresses {
-        out.kind_by_id.insert(a.id.clone(), ObjectKind::Address);
+        let p = format!("objects.addresses.{}", a.id);
+        register_global_object_id(&mut out.kind_by_id, &a.id, ObjectKind::Address, &p, errors);
+        for (start, end) in &a.ranges {
+            match (start, end) {
+                (IpAddr::V4(s4), IpAddr::V4(e4)) => {
+                    if s4 > e4 {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrInvalidRuleSpec,
+                            &p,
+                            format!("инвертированный IPv4 диапазон {s4}..{e4}"),
+                        ));
+                    }
+                }
+                (IpAddr::V6(s6), IpAddr::V6(e6)) => {
+                    if s6 > e6 {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrInvalidRuleSpec,
+                            &p,
+                            format!("инвертированный IPv6 диапазон {s6}..{e6}"),
+                        ));
+                    }
+                }
+                _ => {
+                    errors.push(ValidationError::new(
+                        ValidationCode::ErrInvalidRuleSpec,
+                        &p,
+                        format!("смешение семейств IPv4/IPv6 в диапазоне {start}..{end}"),
+                    ));
+                }
+            }
+        }
         addr_raw.insert(a.id.as_str(), a);
     }
+
     for s in &shared.objects.services {
-        out.kind_by_id.insert(s.id.clone(), ObjectKind::Service);
+        let p = format!("objects.services.{}", s.id);
+        register_global_object_id(&mut out.kind_by_id, &s.id, ObjectKind::Service, &p, errors);
+        validate_port_ranges(&s.dst_ports, &format!("{p}.dst_ports"), errors);
+        validate_port_ranges(&s.src_ports, &format!("{p}.src_ports"), errors);
+        if (!s.dst_ports.is_empty() || !s.src_ports.is_empty()) && !proto_supports_ports(s.protocol)
+        {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                &p,
+                format!("порты не поддерживаются для протокола {:?}", s.protocol),
+            ));
+        }
+        if !s.icmp_types.is_empty() && !matches!(s.protocol, L4Proto::Icmp | L4Proto::Icmpv6) {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                &p,
+                format!(
+                    "icmp_types допустимы только для ICMP/ICMPv6, а не {:?}",
+                    s.protocol
+                ),
+            ));
+        }
         svc_raw.insert(s.id.as_str(), s);
     }
+
     for d in &shared.objects.domains {
-        out.kind_by_id.insert(d.id.clone(), ObjectKind::Domain);
+        let p = format!("objects.domains.{}", d.id);
+        register_global_object_id(&mut out.kind_by_id, &d.id, ObjectKind::Domain, &p, errors);
     }
     for u in &shared.objects.urls {
-        out.kind_by_id.insert(u.id.clone(), ObjectKind::Url);
+        let p = format!("objects.urls.{}", u.id);
+        register_global_object_id(&mut out.kind_by_id, &u.id, ObjectKind::Url, &p, errors);
     }
     for i in &shared.objects.identities {
-        out.kind_by_id.insert(i.id.clone(), ObjectKind::Identity);
+        let p = format!("objects.identities.{}", i.id);
+        register_global_object_id(&mut out.kind_by_id, &i.id, ObjectKind::Identity, &p, errors);
+        out.identity_sets
+            .insert(i.id.clone(), i.subjects.iter().cloned().collect());
+        ident_raw.insert(i.id.as_str(), i);
     }
     for sch in &shared.objects.schedules {
-        out.kind_by_id.insert(sch.id.clone(), ObjectKind::Schedule);
+        let p = format!("objects.schedules.{}", sch.id);
+        register_global_object_id(
+            &mut out.kind_by_id,
+            &sch.id,
+            ObjectKind::Schedule,
+            &p,
+            errors,
+        );
         out.schedules.insert(sch.id.clone(), sch.clone());
     }
 
     let mut group_raw: BTreeMap<&str, &ObjectGroupConfig> = BTreeMap::new();
     for g in &shared.groups {
-        out.kind_by_id.insert(g.id.clone(), g.kind);
+        let p = format!("groups.{}", g.id);
+        register_global_object_id(&mut out.kind_by_id, &g.id, g.kind, &p, errors);
         group_raw.insert(g.id.as_str(), g);
     }
 
@@ -162,18 +280,58 @@ pub fn compile_object_dag(
     }
 
     // Сборка плоских адресных наборов для одиночных объектов и групп с kind == Address
+    // и проверка отсутствия коллизий 32-битного суффикса имён сетов `short_stable_id8`.
+    let mut seen_addr_id8: BTreeMap<String, String> = BTreeMap::new();
     for a in &shared.objects.addresses {
-        out.address_sets
-            .insert(a.id.clone(), build_addr_set_from_object(a));
+        let set = build_addr_set_from_object(a);
+        let id8 = short_stable_id8(&a.id);
+        if let Some(prev) = seen_addr_id8.insert(id8.clone(), a.id.clone())
+            && prev != a.id
+        {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrDuplicateObjectId,
+                format!("objects.addresses.{}", a.id),
+                format!(
+                    "коллизия короткого идентификатора nft-сета ({id8}) между '{}' и '{}'",
+                    prev, a.id
+                ),
+            ));
+        }
+        out.address_sets.insert(a.id.clone(), set);
     }
     for g in &shared.groups {
         if g.kind == ObjectKind::Address {
             let expanded = expand_address_group(g, &addr_raw, &group_raw);
+            let id8 = short_stable_id8(&g.id);
+            if let Some(prev) = seen_addr_id8.insert(id8.clone(), g.id.clone())
+                && prev != g.id
+            {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrDuplicateObjectId,
+                    format!("groups.{}", g.id),
+                    format!(
+                        "коллизия короткого идентификатора nft-сета ({id8}) между '{}' и '{}'",
+                        prev, g.id
+                    ),
+                ));
+            }
             out.address_sets.insert(g.id.clone(), expanded);
+        } else if g.kind == ObjectKind::Identity {
+            let mut seen_groups = BTreeSet::new();
+            let mut subjects = BTreeSet::new();
+            collect_identity_members(
+                g,
+                &ident_raw,
+                &group_raw,
+                &mut seen_groups,
+                &mut subjects,
+                1,
+            );
+            out.identity_sets.insert(g.id.clone(), subjects);
         }
     }
 
-    // Сборка сервисов
+    // Сборка одиночных сервисов и разворачивание сервисных групп (ObjectKind::Service)
     for s in &shared.objects.services {
         out.services.insert(
             s.id.clone(),
@@ -185,6 +343,13 @@ pub fn compile_object_dag(
                 icmp_types: s.icmp_types.clone(),
             },
         );
+    }
+    for g in &shared.groups {
+        if g.kind == ObjectKind::Service
+            && let Some(expanded) = expand_service_group(g, &svc_raw, &group_raw, errors)
+        {
+            out.services.insert(g.id.clone(), expanded);
+        }
     }
 
     out
@@ -277,8 +442,8 @@ fn build_addr_set_from_object(a: &AddressObjectConfig) -> CompiledAddressSet {
     let mut v6_ranges = Vec::new();
     for (s, e) in &a.ranges {
         match (s, e) {
-            (IpAddr::V4(s4), IpAddr::V4(e4)) => v4_ranges.push((*s4, *e4)),
-            (IpAddr::V6(s6), IpAddr::V6(e6)) => v6_ranges.push((*s6, *e6)),
+            (IpAddr::V4(s4), IpAddr::V4(e4)) if s4 <= e4 => v4_ranges.push((*s4, *e4)),
+            (IpAddr::V6(s6), IpAddr::V6(e6)) if s6 <= e6 => v6_ranges.push((*s6, *e6)),
             _ => {}
         }
     }
@@ -337,6 +502,143 @@ fn collect_addr_members(
             acc.dynamic_empty_ok |= sub.dynamic_empty_ok;
         } else if let Some(g) = group_raw.get(m.as_str()) {
             collect_addr_members(g, addr_raw, group_raw, seen, acc, depth + 1);
+        }
+    }
+}
+
+fn collect_identity_members(
+    group: &ObjectGroupConfig,
+    ident_raw: &BTreeMap<&str, &IdentityObjectConfig>,
+    group_raw: &BTreeMap<&str, &ObjectGroupConfig>,
+    seen: &mut BTreeSet<String>,
+    acc: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > MAX_OBJECT_GROUP_DEPTH || !seen.insert(group.id.clone()) {
+        return;
+    }
+    for m in &group.members {
+        if let Some(ident) = ident_raw.get(m.as_str()) {
+            acc.extend(ident.subjects.iter().cloned());
+        } else if let Some(sub_g) = group_raw.get(m.as_str()) {
+            collect_identity_members(sub_g, ident_raw, group_raw, seen, acc, depth + 1);
+        }
+    }
+}
+
+fn normalized_port_ranges(ranges: &[PortRange]) -> Vec<(u16, u16)> {
+    let mut v: Vec<(u16, u16)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn expand_service_group(
+    group: &ObjectGroupConfig,
+    svc_raw: &BTreeMap<&str, &ServiceObjectConfig>,
+    group_raw: &BTreeMap<&str, &ObjectGroupConfig>,
+    errors: &mut Vec<ValidationError>,
+) -> Option<CompiledService> {
+    let mut seen_groups = BTreeSet::new();
+    let mut members: Vec<&ServiceObjectConfig> = Vec::new();
+    collect_service_members(group, svc_raw, group_raw, &mut seen_groups, &mut members, 1);
+    let Some(first) = members.first() else {
+        errors.push(ValidationError::new(
+            ValidationCode::ErrInvalidRuleSpec,
+            format!("groups.{}", group.id),
+            format!("сервисная группа '{}' не может быть пустой", group.id),
+        ));
+        return None;
+    };
+    let proto = first.protocol;
+    let first_src_norm = normalized_port_ranges(&first.src_ports);
+    let any_empty_dst = members.iter().any(|s| s.dst_ports.is_empty());
+    let any_non_empty_dst = members.iter().any(|s| !s.dst_ports.is_empty());
+    let any_empty_icmp = members.iter().any(|s| s.icmp_types.is_empty());
+    let any_non_empty_icmp = members.iter().any(|s| !s.icmp_types.is_empty());
+
+    let mut dst_ports = Vec::new();
+    let mut icmp_types = Vec::new();
+
+    for svc in &members {
+        if svc.protocol != proto {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrObjectKindMismatch,
+                format!("groups.{}", group.id),
+                format!(
+                    "сервисная группа '{}' смешивает разные L4-протоколы ({:?} и {:?})",
+                    group.id, proto, svc.protocol
+                ),
+            ));
+            return None;
+        }
+        if normalized_port_ranges(&svc.src_ports) != first_src_norm {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                format!("groups.{}", group.id),
+                format!(
+                    "сервисная группа '{}' смешивает различающиеся src_ports (недопустимо при плоском объединении)",
+                    group.id
+                ),
+            ));
+            return None;
+        }
+        dst_ports.extend(svc.dst_ports.iter().cloned());
+        for &t in &svc.icmp_types {
+            if !icmp_types.contains(&t) {
+                icmp_types.push(t);
+            }
+        }
+    }
+
+    if proto_supports_ports(proto) && any_empty_dst && any_non_empty_dst {
+        errors.push(ValidationError::new(
+            ValidationCode::ErrInvalidRuleSpec,
+            format!("groups.{}", group.id),
+            format!(
+                "сервисная группа '{}' смешивает сервисы с заданными dst_ports и без dst_ports (любой порт)",
+                group.id
+            ),
+        ));
+        return None;
+    }
+    if matches!(proto, L4Proto::Icmp | L4Proto::Icmpv6) && any_empty_icmp && any_non_empty_icmp {
+        errors.push(ValidationError::new(
+            ValidationCode::ErrInvalidRuleSpec,
+            format!("groups.{}", group.id),
+            format!(
+                "сервисная группа '{}' смешивает ICMP-сервисы с заданными icmp_types и без ограничений",
+                group.id
+            ),
+        ));
+        return None;
+    }
+
+    Some(CompiledService {
+        id: group.id.clone(),
+        protocol: proto,
+        dst_ports,
+        src_ports: first.src_ports.clone(),
+        icmp_types,
+    })
+}
+
+fn collect_service_members<'a>(
+    group: &ObjectGroupConfig,
+    svc_raw: &BTreeMap<&str, &'a ServiceObjectConfig>,
+    group_raw: &BTreeMap<&str, &ObjectGroupConfig>,
+    seen: &mut BTreeSet<String>,
+    acc: &mut Vec<&'a ServiceObjectConfig>,
+    depth: usize,
+) {
+    if depth > MAX_OBJECT_GROUP_DEPTH || !seen.insert(group.id.clone()) {
+        return;
+    }
+    for m in &group.members {
+        if let Some(&svc) = svc_raw.get(m.as_str()) {
+            acc.push(svc);
+        } else if let Some(&sub_g) = group_raw.get(m.as_str()) {
+            collect_service_members(sub_g, svc_raw, group_raw, seen, acc, depth + 1);
         }
     }
 }

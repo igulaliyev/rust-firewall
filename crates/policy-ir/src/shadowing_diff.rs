@@ -86,9 +86,26 @@ fn rule_subsumes(earlier: &CompiledRule, later: &CompiledRule, objs: &CompiledOb
         return false;
     }
 
-    // Порты
+    // Порты назначения, исходные порты, ICMP-типы и IPv6-суффикс
     if !earlier.destination_ports.is_empty()
         && !ports_subsume(&earlier.destination_ports, &later.destination_ports)
+    {
+        return false;
+    }
+    if !earlier.src_ports.is_empty() && !ports_subsume(&earlier.src_ports, &later.src_ports) {
+        return false;
+    }
+    if !earlier.icmp_types.is_empty()
+        && (later.icmp_types.is_empty()
+            || !later
+                .icmp_types
+                .iter()
+                .all(|t| earlier.icmp_types.contains(t)))
+    {
+        return false;
+    }
+    if earlier.destination_ipv6_suffix.is_some()
+        && earlier.destination_ipv6_suffix != later.destination_ipv6_suffix
     {
         return false;
     }
