@@ -3,10 +3,24 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Rust Firewall — Локальная консоль управления</title>
+  <title>Rust Firewall — Локальная консоль управления (P1 Enterprise)</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <!-- Safety Chrome: Read-Only HA Standby Banner -->
+  <div id="standby-ro-banner" class="banner hidden">
+    <span><strong>HA STANDBY (READ-ONLY):</strong> узел находится в пассивном режиме. Любые изменения конфигурации заблокированы — переключитесь на Active-узел.</span>
+  </div>
+
+  <!-- Safety Chrome: Active Full-Payload PCAP Banner (DIAG-04) -->
+  <div id="pcap-full-banner" class="banner hidden">
+    <span><strong>ВНИМАНИЕ (DIAG-04):</strong> активен захват Full-Payload PCAP (причина: <strong id="pcap-banner-reason"></strong>, истекает: <strong id="pcap-banner-exp"></strong>)</span>
+    <div class="banner-actions">
+      <button id="btn-stop-full-pcap" type="button" class="btn-danger">Остановить Full-Payload</button>
+    </div>
+  </div>
+
+  <!-- Safety Chrome: Commit-Confirm Banner -->
   <div id="commit-confirm-banner" class="banner hidden">
     <span>Ожидает подтверждения коммит <strong id="pending-id"></strong> (осталось <strong id="pending-ttl"></strong> с)</span>
     <div class="banner-actions">
@@ -16,8 +30,9 @@
   </div>
 
   <header class="topbar">
-    <h1>Rust XDP/NFT Firewall (P0 Appliance)</h1>
+    <h1>Rust XDP/NFT Firewall (P1 Enterprise Appliance)</h1>
     <div class="topbar-actions">
+      <div id="ha-role-badge" class="badge">HA: Active</div>
       <div id="auth-status" class="badge">Не авторизован</div>
       <button id="btn-logout" type="button" class="btn-secondary hidden">Выйти</button>
     </div>
@@ -25,7 +40,7 @@
 
   <main class="container">
     <section id="auth-panel" class="card">
-      <h2>Вход / Первичная инициализация (OOBE + MFA)</h2>
+      <h2>Вход / Первичная инициализация (OOBE + MFA + FIDO2)</h2>
       <div class="grid-2">
         <form id="bootstrap-form">
           <h3>OOBE Bootstrap (одноразовый токен)</h3>
@@ -48,6 +63,11 @@
       <nav class="tabs">
         <button data-tab="dashboard" type="button" class="tab active">Дашборд</button>
         <button data-tab="policy" type="button" class="tab">Политика и NAT</button>
+        <button data-tab="drafts" type="button" class="tab">Multi-Draft и Four-Eyes</button>
+        <button data-tab="routing" type="button" class="tab">Multi-WAN, BIRD 2 и QoS</button>
+        <button data-tab="security" type="button" class="tab">IPS, TI и DNS</button>
+        <button data-tab="ha" type="button" class="tab">HA Кластер</button>
+        <button data-tab="monitor" type="button" class="tab">Live Monitor</button>
         <button data-tab="simulator" type="button" class="tab">Симулятор</button>
         <button data-tab="diag" type="button" class="tab">Диагностика и Бэкап</button>
       </nav>
@@ -70,7 +90,7 @@
           <label>Окно подтверждения (сек):
             <input id="stage-ttl" type="number" min="5" max="3600" value="120" required />
           </label>
-          <button type="submit" class="btn-primary">Применить с Commit-Confirm</button>
+          <button type="submit" class="btn-primary mutating-btn">Применить с Commit-Confirm</button>
         </form>
         <h2>Мгновенный отзыв (CtRuleLabel / CIDR / Субъект)</h2>
         <form id="revoke-form" class="inline-form">
@@ -78,13 +98,61 @@
           <input id="revoke-gen" type="number" min="1" placeholder="rule_gen (опц.)" />
           <input id="revoke-cidr" type="text" placeholder="CIDR (напр. 203.0.113.5/32)" />
           <input id="revoke-subject" type="text" placeholder="subject (напр. admin2)" />
-          <button type="submit" class="btn-danger">Отозвать немедленно</button>
+          <button type="submit" class="btn-danger mutating-btn">Отозвать немедленно</button>
         </form>
         <pre id="policy-msg"></pre>
       </div>
 
+      <div id="tab-drafts" class="card tab-content hidden">
+        <h2>Multi-Draft Staging (до 16 черновиков) и Асинхронный Four-Eyes (24ч)</h2>
+        <button id="btn-drafts-refresh" type="button" class="btn-secondary">Обновить список черновиков</button>
+        <pre id="drafts-list-out"></pre>
+        <form id="draft-save-form" class="grid-2">
+          <label>Draft ID: <input id="draft-id" value="d-enterprise-1" required /></label>
+          <label>Название: <input id="draft-name" value="P1 Policy Update" required /></label>
+          <label>If-Match ETag (опц.): <input id="draft-etag" placeholder='"d-1-..."' /></label>
+          <label>FirewallConfig JSON: <textarea id="draft-json" rows="5" required></textarea></label>
+          <button type="submit" class="btn-primary mutating-btn">Сохранить черновик</button>
+        </form>
+        <div class="inline-form">
+          <button id="btn-draft-diff" type="button" class="btn-secondary">Semantic Diff + Canary</button>
+          <button id="btn-draft-propose" type="button" class="btn-primary mutating-btn">Заморозить Four-Eyes (24ч)</button>
+        </div>
+        <form id="draft-approve-form" class="inline-form">
+          <input id="fe-proposal-id" placeholder="proposal_id" required />
+          <input id="fe-action-hash" placeholder="action_hash_hex (SHA-256)" required />
+          <button type="submit" class="btn-primary mutating-btn">Утвердить (2-й администратор)</button>
+        </form>
+        <pre id="drafts-out"></pre>
+      </div>
+
+      <div id="tab-routing" class="card tab-content hidden">
+        <h2>Multi-WAN PBR, BIRD 2 (RFC 8212/9234), QoS (CAKE/HTB) и TX-Only Mirroring</h2>
+        <p class="muted">7-уровневая RPDB (pref 0, 100, 105, 200, 300, 400, 500), Hairpin NAT, RTPROT_FIREWALL=186, vrf-telemetry=251.</p>
+        <pre id="routing-summary"></pre>
+      </div>
+
+      <div id="tab-security" class="card tab-content hidden">
+        <h2>Двухконтурный IPS (L7 Guard + Suricata), Threat Intelligence и Protective DNS</h2>
+        <p class="muted">Контур 1: 0 caps (SCM_RIGHTS NFQUEUE), TLS 1.2/1.3, QUIC v1/v2, JA4/JA4S/JA4X, двусторонний Stream Bypass. DNS: Raw L1, NXDOMAIN + RFC 8914 EDE 15/17, ECH strip (AD=0).</p>
+        <pre id="security-summary"></pre>
+      </div>
+
+      <div id="tab-ha" class="card tab-content hidden">
+        <h2>Нативный Active/Passive HA Кластер (без VRRP/Keepalived)</h2>
+        <p class="muted">preempt: false, All-or-Nothing Sync Group, witness в vrf-mgmt, кадры синхронизации &lt;= 1360 Б, внешний userspace-кэш conntrack.</p>
+        <pre id="ha-summary"></pre>
+      </div>
+
+      <div id="tab-monitor" class="card tab-content hidden">
+        <h2>Live Monitor (HeavyKeeper Top-K в RAM &lt;= 48 МБ, Zero-Disk-Write, 204 Diode)</h2>
+        <canvas id="topk-canvas" width="640" height="220"></canvas>
+        <button id="btn-redraw-monitor" type="button" class="btn-secondary">Обновить график Top-K / SoftIRQ</button>
+        <pre id="monitor-metrics-out"></pre>
+      </div>
+
       <div id="tab-simulator" class="card tab-content hidden">
-        <h2>Packet Flow Simulator</h2>
+        <h2>Packet Flow Simulator (Multi-WAN + Posture + Revocation)</h2>
         <form id="sim-form" class="grid-2">
           <label>Src IP: <input id="sim-src" value="10.0.0.10" required /></label>
           <label>Dst IP: <input id="sim-dst" value="198.51.100.100" required /></label>
@@ -96,8 +164,24 @@
       </div>
 
       <div id="tab-diag" class="card tab-content hidden">
-        <h2>Диагностика (Headers-Only PCAP) и PQC DR Бэкап</h2>
-        <button id="btn-diag" type="button" class="btn-secondary">Запросить санитизированный Diag Bundle</button>
+        <h2>Диагностика (Filter AST, Headers-Only / Full-Payload PCAP) и PQC DR Бэкап</h2>
+        <div class="inline-form">
+          <button id="btn-diag" type="button" class="btn-secondary">Санитизированный Diag Bundle</button>
+          <button id="btn-pcap-banner" type="button" class="btn-secondary">Проверить статус PCAP (DIAG-04)</button>
+        </div>
+        <h3>Активация Full-Payload PCAP (&lt;= 384 МиБ, Step-Up FIDO2 + Incident Reason)</h3>
+        <form id="full-pcap-form" class="inline-form">
+          <input id="pcap-reason" type="text" placeholder="Номер инцидента (напр. INC-2026-042)" required />
+          <label><input id="pcap-fido2" type="checkbox" /> FIDO2 Step-Up подтверждён</label>
+          <button type="submit" class="btn-danger mutating-btn">Включить Full-Payload</button>
+        </form>
+        <h3>Безопасный Filter AST (без regex и без сырого BPF)</h3>
+        <form id="ast-form" class="inline-form">
+          <input id="ast-src-cidr" type="text" value="10.0.0.0/8" placeholder="Src CIDR" />
+          <input id="ast-dst-port" type="number" value="443" placeholder="Dst Port" />
+          <input id="ast-sni" type="text" value="example.com" placeholder="SNI Suffix" />
+          <button type="submit" class="btn-secondary">Сформировать JSON AST</button>
+        </form>
         <pre id="diag-out"></pre>
         <h3>Экспорт постквантового DR-бэкапа (age1pq1)</h3>
         <form id="backup-form" class="inline-form">

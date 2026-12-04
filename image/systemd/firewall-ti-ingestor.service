@@ -1,0 +1,28 @@
+[Unit]
+Description=Rust Firewall Threat Intelligence & GeoIP MMDB Ingestor
+After=network-online.target firewall-agent.service
+
+[Service]
+Type=simple
+User=_fwti
+Group=_fwctrl
+UMask=0007
+ExecStart=/usr/bin/firewall-ti-ingestor
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RuntimeDirectory=firewall-ti
+RuntimeDirectoryMode=0750
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryMax=256M
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

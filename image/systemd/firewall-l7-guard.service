@@ -1,0 +1,29 @@
+[Unit]
+Description=Rust Firewall Layer-1 Inline IPS (firewall-l7-guard, 0 capabilities via SCM_RIGHTS)
+After=firewall-privileged.service
+Requires=firewall-privileged.service
+
+[Service]
+Type=simple
+User=_fwl7
+Group=_fwctrl
+UMask=0007
+ExecStart=/usr/bin/firewall-l7-guard
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RuntimeDirectory=firewall-l7-guard
+RuntimeDirectoryMode=0750
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryMax=128M
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

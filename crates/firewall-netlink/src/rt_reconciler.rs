@@ -529,7 +529,7 @@ impl RtNetlinkClient {
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
             seq,
         );
-        buf.push_ifinfomsg(AF_UNSPEC, 0, IFF_UP, IFF_UP);
+        buf.push_ifinfomsg(AF_UNSPEC, 0, 0, 0);
         buf.attr_str(IFLA_IFNAME, name);
         buf.nested(IFLA_LINKINFO, |li| {
             li.attr_str(IFLA_INFO_KIND, kind);
@@ -546,7 +546,7 @@ impl RtNetlinkClient {
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
             seq,
         );
-        buf.push_ifinfomsg(AF_UNSPEC, 0, IFF_UP, IFF_UP);
+        buf.push_ifinfomsg(AF_UNSPEC, 0, 0, 0);
         buf.attr_str(IFLA_IFNAME, name);
         let mode_u8 = match bond.mode {
             BondMode::Ieee8023ad => 4u8,
@@ -602,7 +602,7 @@ impl RtNetlinkClient {
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
             seq2,
         );
-        buf.push_ifinfomsg(AF_UNSPEC, slave_ifindex, IFF_UP, IFF_UP);
+        buf.push_ifinfomsg(AF_UNSPEC, slave_ifindex, 0, 0);
         buf.attr_ne32(IFLA_MASTER, u32::try_from(bond_ifindex).unwrap_or(0));
         buf.end_nlmsg(m2);
         self.sock.transact_ack(buf.as_slice(), &[seq2])
@@ -621,7 +621,7 @@ impl RtNetlinkClient {
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
             seq,
         );
-        buf.push_ifinfomsg(AF_UNSPEC, 0, IFF_UP, IFF_UP);
+        buf.push_ifinfomsg(AF_UNSPEC, 0, 0, 0);
         buf.attr_str(IFLA_IFNAME, name);
         buf.nested(IFLA_LINKINFO, |li| {
             li.attr_str(IFLA_INFO_KIND, "xfrm");
@@ -642,7 +642,7 @@ impl RtNetlinkClient {
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
             seq,
         );
-        buf.push_ifinfomsg(AF_UNSPEC, 0, IFF_UP, IFF_UP);
+        buf.push_ifinfomsg(AF_UNSPEC, 0, 0, 0);
         buf.attr_str(IFLA_IFNAME, name);
         buf.nested(IFLA_LINKINFO, |li| {
             li.attr_str(IFLA_INFO_KIND, "vrf");
@@ -668,7 +668,7 @@ impl RtNetlinkClient {
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
             seq,
         );
-        buf.push_ifinfomsg(AF_UNSPEC, 0, IFF_UP, IFF_UP);
+        buf.push_ifinfomsg(AF_UNSPEC, 0, 0, 0);
         buf.attr_str(IFLA_IFNAME, name);
         buf.attr_ne32(IFLA_LINK, u32::try_from(parent_ifindex).unwrap_or(0));
         buf.nested(IFLA_LINKINFO, |li| {

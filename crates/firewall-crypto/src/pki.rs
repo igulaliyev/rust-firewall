@@ -17,10 +17,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use picky_asn1::bit_string::BitString;
 use picky_asn1::date::UTCTime;
+use picky_asn1::restricted_string::Ia5String;
 use picky_asn1::wrapper::{BitStringAsn1, ExplicitContextTag0, ExplicitContextTag3, IntegerAsn1};
 use picky_asn1_x509::{
     AlgorithmIdentifier, Certificate, ExtendedKeyUsage, Extension, ExtensionView, Extensions,
-    KeyUsage, Name, SubjectPublicKeyInfo, TbsCertificate, Time, Validity, Version, oids,
+    GeneralName, KeyUsage, Name, SubjectPublicKeyInfo, TbsCertificate, Time, Validity, Version,
+    oids,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -236,6 +238,75 @@ impl ManagementClientCa {
             serial_hex,
             cert_der,
             private_key_pkcs8_der: Zeroizing::new(client_pkcs8.as_ref().to_vec()),
+            x5t_s256,
+            not_before_unix: now_unix,
+            not_after_unix: not_after,
+        })
+    }
+
+    /// Выпускает серверный X.509 v3 сертификат (`CA=false`, `EKU=serverAuth`, `SAN=DNS:<dns_name>`)
+    /// для `DoT`, `HA mTLS` и `Companion VM` диода телеметрии.
+    pub fn issue_server_cert(
+        &self,
+        dns_name: &str,
+        now_unix: u64,
+        ttl_secs: u64,
+    ) -> Result<IssuedClientCert, CryptoError> {
+        if dns_name.trim().is_empty() || ttl_secs == 0 {
+            return Err(CryptoError::SigningFailed(
+                "некорректные параметры выпуска серверного сертификата".to_owned(),
+            ));
+        }
+        let rng = SystemRandom::new();
+        let srv_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|e| CryptoError::SigningFailed(format!("server P-256 keygen: {e}")))?;
+        let srv_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, srv_pkcs8.as_ref())
+            .map_err(|e| CryptoError::SigningFailed(format!("server P-256 load: {e}")))?;
+
+        let serial = random_positive_serial()?;
+        let serial_hex = bytes_to_hex(serial.as_unsigned_bytes_be());
+        let not_after = now_unix.saturating_add(ttl_secs);
+        let mut ku = KeyUsage::new(1);
+        ku.set_digital_signature(true);
+
+        let ia5 = Ia5String::from_string(dns_name.to_owned())
+            .map_err(|e| CryptoError::SigningFailed(format!("SAN DNS Ia5String: {e}")))?;
+        let san_ext = Extension::new_subject_alt_name(vec![GeneralName::DnsName(ia5.into())]);
+
+        let tbs = TbsCertificate {
+            version: ExplicitContextTag0(Version::V3),
+            serial_number: serial,
+            signature: AlgorithmIdentifier::new_ecdsa_with_sha256(),
+            issuer: self.ca_cert.tbs_certificate.subject.clone(),
+            validity: Validity {
+                not_before: unix_to_asn1_time(now_unix)?,
+                not_after: unix_to_asn1_time(not_after)?,
+            },
+            subject: Name::new_common_name(dns_name),
+            subject_public_key_info: SubjectPublicKeyInfo::new_ec_key(
+                oids::secp256r1(),
+                BitString::with_bytes(srv_key.public_key().as_ref().to_vec()),
+            ),
+            extensions: ExplicitContextTag3(Extensions(vec![
+                Extension::new_basic_constraints(false, None),
+                Extension::new_key_usage(ku),
+                Extension::new_extended_key_usage(ExtendedKeyUsage::new(vec![
+                    oids::kp_server_auth(),
+                ])),
+                san_ext,
+            ])),
+        };
+
+        let cert = sign_tbs_certificate(tbs, &self.ca_key)?;
+        let cert_der = picky_asn1_der::to_vec(&cert)
+            .map_err(|e| CryptoError::SigningFailed(format!("server cert DER encode: {e}")))?;
+        let x5t_s256 = compute_rfc8705_x5t_s256(&cert_der);
+
+        Ok(IssuedClientCert {
+            common_name: dns_name.to_owned(),
+            serial_hex,
+            cert_der,
+            private_key_pkcs8_der: Zeroizing::new(srv_pkcs8.as_ref().to_vec()),
             x5t_s256,
             not_before_unix: now_unix,
             not_after_unix: not_after,

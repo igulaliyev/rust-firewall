@@ -3,6 +3,7 @@
 pub mod error;
 pub mod ipc_server;
 pub mod multi_draft;
+pub mod posture_ssf;
 pub mod saga;
 pub mod sshd_gen;
 pub mod time_floor;
@@ -16,6 +17,11 @@ pub use ipc_server::{
 pub use multi_draft::{
     ASYNC_FOUR_EYES_TTL_SECS, AsyncFourEyesProposal, DraftError, DraftSummary, MAX_NAMED_DRAFTS,
     MultiDraftStore, NamedDraft, SemanticDiffReport, compute_draft_action_hash,
+};
+pub use posture_ssf::{
+    DEFAULT_BLAST_RADIUS_MAX_PERCENT, PerNodeSsfTracker, PostureApplyResult, PostureError,
+    PostureFeedEngine, PostureFeedPayload, SignedPostureEnvelope, SsfRevocationEvent,
+    sign_posture_payload,
 };
 pub use saga::{
     CommitOutcome, DataplaneExecutor, DirectNetlinkExecutor, PendingCommitState,
@@ -557,6 +563,107 @@ mod tests {
             ),
             Err(DraftError::ProposalInvalidated(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn posture_feed_verifies_raw_hybrid_sig_before_json_blast_radius_and_per_node_ssf()
+    -> Result<(), AgentError> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let signer = HybridKeyPair::generate()?;
+        let mut eng = PostureFeedEngine::new(
+            signer.public_key(),
+            vec![net("10.99.0.0/24")],
+            300,
+            DEFAULT_BLAST_RADIUS_MAX_PERCENT,
+        );
+
+        // 1. Повреждённый JSON с поддельной подписью ОБЯЗАН быть отклонён ошибкой SignatureInvalid ДО JSON-парсинга!
+        let bad_payload = PostureFeedPayload {
+            monotonic_sequence: 1,
+            issued_at_unix: 1000,
+            total_managed_endpoints: 100,
+            compliant_cidrs: vec![],
+            quarantine_cidrs: vec![net("10.10.0.50/32")],
+        };
+        let mut tampered = sign_posture_payload(&signer, &bad_payload)
+            .unwrap_or_else(|e| panic!("sign failed: {e}"));
+        tampered.payload_jcs_b64 =
+            base64::engine::general_purpose::STANDARD.encode(b"{{{{NOT_JSON");
+        assert!(matches!(
+            eng.ingest_signed_envelope(&tampered, 1010),
+            Err(PostureError::SignatureInvalid(_))
+        ));
+
+        // 2. Валидный конверт: never_block_allowlist (10.99.0.10) вычитается, новая жертва 10.10.0.50 идёт на flush!
+        let ok_payload = PostureFeedPayload {
+            monotonic_sequence: 1,
+            issued_at_unix: 1000,
+            total_managed_endpoints: 100,
+            compliant_cidrs: vec![net("10.10.0.0/24")],
+            quarantine_cidrs: vec![net("10.10.0.50/32"), net("10.99.0.10/32")],
+        };
+        let env1 = sign_posture_payload(&signer, &ok_payload).unwrap_or_else(|e| panic!("{e}"));
+        let res1 = eng
+            .ingest_signed_envelope(&env1, 1010)
+            .unwrap_or_else(|e| panic!("ingest failed: {e}"));
+        assert_eq!(res1.quarantine_cidrs, vec![net("10.10.0.50/32")]);
+        assert_eq!(
+            res1.newly_quarantined_for_ct_flush,
+            vec![net("10.10.0.50/32")]
+        );
+
+        // 3. Replay той же последовательности отклоняется!
+        assert!(matches!(
+            eng.ingest_signed_envelope(&env1, 1020),
+            Err(PostureError::StaleSequence { .. })
+        ));
+
+        // 4. Blast Radius > 5% (6 из 100 узлов) -> POSTURE_BLAST_RADIUS_EXCEEDED!
+        let blast_payload = PostureFeedPayload {
+            monotonic_sequence: 2,
+            issued_at_unix: 1020,
+            total_managed_endpoints: 100,
+            compliant_cidrs: vec![],
+            quarantine_cidrs: (1..=6).map(|i| net(&format!("10.10.0.{i}/32"))).collect(),
+        };
+        let env_blast =
+            sign_posture_payload(&signer, &blast_payload).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(
+            eng.ingest_signed_envelope(&env_blast, 1025),
+            Err(PostureError::BlastRadiusExceeded { .. })
+        ));
+
+        // 5. Per-node OpenID SSF Poll (stream_node_a vs stream_node_b независимы)
+        let hdr_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#);
+        let claims_b64 = URL_SAFE_NO_PAD.encode(
+            br#"{"iat":1050,"events":{"https://schemas.openid.net/secevent/caep/event-type/session-revoked":{"subject":{"email":"compromised@corp.test"}}}}"#,
+        );
+        let jwt = format!("{hdr_b64}.{claims_b64}.sig");
+        let poll_body = serde_json::json!({ "sets": { "jti-999": jwt } }).to_string();
+
+        let mut node_a = PerNodeSsfTracker::new("stream_node_a");
+        let mut node_b = PerNodeSsfTracker::new("stream_node_b");
+        let ev_a = node_a
+            .process_poll_response_json(poll_body.as_bytes())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let ev_b = node_b
+            .process_poll_response_json(poll_body.as_bytes())
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(ev_a.len(), 1);
+        assert_eq!(ev_a[0].subject, "compromised@corp.test");
+        assert_eq!(ev_a[0].stream_id, "stream_node_a");
+        assert_eq!(ev_b.len(), 1);
+        assert_eq!(ev_b[0].stream_id, "stream_node_b");
+        // Повторный опрос того же jti на node_a дедуплицируется
+        assert!(
+            node_a
+                .process_poll_response_json(poll_body.as_bytes())
+                .unwrap_or_default()
+                .is_empty()
+        );
         Ok(())
     }
 }

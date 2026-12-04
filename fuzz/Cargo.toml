@@ -10,11 +10,16 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+zeroize = { version = "1.9.2", features = ["derive", "serde"] }
 packet-core = { path = "../crates/packet-core" }
 firewall-crypto = { path = "../crates/firewall-crypto" }
 firewall-config = { path = "../crates/firewall-config" }
 firewall-netlink = { path = "../crates/firewall-netlink" }
 firewall-cli = { path = "../crates/firewall-cli" }
+firewall-l7-guard = { path = "../crates/firewall-l7-guard" }
+firewall-dns-proxy = { path = "../crates/firewall-dns-proxy" }
+firewall-ti-ingestor = { path = "../crates/firewall-ti-ingestor" }
+firewall-ha = { path = "../crates/firewall-ha" }
 
 [workspace]
 members = ["."]
@@ -46,5 +51,29 @@ doc = false
 [[bin]]
 name = "fuzz_ssh_dispatch"
 path = "fuzz_targets/fuzz_ssh_dispatch.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_tls_quic_ja4"
+path = "fuzz_targets/fuzz_tls_quic_ja4.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_dns_wire_ede"
+path = "fuzz_targets/fuzz_dns_wire_ede.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_mmdb_and_ti_feeds"
+path = "fuzz_targets/fuzz_mmdb_and_ti_feeds.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ha_sync_frame"
+path = "fuzz_targets/fuzz_ha_sync_frame.rs"
 test = false
 doc = false

@@ -1,6 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+export PATH := env_var_or_default("HOME", "/root") + "/.cargo/bin:" + env_var("PATH")
 export CARGO := env_var_or_default("CARGO", "cargo")
+export NIGHTLY_CARGO := env_var_or_default("NIGHTLY_CARGO", "/home/ilking/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin/cargo")
 
 # Базовая проверка форматирования, компиляции, clippy, appliance-release, лицензий и Zero-Shell
 check:
@@ -14,24 +16,28 @@ check:
 lint-zero-shell:
     python3 scripts/check_zero_shell.py
 
-# Юнит-тесты и swtpm-тесты всего workspace
+# Юнит-тесты и swtpm-тесты всего workspace (все 18 крейтов)
 test-unit:
     {{CARGO}} test --workspace
 
-# Дифференциальный тест Round-Trip Equivalence Oracle в изолированных netns (Linux 6.12 + sudo)
+# Дифференциальный тест P0 Round-Trip Equivalence Oracle в изолированных netns (Linux 6.12 + sudo)
 test-diff-netns:
     FW_RUN_NETNS_TESTS=1 {{CARGO}} test -p firewall-privileged --test oracle_netns -- --nocapture
 
-# Smoke-тест всех 5 фаззеров (требует nightly + cargo-fuzz)
+# Дифференциальный тест P1 Enterprise Netlink Oracle в изолированных netns (bond, 802.1ad, VRF 251, RPDB, TC, NFQUEUE SCM_RIGHTS, HA)
+test-diff-netns-p1:
+    FW_RUN_NETNS_TESTS=1 {{CARGO}} test -p firewall-privileged --test oracle_p1_netns -- --nocapture
+
+# Smoke-тест всех 9 фаззеров (5 P0 + 4 P1, требует nightly + cargo-fuzz)
 fuzz-smoke:
-    @echo "Запуск smoke-тестов fuzz/ (ASan/UBSan, -runs=2000 -rss_limit_mb=512)"
-    for target in fuzz_packet_core fuzz_yaml_guard fuzz_jcs_hybrid_sig fuzz_netlink_decoder fuzz_ssh_dispatch; do \
-        {{CARGO}} +nightly fuzz run --fuzz-dir fuzz "$$target" -- -runs=2000 -rss_limit_mb=512; \
+    @echo "Запуск smoke-тестов fuzz/ (9 целей, ASan/UBSan, -runs=2000 -rss_limit_mb=512)"
+    for target in fuzz_packet_core fuzz_yaml_guard fuzz_jcs_hybrid_sig fuzz_netlink_decoder fuzz_ssh_dispatch fuzz_tls_quic_ja4 fuzz_dns_wire_ede fuzz_mmdb_and_ti_feeds fuzz_ha_sync_frame; do \
+        RUSTUP_TOOLCHAIN=nightly {{NIGHTLY_CARGO}} fuzz run --fuzz-dir fuzz "$target" -- -runs=2000 -rss_limit_mb=512; \
     done
 
 # Сборка air-gapped Web UI (0 байт Node.js на устройстве)
 ui-build:
-    pnpm --dir ui/gateway-ui install --frozen-lockfile --ignore-scripts
+    test -x ui/gateway-ui/node_modules/.bin/tsc || pnpm --dir ui/gateway-ui install --frozen-lockfile --ignore-scripts
     pnpm --dir ui/gateway-ui run typecheck
     pnpm --dir ui/gateway-ui run build
 
@@ -50,3 +56,6 @@ image-release: ui-build
 
 # Полный P0 MVP Release Gate
 release-gate: check test-unit ui-build test-diff-netns fuzz-smoke image-summary
+
+# Полный P1 Enterprise Release Gate (включает все 18 крейтов, 9 фаззеров и Linux 6.12 P0+P1 netns оракулы)
+release-gate-p1: check test-unit ui-build test-diff-netns test-diff-netns-p1 fuzz-smoke image-summary

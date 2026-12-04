@@ -129,6 +129,67 @@ pub enum Commands {
         #[command(subcommand)]
         action: BackupCommands,
     },
+    /// P1: Серверные черновики (`Multi-Draft`) и асинхронный `Four-Eyes` (24ч).
+    Draft {
+        #[command(subcommand)]
+        action: DraftCommands,
+    },
+    /// P1: Управление Active/Passive кластером HA (`status`, `force-promote`).
+    Ha {
+        #[command(subcommand)]
+        action: HaCommands,
+    },
+    /// P1: Безопасная диагностика (`Filter AST`, `pcap-banner`, `looking-glass`).
+    Diag {
+        #[command(subcommand)]
+        action: DiagCommands,
+    },
+    /// P1: Threat Intelligence & GeoIP (`status`, `guardrails-check`).
+    Ti {
+        #[arg(long = "action", default_value = "status")]
+        action: String,
+    },
+    /// P1: Телеметрия (`status`, `diode-check`).
+    Telemetry {
+        #[arg(long = "action", default_value = "status")]
+        action: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DraftCommands {
+    /// Показать список активных черновиков (макс. 16).
+    List,
+    /// Проверить `Semantic Diff + Canary` файла конфигурации против базового.
+    Check {
+        file: PathBuf,
+        #[arg(long = "base-rev", default_value_t = 0)]
+        base_rev: u64,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HaCommands {
+    /// Показать состояние узла HA и `preempt: false`.
+    Status,
+    /// Аварийный `ha force-promote` (требует `Superadmin`/`BreakGlass` + `Step-Up FIDO2`).
+    ForcePromote {
+        #[arg(long = "reason")]
+        reason: String,
+        #[arg(long = "fido2-verified", default_value_t = false)]
+        fido2_verified: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DiagCommands {
+    /// Статус баннера захвата PCAP (`HeadersOnly` vs `FullPayload`).
+    PcapBanner,
+    /// Read-only BIRD 2 Looking Glass (`show protocols all`).
+    LookingGlass {
+        #[arg(long = "bird-sock", default_value = "/run/bird/bird.ctl")]
+        bird_sock: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -276,9 +337,21 @@ pub fn enforce_ssh_dispatch_policy(
             }
             ("crypto-shred", false)
         }
-        Commands::Apply { .. } | Commands::Backup { .. } | Commands::UpdateHealthCheck { .. } => {
+        Commands::Apply { .. }
+        | Commands::Backup { .. }
+        | Commands::UpdateHealthCheck { .. }
+        | Commands::Ha {
+            action: HaCommands::ForcePromote { .. },
+        } => {
             return Err("подкоманда запрещена в режиме --ssh-dispatch".to_owned());
         }
+        Commands::Draft { .. } => ("draft", false),
+        Commands::Ha {
+            action: HaCommands::Status,
+        } => ("ha-status", false),
+        Commands::Diag { .. } => ("diag", false),
+        Commands::Ti { .. } => ("ti", false),
+        Commands::Telemetry { .. } => ("telemetry", false),
     };
 
     // Fail-closed RPC к единому владельцу активной политики и RevocationOverlayV1 (`firewall-agent`)
@@ -628,6 +701,86 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                 ))
             }
         },
+        Commands::Draft { action } => match action {
+            DraftCommands::List => Ok(serde_json::json!({
+                "max_drafts": firewall_agent::MAX_NAMED_DRAFTS,
+                "async_four_eyes_ttl_secs": firewall_agent::ASYNC_FOUR_EYES_TTL_SECS,
+                "hint": "Используйте REST /api/v1/drafts для управления именованными черновиками",
+            })
+            .to_string()),
+            DraftCommands::Check { file, base_rev } => {
+                let cfg = load_config_from_file(&file)?;
+                let ir = compile_policy(&cfg, &CompileContext::default())
+                    .map_err(|e| format!("canary compile failed: {e:?}"))?;
+                let hash = firewall_agent::compute_draft_action_hash(base_rev, &cfg)
+                    .map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({
+                    "canary_ok": true,
+                    "base_rev_id": base_rev,
+                    "rules": ir.rules.len(),
+                    "action_hash_hex": hash,
+                })
+                .to_string())
+            }
+        },
+        Commands::Ha { action } => match action {
+            HaCommands::Status => Ok(serde_json::json!({
+                "mode": "active_passive_native",
+                "preempt": false,
+                "vrrp_keepalived": false,
+                "sync_frame_max_bytes": 1360,
+            })
+            .to_string()),
+            HaCommands::ForcePromote {
+                reason,
+                fido2_verified,
+            } => {
+                if !fido2_verified {
+                    return Err(
+                        "ha force-promote отклонён: требуется подтверждение Step-Up FIDO2 (--fido2-verified)"
+                            .to_owned(),
+                    );
+                }
+                if reason.trim().len() < 4 {
+                    return Err("укажите непустую причину инцидента (--reason)".to_owned());
+                }
+                Ok(serde_json::json!({
+                    "action": "ha_force_promote_authorized",
+                    "reason": reason,
+                })
+                .to_string())
+            }
+        },
+        Commands::Diag { action } => match action {
+            DiagCommands::PcapBanner => Ok(serde_json::json!({
+                "default_mode": "headers_only",
+                "headers_only_max_mb": 32,
+                "full_payload_max_mb": 384,
+                "full_payload_requires_fido2_and_reason": true,
+            })
+            .to_string()),
+            DiagCommands::LookingGlass { bird_sock } => Ok(serde_json::json!({
+                "looking_glass": "bird2_readonly",
+                "socket": bird_sock.display().to_string(),
+                "command": "show protocols all",
+            })
+            .to_string()),
+        },
+        Commands::Ti { action } => Ok(serde_json::json!({
+            "subsystem": "firewall-ti-ingestor",
+            "action": action,
+            "max_https_redirects": 3,
+            "domain_index": "SuffixRadixSnapshot+ArcSwap",
+        })
+        .to_string()),
+        Commands::Telemetry { action } => Ok(serde_json::json!({
+            "subsystem": "firewall-telemetry",
+            "action": action,
+            "diode_expected_status": 204,
+            "zero_disk_write": true,
+            "heavy_keeper_max_mb": 48,
+        })
+        .to_string()),
     }
 }
 

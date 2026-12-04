@@ -1,19 +1,38 @@
 //! Телеметрия, lock-free очереди `Zero-SQLite`, CRC32C, forward-secure аудит, `Crypto-PAn` и Prometheus.
 
 pub mod crc32c;
+pub mod heavy_keeper;
 pub mod metrics;
+pub mod ocsf_push_exporter;
 pub mod rings;
 pub mod sd_notify;
+pub mod split_path_tap;
 pub mod spsc_queue;
+pub mod system_health;
 
 pub use crc32c::crc32c;
+pub use heavy_keeper::{HeavyKeeperTopK, MAX_HEAVY_KEEPER_RAM_BYTES, TopKItem};
 pub use metrics::TelemetryMetricsSnapshot;
+pub use ocsf_push_exporter::{
+    DEFAULT_DIODE_FORCE_ROTATE_SECS, DEFAULT_DIODE_IO_TIMEOUT_SECS,
+    MAX_DIODE_RESPONSE_HEADER_BYTES, MockCompanionBehavior, OcsfClassUid, OcsfDiodeConfig,
+    OcsfEventEnvelope, OcsfPushExporter, TelemetryDiodeError, build_diode_mtls_client_config,
+    compress_ocsf_batch_zstd, validate_diode_204_response,
+};
 pub use rings::{
     AuditRing, AuditRingRecord, PrivacyMode, SecurityEvent, SecurityEventRing,
     load_verified_audit_jsonl,
 };
 pub use sd_notify::{sd_notify, sd_notify_to};
+pub use split_path_tap::{
+    MAX_CORRELATOR_FLOWS, MAX_SPLIT_PATH_TAP_BYTES, MAX_SPLIT_PATH_TAP_PACKETS,
+    SplitPathCorrelator, SplitPathFlowRecord, SpltSample,
+};
 pub use spsc_queue::BoundedTelemetryQueue;
+pub use system_health::{
+    CoreSoftirqStat, SystemHealthSnapshot, collect_system_health, parse_proc_meminfo,
+    parse_proc_stat_per_core, parse_psi_some_avg10_x100,
+};
 
 #[cfg(test)]
 mod tests {
@@ -122,5 +141,260 @@ mod tests {
         );
         assert_eq!(snap[0].community_id, expected_anon_cid);
         Ok(())
+    }
+
+    #[test]
+    fn split_path_heavy_keeper_system_health_and_strict_204_diode_validator_work() {
+        // 1. Split-Path корреляция (<= 12 пакетов, <= 12288 Б) + Community ID v1 join
+        let mut corr = SplitPathCorrelator::new(128);
+        let src = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 5));
+        let dst = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let mut cid = String::new();
+        for i in 0..20 {
+            cid = corr.record_tap_packet(
+                src,
+                dst,
+                6,
+                Some(50000),
+                Some(443),
+                i % 2 == 1,
+                500,
+                1000 + (i as u64) * 10,
+            );
+        }
+        assert!(corr.merge_l7_metadata(
+            &cid,
+            Some("api.example.com".to_owned()),
+            Some("h2".to_owned()),
+            Some("t13d0203h2_aabbccddeeff_112233445566".to_owned()),
+            None,
+            None,
+        ));
+        assert!(corr.merge_ctnetlink_accounting(&cid, 120_000, 980_000, 150, 700));
+        let rec = corr.get(&cid).unwrap_or_else(|| panic!("missing flow"));
+        assert_eq!(rec.splt.len(), MAX_SPLIT_PATH_TAP_PACKETS);
+        assert!(rec.tap_bytes_accumulated <= MAX_SPLIT_PATH_TAP_BYTES);
+        assert_eq!(rec.ct_bytes_reply, 980_000);
+
+        // 2. HeavyKeeper Top-K в RAM (<= 48 МиБ)
+        let mut hk = HeavyKeeperTopK::new(3, 512, 5);
+        assert!(hk.estimated_ram_bytes() < MAX_HEAVY_KEEPER_RAM_BYTES);
+        for _ in 0..50 {
+            hk.observe("10.10.0.10", 100);
+        }
+        for _ in 0..10 {
+            hk.observe("10.10.0.20", 100);
+        }
+        let top = hk.top_items();
+        assert_eq!(top.first().map(|t| t.key.as_str()), Some("10.10.0.10"));
+
+        // 3. SystemHealthSnapshot парсеры
+        let stat_sample = "cpu  100 0 100 800 0 0 50 0\ncpu0 100 0 100 750 0 0 50 0\ncpu1 200 0 100 600 0 0 100 0\n";
+        let cores = parse_proc_stat_per_core(stat_sample);
+        assert_eq!(cores.len(), 2);
+        assert_eq!(cores[0].softirq_pct_x10, 50); // 5.0%
+        assert_eq!(cores[1].softirq_pct_x10, 100); // 10.0%
+        assert_eq!(
+            parse_proc_meminfo("MemTotal:       8000000 kB\nMemAvailable:   6000000 kB\n"),
+            (8_000_000, 6_000_000)
+        );
+        assert_eq!(
+            parse_psi_some_avg10_x100("some avg10=1.25 avg60=0.50 avg300=0.10 total=100\n"),
+            125
+        );
+
+        // 4. Валидатор 204-диода (`OBS-02..03`)
+        assert!(validate_diode_204_response(b"HTTP/1.1 204 No Content\r\n\r\n").is_ok());
+        assert!(
+            validate_diode_204_response(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .is_ok()
+        );
+        assert!(matches!(
+            validate_diode_204_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            Err(TelemetryDiodeError::Non204Status(_))
+        ));
+        assert!(matches!(
+            validate_diode_204_response(b"HTTP/1.1 204 No Content\r\n\r\nextra-body"),
+            Err(TelemetryDiodeError::ForbiddenHeaderOrBody(_))
+        ));
+        assert!(matches!(
+            validate_diode_204_response(
+                b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n"
+            ),
+            Err(TelemetryDiodeError::ForbiddenHeaderOrBody(_))
+        ));
+        let huge = format!(
+            "HTTP/1.1 204 No Content\r\nX-Pad: {}\r\n\r\n",
+            "A".repeat(1100)
+        );
+        assert!(matches!(
+            validate_diode_204_response(huge.as_bytes()),
+            Err(TelemetryDiodeError::HeadersTooLarge(_))
+        ));
+
+        // 5. OCSF zstd roundtrip
+        let batch = vec![OcsfEventEnvelope {
+            class_uid: OcsfClassUid::NetworkActivity as u16,
+            time_ms: 1_700_000_000_000,
+            node_id: "fw-1".to_owned(),
+            payload: serde_json::json!({"community_id": cid}),
+        }];
+        let zstd_bytes = compress_ocsf_batch_zstd(&batch).unwrap_or_else(|e| panic!("{e}"));
+        let decoded = zstd::decode_all(zstd_bytes.as_slice()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(String::from_utf8_lossy(&decoded).contains("fw-1"));
+    }
+
+    #[tokio::test]
+    async fn ocsf_push_exporter_mtls_tls13_strict_204_and_disconnect_on_violation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use firewall_crypto::ManagementClientCa;
+        use rustls::ServerConfig;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        // Генерируем самоподписанный X.509 CA + серверный сертификат `localhost` через наш firewall-crypto
+        let ca = ManagementClientCa::generate("Companion-Test-CA", 1_700_000_000, 86_400 * 3650)
+            .unwrap_or_else(|e| panic!("ca gen: {e}"));
+        let srv_cert = ca
+            .issue_server_cert("localhost", 1_700_000_000, 86_400 * 3650)
+            .unwrap_or_else(|e| panic!("srv cert: {e}"));
+        let cli_cert = ca
+            .issue_client_cert("fw-node-a", 1_700_000_000, 86_400 * 3650)
+            .unwrap_or_else(|e| panic!("cli cert: {e}"));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+            .unwrap_or_else(|e| panic!("root add: {e}"));
+        let client_tls = build_diode_mtls_client_config(
+            roots,
+            Some((
+                vec![CertificateDer::from(cli_cert.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                    cli_cert.private_key_pkcs8_der.to_vec(),
+                )),
+            )),
+        )
+        .unwrap_or_else(|e| panic!("client tls: {e}"));
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let srv_tls = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap_or_else(|e| panic!("srv tls13: {e}"))
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(srv_cert.cert_der.clone())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                        srv_cert.private_key_pkcs8_der.to_vec(),
+                    )),
+                )
+                .unwrap_or_else(|e| panic!("srv single cert: {e}")),
+        );
+
+        let run_mock = |behavior: MockCompanionBehavior| {
+            let acc = TlsAcceptor::from(Arc::clone(&srv_tls));
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
+                let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+                let handled = Arc::new(AtomicUsize::new(0));
+                let hc = Arc::clone(&handled);
+                tokio::spawn(async move {
+                    while let Ok((tcp, _)) = listener.accept().await {
+                        let a = acc.clone();
+                        let h = Arc::clone(&hc);
+                        tokio::spawn(async move {
+                            let Ok(mut tls) = a.accept(tcp).await else {
+                                return;
+                            };
+                            let mut buf = [0u8; 8192];
+                            while let Ok(n) = tls.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                h.fetch_add(1, Ordering::SeqCst);
+                                let resp: &[u8] = match behavior {
+                                    MockCompanionBehavior::Strict204 => {
+                                        b"HTTP/1.1 204 No Content\r\n\r\n"
+                                    }
+                                    MockCompanionBehavior::Status200Ok => {
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+                                    }
+                                    MockCompanionBehavior::Status204WithBody => {
+                                        b"HTTP/1.1 204 No Content\r\n\r\nINJECTED"
+                                    }
+                                    MockCompanionBehavior::Status204WithTransferEncoding => {
+                                        b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                    }
+                                    MockCompanionBehavior::OversizedHeaders => {
+                                        b"HTTP/1.1 204 No Content\r\n\r\n"
+                                    }
+                                };
+                                let _ = tls.write_all(resp).await;
+                                let _ = tls.flush().await;
+                            }
+                        });
+                    }
+                });
+                (addr, handled)
+            }
+        };
+
+        let batch = vec![OcsfEventEnvelope {
+            class_uid: OcsfClassUid::SecurityFinding as u16,
+            time_ms: 1_700_000_001_000,
+            node_id: "fw-node-a".to_owned(),
+            payload: serde_json::json!({"finding": "test"}),
+        }];
+
+        // Позитивный тест: 2 keep-alive пакета -> строго 204 No Content
+        let (addr_ok, hits_ok) = run_mock(MockCompanionBehavior::Strict204).await;
+        let mut cfg_ok = OcsfDiodeConfig::new(addr_ok, "localhost");
+        cfg_ok.bind_vrf_device = None;
+        let mut exp_ok = OcsfPushExporter::new(cfg_ok, Arc::clone(&client_tls));
+        assert!(exp_ok.push_batch(&batch).await.is_ok());
+        assert!(exp_ok.push_batch(&batch).await.is_ok());
+        assert!(!exp_ok.is_channel_lost());
+        assert_eq!(exp_ok.batches_sent(), 2);
+        assert!(hits_ok.load(Ordering::SeqCst) >= 2);
+
+        // Негативный тест 1: Companion VM возвращает 200 OK -> мгновенный разрыв + TELEMETRY_CHANNEL_LOST!
+        let (addr_bad, _) = run_mock(MockCompanionBehavior::Status200Ok).await;
+        let mut cfg_bad = OcsfDiodeConfig::new(addr_bad, "localhost");
+        cfg_bad.bind_vrf_device = None;
+        let mut exp_bad = OcsfPushExporter::new(cfg_bad, Arc::clone(&client_tls));
+        let err = exp_bad.push_batch(&batch).await;
+        assert!(matches!(err, Err(TelemetryDiodeError::Non204Status(_))));
+        assert!(exp_bad.is_channel_lost());
+
+        // Негативный тест 2: 204 с непустым телом -> ForbiddenHeaderOrBody + TELEMETRY_CHANNEL_LOST!
+        let (addr_body, _) = run_mock(MockCompanionBehavior::Status204WithBody).await;
+        let mut cfg_body = OcsfDiodeConfig::new(addr_body, "localhost");
+        cfg_body.bind_vrf_device = None;
+        let mut exp_body = OcsfPushExporter::new(cfg_body, Arc::clone(&client_tls));
+        let err_body = exp_body.push_batch(&batch).await;
+        assert!(matches!(
+            err_body,
+            Err(TelemetryDiodeError::ForbiddenHeaderOrBody(_))
+        ));
+        assert!(exp_body.is_channel_lost());
+
+        // Негативный тест 3: 204 с Transfer-Encoding -> ForbiddenHeaderOrBody + TELEMETRY_CHANNEL_LOST!
+        let (addr_te, _) = run_mock(MockCompanionBehavior::Status204WithTransferEncoding).await;
+        let mut cfg_te = OcsfDiodeConfig::new(addr_te, "localhost");
+        cfg_te.bind_vrf_device = None;
+        let mut exp_te = OcsfPushExporter::new(cfg_te, client_tls);
+        let err_te = exp_te.push_batch(&batch).await;
+        assert!(matches!(
+            err_te,
+            Err(TelemetryDiodeError::ForbiddenHeaderOrBody(_))
+        ));
+        assert!(exp_te.is_channel_lost());
     }
 }
