@@ -122,6 +122,7 @@ mod tests {
                 wan_slaac: false,
                 ipv6_ra_server: false,
                 master_vrf: None,
+                ..Default::default()
             },
             InterfaceConfig {
                 name: "lan0".to_owned(),
@@ -139,6 +140,7 @@ mod tests {
                 wan_slaac: false,
                 ipv6_ra_server: false,
                 master_vrf: None,
+                ..Default::default()
             },
         ];
         if allow_lan {

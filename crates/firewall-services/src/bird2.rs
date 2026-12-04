@@ -1,0 +1,445 @@
+//! Типизированный `Zero-Shell` адаптер `BIRD 2` (`/run/bird/bird.ctl`):
+//! компиляция Rust AST в канонический конфиг (`TCP-AO`, `RFC 8212`, `RFC 9234 OTC`, `RPKI-RTR` в `vrf-mgmt`,
+//! `BFD`, `OSPF stub`, `HA Standby Graceful Shutdown 65535:0`, `RTBH`/`FlowSpec` под `Policy Guard`)
+//! и двухфазная транзакция `configure check` -> `configure` без `/bin/sh` и `birdc`.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use firewall_config::{
+    AddressFamily, BgpAuthMode, BgpHaStandbyMode, BgpRole, MaxPrefixAction, PrefixListConfig,
+};
+use ipnet::IpNet;
+use policy_ir::PolicyIr;
+use serde::{Deserialize, Serialize};
+
+use crate::ServiceError;
+
+/// Проверяет идентификатор `BIRD 2` на допустимые безопасные символы (защита от инъекции в конфиг).
+fn validate_bird_ident(name: &str) -> Result<(), ServiceError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(ServiceError::InvalidConfig(format!(
+            "недопустимый идентификатор BIRD 2: '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_bird_ident(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+/// Генерирует канонический конфиг `BIRD 2` из скомпилированного `PolicyIr`.
+/// При `standby_mode = true` применяет деградированный профиль анонсов (`Graceful Shutdown 65535:0` + `AS-PATH prepend` + `OSPF stub router yes`).
+pub fn render_bird2_config(
+    ir: &PolicyIr,
+    standby_mode: bool,
+    secrets: &BTreeMap<String, String>,
+) -> Result<String, ServiceError> {
+    let Some(dyn_cfg) = &ir.dynamic_routing else {
+        return Err(ServiceError::InvalidConfig(
+            "секция dynamic_routing не сконфигурирована".to_owned(),
+        ));
+    };
+    validate_bird_ident(&dyn_cfg.router_id)?;
+
+    let mut out = String::with_capacity(4096);
+    let _ = writeln!(
+        out,
+        "# Автоматически сгенерировано rust-firewall (BIRD 2 Zero-Shell AST)"
+    );
+    let _ = writeln!(out, "router id {};", dyn_cfg.router_id);
+    let _ = writeln!(out, "protocol device {{ scan time 10; }}");
+    let _ = writeln!(out, "protocol direct {{ ipv4; ipv6; }}");
+
+    // Kernel sync строго в таблицу main с ECMP L4 hash при включённом ecmp_l4_hash
+    let _ = writeln!(out, "protocol kernel kernel_v4 {{");
+    let _ = writeln!(out, "    ipv4 {{ export all; import none; }};");
+    if dyn_cfg.ecmp_l4_hash {
+        let _ = writeln!(out, "    merge paths on;");
+    }
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "protocol kernel kernel_v6 {{");
+    let _ = writeln!(out, "    ipv6 {{ export all; import none; }};");
+    if dyn_cfg.ecmp_l4_hash {
+        let _ = writeln!(out, "    merge paths on;");
+    }
+    let _ = writeln!(out, "}}");
+
+    // RPKI-RTR строго в `vrf "vrf-mgmt"` (`ROUTE-01..03`)
+    if dyn_cfg.rpki.enabled {
+        let _ = writeln!(out, "roa4 table rpki_roa4;");
+        let _ = writeln!(out, "roa6 table rpki_roa6;");
+        for (idx, val) in dyn_cfg.rpki.validators.iter().enumerate() {
+            let _ = writeln!(out, "protocol rpki rpki_val_{idx} {{");
+            let _ = writeln!(out, "    vrf \"{}\";", val.vrf);
+            let _ = writeln!(out, "    roa4 {{ table rpki_roa4; }};");
+            let _ = writeln!(out, "    roa6 {{ table rpki_roa6; }};");
+            let _ = writeln!(out, "    remote \"{}\" port {};", val.address, val.port);
+            let _ = writeln!(out, "    expire {};", dyn_cfg.rpki.stale_ttl_sec);
+            let _ = writeln!(out, "}}");
+        }
+    }
+
+    // BFD (< 300 мс)
+    if !dyn_cfg.bfd_profiles.is_empty() {
+        let _ = writeln!(out, "protocol bfd {{");
+        for bp in &dyn_cfg.bfd_profiles {
+            validate_bird_ident(&bp.name)?;
+            let _ = writeln!(out, "    # profile: {}", bp.name);
+            let _ = writeln!(out, "    interface \"*\" {{");
+            let _ = writeln!(out, "        min rx interval {} ms;", bp.min_rx_ms);
+            let _ = writeln!(out, "        min tx interval {} ms;", bp.min_tx_ms);
+            let _ = writeln!(out, "        multiplier {};", bp.detect_multiplier);
+            let _ = writeln!(out, "    }};");
+        }
+        let _ = writeln!(out, "}}");
+    }
+
+    // Prefix-lists -> функции фильтрации BIRD 2
+    let pl_map: BTreeMap<&str, &PrefixListConfig> = dyn_cfg
+        .prefix_lists
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    for pl in &dyn_cfg.prefix_lists {
+        validate_bird_ident(&pl.name)?;
+        let fn_name = sanitize_bird_ident(&pl.name);
+        let _ = writeln!(out, "function pl_{fn_name}() -> bool {{");
+        let mut sorted = pl.entries.clone();
+        sorted.sort_by_key(|e| e.seq);
+        for e in sorted {
+            let ret = if e.permit { "true" } else { "false" };
+            let _ = writeln!(out, "    if net = {} then return {ret};", e.cidr);
+        }
+        let _ = writeln!(out, "    return false;");
+        let _ = writeln!(out, "}}");
+    }
+
+    // BGP (RFC 8212 default-deny, RFC 9234 OTC, TCP-AO HMAC-SHA256, RPKI ROV strict, Graceful Shutdown)
+    if dyn_cfg.bgp.enabled {
+        let local_as = dyn_cfg.bgp.local_as;
+        // Policy Guard для RTBH префиксов
+        let safe_rtbh = filter_rtbh_with_policy_guard(ir, &dyn_cfg.bgp.rtbh_prefixes);
+        if !safe_rtbh.is_empty() {
+            let _ = writeln!(out, "protocol static rtbh_v4 {{");
+            let _ = writeln!(out, "    ipv4;");
+            for pfx in &safe_rtbh {
+                if matches!(pfx, IpNet::V4(_)) {
+                    let _ = writeln!(out, "    route {pfx} blackhole;");
+                }
+            }
+            let _ = writeln!(out, "}}");
+        }
+
+        for n in &dyn_cfg.bgp.neighbors {
+            validate_bird_ident(&n.id)?;
+            validate_bird_ident(&n.interface)?;
+            let proto_name = format!("bgp_{}", sanitize_bird_ident(&n.id));
+            let is_v6 = n.peer_ip.is_ipv6();
+            let afi = if is_v6 { "ipv6" } else { "ipv4" };
+            let _ = writeln!(out, "protocol bgp {proto_name} {{");
+            let _ = writeln!(out, "    local as {local_as};");
+            let _ = writeln!(out, "    neighbor {} as {};", n.peer_ip, n.remote_as);
+            let _ = writeln!(out, "    interface \"{}\";", n.interface);
+            if let Some(role) = n.bgp_role {
+                let role_str = match role {
+                    BgpRole::Customer => "customer",
+                    BgpRole::Provider => "provider",
+                    BgpRole::Peer => "peer",
+                };
+                let _ = writeln!(out, "    local role {role_str};");
+            }
+            if n.gtsm_hops == 1 {
+                let _ = writeln!(out, "    ttl security on;");
+            }
+            if dyn_cfg.bgp.graceful_restart {
+                let _ = writeln!(out, "    graceful restart on;");
+            }
+            if n.bfd_profile.is_some() {
+                let _ = writeln!(out, "    bfd on;");
+            }
+            if let Some(auth) = &n.auth {
+                let key_val = secrets
+                    .get(&auth.key_ref)
+                    .map(String::as_str)
+                    .unwrap_or("REDACTED_DEV_KEY");
+                match auth.mode {
+                    BgpAuthMode::TcpAo => {
+                        let _ = writeln!(out, "    authentication ao;");
+                        let _ = writeln!(
+                            out,
+                            "    password \"{key_val}\" {{ id 1; algorithm hmac sha256; }};"
+                        );
+                    }
+                    BgpAuthMode::TcpMd5Legacy => {
+                        let _ = writeln!(out, "    password \"{key_val}\";");
+                    }
+                }
+            }
+
+            let _ = writeln!(out, "    {afi} {{");
+            // RFC 8212: default-deny при отсутствии явной политики!
+            match n
+                .import_policy
+                .as_deref()
+                .filter(|p| pl_map.contains_key(*p))
+            {
+                Some(pl_name) => {
+                    let f = sanitize_bird_ident(pl_name);
+                    if dyn_cfg.rpki.enabled && dyn_cfg.rpki.rov_strict {
+                        let roa_tbl = if is_v6 { "rpki_roa6" } else { "rpki_roa4" };
+                        let _ = writeln!(
+                            out,
+                            "        import filter {{ if roa_check({roa_tbl}, net, bgp_path.last) = ROA_INVALID then reject; if pl_{f}() then accept; reject; }};"
+                        );
+                    } else {
+                        let _ = writeln!(out, "        import where pl_{f}();");
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "        import none;");
+                }
+            }
+            match n
+                .export_policy
+                .as_deref()
+                .filter(|p| pl_map.contains_key(*p))
+            {
+                Some(pl_name) => {
+                    let f = sanitize_bird_ident(pl_name);
+                    if standby_mode
+                        && dyn_cfg.bgp.ha_standby_mode == BgpHaStandbyMode::DegradedAnnounce
+                    {
+                        let _ = writeln!(
+                            out,
+                            "        export filter {{ if !pl_{f}() then reject; bgp_community.add((65535, 0)); bgp_path.prepend({local_as}); bgp_med = 1000; accept; }};"
+                        );
+                    } else {
+                        let _ = writeln!(out, "        export where pl_{f}();");
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "        export none;");
+                }
+            }
+            if let Some(mp) = &n.max_prefix {
+                let act = match mp.action {
+                    MaxPrefixAction::Restart => "restart",
+                    MaxPrefixAction::Disable => "disable",
+                    MaxPrefixAction::WarnOnly => "warn",
+                };
+                let _ = writeln!(out, "        import limit {} action {act};", mp.limit);
+            }
+            let _ = writeln!(out, "    }};");
+            let _ = writeln!(out, "}}");
+        }
+    }
+
+    // OSPF (`stub yes` по умолчанию, `stub router yes` на HA Standby)
+    if dyn_cfg.ospf.enabled {
+        let _ = writeln!(out, "protocol ospf v2 ospf_v4 {{");
+        let _ = writeln!(
+            out,
+            "    ipv4 {{ import all; export where source = RTS_DEVICE; }};"
+        );
+        if standby_mode && dyn_cfg.ospf.ha_standby_stub_router {
+            let _ = writeln!(out, "    stub router yes;");
+        }
+        for area in &dyn_cfg.ospf.areas {
+            validate_bird_ident(&area.id)?;
+            let _ = writeln!(out, "    area {} {{", area.id);
+            for oif in &area.interfaces {
+                validate_bird_ident(&oif.name)?;
+                let _ = writeln!(out, "        interface \"{}\" {{", oif.name);
+                if oif.point_to_point {
+                    let _ = writeln!(out, "            type ptp;");
+                }
+                if oif.passive {
+                    let _ = writeln!(out, "            stub yes;");
+                }
+                if oif.bfd_profile.is_some() {
+                    let _ = writeln!(out, "            bfd yes;");
+                }
+                if let Some(key_ref) = &oif.auth_key_ref {
+                    let k = secrets
+                        .get(key_ref)
+                        .map(String::as_str)
+                        .unwrap_or("REDACTED_OSPF_KEY");
+                    let _ = writeln!(
+                        out,
+                        "            authentication cryptographic; password \"{k}\" {{ id 1; algorithm hmac sha256; }};"
+                    );
+                }
+                let _ = writeln!(out, "        }};");
+            }
+            if dyn_cfg.ospf.stub_by_default {
+                let _ = writeln!(out, "        interface \"*\" {{ stub yes; }};");
+            }
+            let _ = writeln!(out, "    }};");
+        }
+        let _ = writeln!(out, "}}");
+    }
+
+    let _ = AddressFamily::Ipv4;
+    Ok(out)
+}
+
+/// Policy Guard: вычитает `Never-Block Allowlist`, `vrf-mgmt`, `vrf-telemetry`, `HA sync` и BGP peers из `RTBH`.
+#[must_use]
+pub fn filter_rtbh_with_policy_guard(ir: &PolicyIr, requested: &[IpNet]) -> Vec<IpNet> {
+    let mut protected = ir.ti_and_dns.never_block_allowlist.clone();
+    for iface in ir.network.by_name.values() {
+        if matches!(
+            iface.master_vrf.as_deref(),
+            Some("vrf-mgmt") | Some("vrf-telemetry")
+        ) || iface.name == ir.ha.sync_interface
+        {
+            protected.extend(iface.node_addresses.iter().copied());
+        }
+    }
+    if let Some(dyn_cfg) = &ir.dynamic_routing {
+        for n in &dyn_cfg.bgp.neighbors {
+            protected.push(IpNet::from(n.peer_ip));
+        }
+    }
+    requested
+        .iter()
+        .copied()
+        .filter(|pfx| {
+            !protected.iter().any(|prot| match (*pfx, *prot) {
+                (IpNet::V4(a), IpNet::V4(b)) => {
+                    a.contains(&b.network()) || b.contains(&a.network())
+                }
+                (IpNet::V6(a), IpNet::V6(b)) => {
+                    a.contains(&b.network()) || b.contains(&a.network())
+                }
+                _ => false,
+            })
+        })
+        .collect()
+}
+
+/// Результат ответа демона `BIRD 2` через UNIX-сокет `/run/bird/bird.ctl`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bird2Reply {
+    pub code: u16,
+    pub lines: Vec<String>,
+}
+
+/// Двухфазный `Zero-Shell` клиент `/run/bird/bird.ctl` (`configure check` -> `configure`, `Looking Glass`).
+pub struct Bird2ControlClient {
+    socket_path: std::path::PathBuf,
+    timeout: Duration,
+}
+
+impl Bird2ControlClient {
+    #[must_use]
+    pub fn new(socket_path: impl AsRef<Path>) -> Self {
+        Self {
+            socket_path: socket_path.as_ref().to_path_buf(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Выполняет команду в `bird.ctl` по бинарно-текстовому протоколу BIRD (`0000..9999`).
+    pub fn execute_command(&self, command: &str) -> Result<Bird2Reply, ServiceError> {
+        if command.contains('\n') || command.contains('\r') {
+            return Err(ServiceError::Protocol(
+                "команда bird.ctl не может содержать переводы строк".to_owned(),
+            ));
+        }
+        let mut stream = UnixStream::connect(&self.socket_path)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+
+        let mut reader = BufReader::new(stream.try_clone()?);
+        // Читаем баннер приветствия `0001 BIRD ... ready.`
+        let greeting = read_bird_response(&mut reader)?;
+        if greeting.code != 1 {
+            return Err(ServiceError::Protocol(format!(
+                "неожиданное приветствие bird.ctl: code={}",
+                greeting.code
+            )));
+        }
+
+        stream.write_all(command.as_bytes())?;
+        stream.write_all(b"\n")?;
+        stream.flush()?;
+
+        read_bird_response(&mut reader)
+    }
+
+    /// Атомарное двухфазное применение: сначала `configure check`, затем `configure`.
+    pub fn configure_two_phase(&self, config_path: &Path) -> Result<Bird2Reply, ServiceError> {
+        let path_str = config_path.to_str().ok_or_else(|| {
+            ServiceError::InvalidConfig("некорректный UTF-8 путь конфига BIRD 2".to_owned())
+        })?;
+        if path_str.contains('"') || path_str.contains('\n') {
+            return Err(ServiceError::InvalidConfig(
+                "недопустимые символы в пути конфига BIRD 2".to_owned(),
+            ));
+        }
+        let check_reply = self.execute_command(&format!("configure check \"{path_str}\""))?;
+        if check_reply.code >= 8000 {
+            return Err(ServiceError::Protocol(format!(
+                "BIRD 2 configure check отклонил конфиг (code {}): {}",
+                check_reply.code,
+                check_reply.lines.join(" | ")
+            )));
+        }
+        let apply_reply = self.execute_command(&format!("configure \"{path_str}\""))?;
+        if apply_reply.code >= 8000 {
+            return Err(ServiceError::Protocol(format!(
+                "BIRD 2 configure завершился с ошибкой (code {}): {}",
+                apply_reply.code,
+                apply_reply.lines.join(" | ")
+            )));
+        }
+        Ok(apply_reply)
+    }
+
+    /// Read-only Looking Glass (`show protocols all`).
+    pub fn show_protocols_all(&self) -> Result<Bird2Reply, ServiceError> {
+        self.execute_command("show protocols all")
+    }
+}
+
+fn read_bird_response(reader: &mut BufReader<UnixStream>) -> Result<Bird2Reply, ServiceError> {
+    let mut lines = Vec::new();
+    for _ in 0..4096 {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(ServiceError::Protocol(
+                "неожиданный EOF от bird.ctl".to_owned(),
+            ));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.len() >= 5
+            && let Ok(code) = trimmed[..4].parse::<u16>()
+        {
+            let sep = trimmed.as_bytes()[4];
+            lines.push(trimmed[5..].to_owned());
+            if sep == b' ' {
+                return Ok(Bird2Reply { code, lines });
+            }
+        } else if !trimmed.is_empty() {
+            lines.push(trimmed.to_owned());
+        }
+    }
+    Err(ServiceError::Protocol(
+        "превышен лимит строк ответа bird.ctl".to_owned(),
+    ))
+}

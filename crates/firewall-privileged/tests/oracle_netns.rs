@@ -94,6 +94,7 @@ fn build_lab_config() -> FirewallConfig {
             wan_slaac: false,
             ipv6_ra_server: false,
             master_vrf: None,
+            ..Default::default()
         },
         InterfaceConfig {
             name: "mgmt0".to_owned(),
@@ -111,6 +112,7 @@ fn build_lab_config() -> FirewallConfig {
             wan_slaac: false,
             ipv6_ra_server: false,
             master_vrf: Some("vrf-mgmt".to_owned()),
+            ..Default::default()
         },
         InterfaceConfig {
             name: "wan0".to_owned(),
@@ -128,6 +130,7 @@ fn build_lab_config() -> FirewallConfig {
             wan_slaac: false,
             ipv6_ra_server: false,
             master_vrf: None,
+            ..Default::default()
         },
         InterfaceConfig {
             name: "lan0".to_owned(),
@@ -145,6 +148,7 @@ fn build_lab_config() -> FirewallConfig {
             wan_slaac: false,
             ipv6_ra_server: false,
             master_vrf: None,
+            ..Default::default()
         },
     ];
     cfg.cluster_shared

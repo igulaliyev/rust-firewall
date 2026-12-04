@@ -1,0 +1,494 @@
+//! Pure-Rust `NETLINK_ROUTE` подсистема `Linux TC` (`clsact`, `sch_cake`, `sch_htb` + `fq_codel`,
+//! `Port Mirroring` `act_mirred`, `L2 Storm Control`, `QoS` `act_ctinfo cpmark`).
+//! Строгая единая лестница приоритетов:
+//! - `100..=149`: RSPAN/ERSPAN loop-skip (`vlan_id == rspan_vid`, GRE, outer WG UDP);
+//! - `150..=199`: L2 Storm Control (`flower` + `act_police`);
+//! - `200..=249`: Port Mirroring (`act_mirred egress mirror` + `ingress drop` на зеркале);
+//! - `300..=399`: QoS (`act_ctinfo cpmark` + `IFB` редирект).
+
+use std::collections::BTreeMap;
+
+use firewall_config::{
+    MirrorDestinationKind, MirrorDirection, MirroringConfig, QosConfig, QosInterfaceConfig,
+    QosProfileKind, StormControlConfig,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::NetlinkError;
+use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf};
+use crate::uapi::{
+    AF_UNSPEC, MARK_QOS_CLASS_MASK, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE, NLM_F_REPLACE,
+    NLM_F_REQUEST, RTM_NEWQDISC, RTM_NEWTCLASS, RTM_NEWTFILTER, TC_H_CLSACT, TC_H_MIN_EGRESS,
+    TC_H_MIN_INGRESS, TC_H_ROOT, TCA_CAKE_BASE_RATE64, TCA_CAKE_DIFFSERV_MODE, TCA_CAKE_FWMARK,
+    TCA_CAKE_NAT, TCA_CAKE_OVERHEAD, TCA_CTINFO_ACT, TCA_CTINFO_PARMS_CPMARK_MASK, TCA_CTINFO_ZONE,
+    TCA_EGRESS_MIRROR, TCA_EGRESS_REDIR, TCA_KIND, TCA_MIRRED_PARMS, TCA_OPTIONS,
+};
+
+pub const TC_PREF_LOOP_SKIP_BASE: u16 = 100;
+pub const TC_PREF_STORM_CONTROL_BASE: u16 = 150;
+pub const TC_PREF_PORT_MIRROR_BASE: u16 = 200;
+pub const TC_PREF_QOS_CTINFO_BASE: u16 = 300;
+
+/// Инвариантная спецификация TC-фильтра с явным приоритетом для детерминированного планирования.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcFilterPlanItem {
+    pub interface: String,
+    pub is_egress: bool,
+    pub priority: u16,
+    pub stage: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcReconcilePlan {
+    pub qdiscs: Vec<(String, String)>,
+    pub filters: Vec<TcFilterPlanItem>,
+}
+
+/// Строит детерминированный план `TC` (`clsact` + `cake`/`htb` + лестница `100..399`).
+#[must_use]
+pub fn build_tc_plan(
+    qos: &QosConfig,
+    mirroring: &MirroringConfig,
+    storm: &StormControlConfig,
+) -> TcReconcilePlan {
+    let mut plan = TcReconcilePlan::default();
+
+    // 1. Qdiscs (clsact + CAKE / HTB)
+    for q in &qos.interfaces {
+        plan.qdiscs.push((q.interface.clone(), "clsact".to_owned()));
+        let kind = match q.profile {
+            QosProfileKind::FairAqm => "cake",
+            QosProfileKind::SlaHierarchical => "htb",
+        };
+        plan.qdiscs.push((q.interface.clone(), kind.to_owned()));
+        if let Some(ingress_kbps) = q.ingress_kbps {
+            plan.filters.push(TcFilterPlanItem {
+                interface: q.interface.clone(),
+                is_egress: false,
+                priority: TC_PREF_QOS_CTINFO_BASE,
+                stage: "qos_ctinfo_ifb".to_owned(),
+                detail: format!(
+                    "act_ctinfo cpmark mask={MARK_QOS_CLASS_MASK:#x} zone={} -> ifb ({ingress_kbps} kbps)",
+                    q.vrf_ct_zone
+                ),
+            });
+        }
+    }
+
+    // 2. Storm Control (pref 150..199)
+    for sc in &storm.interfaces {
+        plan.qdiscs
+            .push((sc.interface.clone(), "clsact".to_owned()));
+        plan.filters.push(TcFilterPlanItem {
+            interface: sc.interface.clone(),
+            is_egress: false,
+            priority: TC_PREF_STORM_CONTROL_BASE,
+            stage: "l2_storm_control".to_owned(),
+            detail: format!(
+                "bcast={}pps mcast={}pps unk_ucast={}pps",
+                sc.broadcast_pps, sc.multicast_pps, sc.unknown_unicast_pps
+            ),
+        });
+    }
+
+    // 3. Port Mirroring (pref 100..149 loop-skip, pref 200..249 mirror, ingress drop на зеркале)
+    let dst_map: BTreeMap<&str, &firewall_config::MirrorDestinationConfig> = mirroring
+        .destinations
+        .iter()
+        .map(|d| (d.id.as_str(), d))
+        .collect();
+    for dst in &mirroring.destinations {
+        if let Some(ifname) = dst.interface.as_deref() {
+            plan.qdiscs.push((ifname.to_owned(), "clsact".to_owned()));
+            plan.filters.push(TcFilterPlanItem {
+                interface: ifname.to_owned(),
+                is_egress: false,
+                priority: TC_PREF_LOOP_SKIP_BASE,
+                stage: "mirror_no_rx_drop".to_owned(),
+                detail: "TX-only mirror_port: безусловный ingress drop all".to_owned(),
+            });
+        }
+    }
+
+    for sess in &mirroring.sessions {
+        let Some(dst) = dst_map.get(sess.destination.as_str()) else {
+            continue;
+        };
+        for src in &sess.sources {
+            plan.qdiscs
+                .push((src.interface.clone(), "clsact".to_owned()));
+            // pref 100..149: loop-skip для RSPAN VLAN / ERSPAN GRE
+            match dst.kind {
+                MirrorDestinationKind::MirrorVlan => {
+                    if let Some(vid) = dst.vlan_id {
+                        plan.filters.push(TcFilterPlanItem {
+                            interface: src.interface.clone(),
+                            is_egress: false,
+                            priority: TC_PREF_LOOP_SKIP_BASE,
+                            stage: "rspan_loop_skip".to_owned(),
+                            detail: format!("skip vlan_id={vid}"),
+                        });
+                    }
+                }
+                MirrorDestinationKind::Erspan => {
+                    plan.filters.push(TcFilterPlanItem {
+                        interface: src.interface.clone(),
+                        is_egress: false,
+                        priority: TC_PREF_LOOP_SKIP_BASE + 1,
+                        stage: "erspan_loop_skip".to_owned(),
+                        detail: "skip ip proto gre / outer tunnel".to_owned(),
+                    });
+                }
+                MirrorDestinationKind::MirrorPort => {}
+            }
+
+            let dirs: &[bool] = match src.direction {
+                MirrorDirection::Ingress => &[false],
+                MirrorDirection::Egress => &[true],
+                MirrorDirection::Both => &[false, true],
+            };
+            for &is_egress in dirs {
+                plan.filters.push(TcFilterPlanItem {
+                    interface: src.interface.clone(),
+                    is_egress,
+                    priority: TC_PREF_PORT_MIRROR_BASE,
+                    stage: "port_mirror_act_mirred".to_owned(),
+                    detail: format!(
+                        "session={} dst={} rate={}Mbps sample=1/{}",
+                        sess.id, dst.id, sess.rate_limit_mbps, sess.sampling_ratio
+                    ),
+                });
+            }
+        }
+    }
+
+    plan
+}
+
+/// Pure-Rust клиент `Linux TC` поверх `NETLINK_ROUTE`.
+pub struct TcNetlinkClient {
+    sock: NetlinkSocket,
+}
+
+impl TcNetlinkClient {
+    pub fn open() -> Result<Self, NetlinkError> {
+        Ok(Self {
+            sock: NetlinkSocket::open(NetlinkProto::Route, 0)?,
+        })
+    }
+
+    /// Устанавливает qdisc `clsact` на заданный `ifindex`.
+    pub fn ensure_clsact(&mut self, ifindex: i32) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_clsact_qdisc_msg(ifindex, seq);
+        match self.sock.transact_ack(&msg, &[seq]) {
+            Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Устанавливает root qdisc `sch_cake` (`fair_aqm`: `nat` + `diffserv4` + `fwmark 0x00FF0000` + `overhead`).
+    pub fn apply_cake_qdisc(
+        &mut self,
+        ifindex: i32,
+        cfg: &QosInterfaceConfig,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_cake_qdisc_msg(ifindex, cfg, seq);
+        self.sock.transact_ack(&msg, &[seq])
+    }
+
+    /// Устанавливает root `HTB` + листовые классы `CIR`/`PIR` + `fq_codel` (`sla_hierarchical`).
+    pub fn apply_htb_sla_qdisc(
+        &mut self,
+        ifindex: i32,
+        cfg: &QosInterfaceConfig,
+    ) -> Result<(), NetlinkError> {
+        let seq_root = self.sock.next_seq();
+        let root_msg = encode_htb_root_qdisc_msg(ifindex, seq_root);
+        self.sock.transact_ack(&root_msg, &[seq_root])?;
+
+        for cls in &cfg.sla_classes {
+            let class_handle = (1u32 << 16) | u32::from(cls.class_id).max(1);
+            let seq_c = self.sock.next_seq();
+            let c_msg = encode_htb_class_msg(
+                ifindex,
+                class_handle,
+                1u32 << 16,
+                cls.cir_kbps,
+                cls.pir_kbps,
+                seq_c,
+            );
+            self.sock.transact_ack(&c_msg, &[seq_c])?;
+
+            let leaf_handle = (u32::from(cls.class_id).max(1) * 10) << 16;
+            let seq_q = self.sock.next_seq();
+            let q_msg = encode_fq_codel_leaf_msg(ifindex, class_handle, leaf_handle, seq_q);
+            self.sock.transact_ack(&q_msg, &[seq_q])?;
+        }
+        Ok(())
+    }
+
+    /// Вешает фильтр `matchall` + `act_mirred` (`egress mirror` или `egress redirect` в `IFB`).
+    pub fn add_matchall_mirred_filter(
+        &mut self,
+        src_ifindex: i32,
+        dst_ifindex: u32,
+        is_egress: bool,
+        priority: u16,
+        redirect_to_ifb: bool,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_matchall_mirred_filter_msg(
+            src_ifindex,
+            dst_ifindex,
+            is_egress,
+            priority,
+            redirect_to_ifb,
+            seq,
+        );
+        self.sock.transact_ack(&msg, &[seq])
+    }
+
+    /// Вешает безусловный `matchall action drop` на `ingress` зеркального порта (`TX-only`, `IFACE-06`).
+    pub fn add_mirror_ingress_drop(&mut self, mirror_ifindex: i32) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_matchall_gact_drop_msg(mirror_ifindex, TC_PREF_LOOP_SKIP_BASE, seq);
+        self.sock.transact_ack(&msg, &[seq])
+    }
+
+    /// Вешает `matchall` + `act_ctinfo cpmark` (`mask 0x00FF0000`, `zone <vrf_id>`) для QoS (`QOS-01..03`).
+    pub fn add_qos_ctinfo_filter(
+        &mut self,
+        ifindex: i32,
+        vrf_ct_zone: u16,
+        priority: u16,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_matchall_ctinfo_filter_msg(ifindex, vrf_ct_zone, priority, seq);
+        self.sock.transact_ack(&msg, &[seq])
+    }
+}
+
+#[must_use]
+pub fn encode_clsact_qdisc_msg(ifindex: i32, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 0xFFFF_0000, TC_H_CLSACT, 0);
+    buf.attr_str(TCA_KIND, "clsact");
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+#[must_use]
+pub fn encode_cake_qdisc_msg(ifindex: i32, cfg: &QosInterfaceConfig, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 1u32 << 16, TC_H_ROOT, 0);
+    buf.attr_str(TCA_KIND, "cake");
+    let rate_bytes_per_sec = u64::from(cfg.egress_kbps) * 125;
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.attr_ne64(TCA_CAKE_BASE_RATE64, rate_bytes_per_sec);
+        opt.attr_ne32(TCA_CAKE_DIFFSERV_MODE, 0); // CAKE_DIFFSERV_DIFFSERV4 = 0
+        opt.attr_ne32(TCA_CAKE_NAT, 1);
+        opt.attr_ne32(TCA_CAKE_OVERHEAD, u32::from(cfg.overhead_bytes));
+        opt.attr_ne32(TCA_CAKE_FWMARK, MARK_QOS_CLASS_MASK);
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+#[must_use]
+pub fn encode_htb_root_qdisc_msg(ifindex: i32, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 1u32 << 16, TC_H_ROOT, 0);
+    buf.attr_str(TCA_KIND, "htb");
+    // struct tc_htb_glob { version=3, rate2quantum=10, defcls=1, debug=0, direct_pkts=0 }
+    let mut glob = [0u8; 20];
+    glob[0..4].copy_from_slice(&3u32.to_ne_bytes());
+    glob[4..8].copy_from_slice(&10u32.to_ne_bytes());
+    glob[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.attr(2, &glob); // TCA_HTB_INIT = 2
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+#[must_use]
+pub fn encode_htb_class_msg(
+    ifindex: i32,
+    handle: u32,
+    parent: u32,
+    cir_kbps: u32,
+    pir_kbps: u32,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWTCLASS,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    buf.push_tcmsg(AF_UNSPEC, ifindex, handle, parent, 0);
+    buf.attr_str(TCA_KIND, "htb");
+    // struct tc_htb_opt (44 байта): rate (12B) + ceil (12B) + buffer + cbuffer + quantum + level + prio
+    let mut opt_bytes = [0u8; 44];
+    let cir_bps = cir_kbps.saturating_mul(125);
+    let pir_bps = pir_kbps.saturating_mul(125);
+    opt_bytes[8..12].copy_from_slice(&cir_bps.to_ne_bytes());
+    opt_bytes[20..24].copy_from_slice(&pir_bps.to_ne_bytes());
+    opt_bytes[24..28].copy_from_slice(&1600u32.to_ne_bytes()); // buffer
+    opt_bytes[28..32].copy_from_slice(&1600u32.to_ne_bytes()); // cbuffer
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.attr(1, &opt_bytes); // TCA_HTB_PARMS = 1
+        opt.attr_ne64(6, u64::from(cir_bps)); // TCA_HTB_RATE64 = 6
+        opt.attr_ne64(7, u64::from(pir_bps)); // TCA_HTB_CEIL64 = 7
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+#[must_use]
+pub fn encode_fq_codel_leaf_msg(ifindex: i32, parent: u32, handle: u32, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    buf.push_tcmsg(AF_UNSPEC, ifindex, handle, parent, 0);
+    buf.attr_str(TCA_KIND, "fq_codel");
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+#[must_use]
+pub fn encode_matchall_mirred_filter_msg(
+    src_ifindex: i32,
+    dst_ifindex: u32,
+    is_egress: bool,
+    priority: u16,
+    redirect_to_ifb: bool,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    let parent = 0xFFFF_0000
+        | if is_egress {
+            TC_H_MIN_EGRESS
+        } else {
+            TC_H_MIN_INGRESS
+        };
+    // tcm_info = (priority << 16) | htons(ETH_P_ALL = 0x0003)
+    let proto_be = u32::from(0x0003u16.to_be());
+    let info = (u32::from(priority) << 16) | proto_be;
+    buf.push_tcmsg(AF_UNSPEC, src_ifindex, 0, parent, info);
+    buf.attr_str(TCA_KIND, "matchall");
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.nested(2, |acts| {
+            // TCA_MATCHALL_ACT = 2
+            acts.nested(1, |act| {
+                act.attr_str(1, "mirred"); // TCA_ACT_KIND = 1
+                act.nested(2, |mopt| {
+                    // TCA_ACT_OPTIONS = 2; struct tc_mirred (28B)
+                    let mut parms = [0u8; 28];
+                    let tc_action: i32 = if redirect_to_ifb { 4 } else { 0 }; // TC_ACT_STOLEN=4 / TC_ACT_PIPE=3 / OK=0
+                    let eaction: i32 = if redirect_to_ifb {
+                        TCA_EGRESS_REDIR
+                    } else {
+                        TCA_EGRESS_MIRROR
+                    };
+                    parms[4..8].copy_from_slice(&tc_action.to_ne_bytes());
+                    parms[20..24].copy_from_slice(&eaction.to_ne_bytes());
+                    parms[24..28].copy_from_slice(&dst_ifindex.to_ne_bytes());
+                    mopt.attr(TCA_MIRRED_PARMS, &parms);
+                });
+            });
+        });
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+#[must_use]
+pub fn encode_matchall_gact_drop_msg(ifindex: i32, priority: u16, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    let parent = 0xFFFF_0000 | TC_H_MIN_INGRESS;
+    let info = (u32::from(priority) << 16) | u32::from(0x0003u16.to_be());
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 0, parent, info);
+    buf.attr_str(TCA_KIND, "matchall");
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.nested(2, |acts| {
+            acts.nested(1, |act| {
+                act.attr_str(1, "gact");
+                act.nested(2, |gopt| {
+                    // struct tc_gact (20B): index, capab, action=TC_ACT_SHOT(2), refcnt, bindcnt
+                    let mut parms = [0u8; 20];
+                    parms[8..12].copy_from_slice(&2i32.to_ne_bytes());
+                    gopt.attr(2, &parms); // TCA_GACT_PARMS = 2
+                });
+            });
+        });
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+#[must_use]
+pub fn encode_matchall_ctinfo_filter_msg(
+    ifindex: i32,
+    vrf_ct_zone: u16,
+    priority: u16,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    let parent = 0xFFFF_0000 | TC_H_MIN_INGRESS;
+    let info = (u32::from(priority) << 16) | u32::from(0x0003u16.to_be());
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 0, parent, info);
+    buf.attr_str(TCA_KIND, "matchall");
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.nested(2, |acts| {
+            acts.nested(1, |act| {
+                act.attr_str(1, "ctinfo");
+                act.nested(2, |copt| {
+                    let mut parms = [0u8; 20];
+                    parms[8..12].copy_from_slice(&3i32.to_ne_bytes()); // TC_ACT_PIPE = 3
+                    copt.attr(TCA_CTINFO_ACT, &parms);
+                    copt.attr_ne16(TCA_CTINFO_ZONE, vrf_ct_zone);
+                    copt.attr_ne32(TCA_CTINFO_PARMS_CPMARK_MASK, MARK_QOS_CLASS_MASK);
+                });
+            });
+        });
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}

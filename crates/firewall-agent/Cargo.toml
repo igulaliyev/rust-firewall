@@ -19,17 +19,23 @@ dev-mock-hsm = ["firewall-crypto/dev-mock-hsm"]
 base64.workspace = true
 firewall-config.workspace = true
 firewall-crypto.workspace = true
+firewall-ha.workspace = true
 firewall-netlink.workspace = true
 firewall-privileged.workspace = true
+firewall-services.workspace = true
 firewall-telemetry.workspace = true
+firewall-ti-ingestor.workspace = true
 ipnet.workspace = true
 packet-core.workspace = true
 policy-core.workspace = true
 policy-ir.workspace = true
 rustix.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

@@ -8,6 +8,11 @@ members = [
     "crates/policy-core",
     "crates/firewall-netlink",
     "crates/firewall-privileged",
+    "crates/firewall-services",
+    "crates/firewall-l7-guard",
+    "crates/firewall-ti-ingestor",
+    "crates/firewall-dns-proxy",
+    "crates/firewall-ha",
     "crates/firewall-agent",
     "crates/firewall-telemetry",
     "crates/firewall-diag",
@@ -36,6 +41,11 @@ policy-ir = { version = "0.1.0", path = "crates/policy-ir" }
 policy-core = { version = "0.1.0", path = "crates/policy-core" }
 firewall-netlink = { version = "0.1.0", path = "crates/firewall-netlink" }
 firewall-privileged = { version = "0.1.0", path = "crates/firewall-privileged" }
+firewall-services = { version = "0.1.0", path = "crates/firewall-services" }
+firewall-l7-guard = { version = "0.1.0", path = "crates/firewall-l7-guard" }
+firewall-ti-ingestor = { version = "0.1.0", path = "crates/firewall-ti-ingestor" }
+firewall-dns-proxy = { version = "0.1.0", path = "crates/firewall-dns-proxy" }
+firewall-ha = { version = "0.1.0", path = "crates/firewall-ha" }
 firewall-agent = { version = "0.1.0", path = "crates/firewall-agent" }
 firewall-telemetry = { version = "0.1.0", path = "crates/firewall-telemetry" }
 firewall-diag = { version = "0.1.0", path = "crates/firewall-diag" }
@@ -63,6 +73,11 @@ semver = "1.0.28"
 crossbeam-queue = "0.3.14"
 subtle = "2.6.1"
 hex = "0.4.3"
+arc-swap = "1.9.5"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+zstd = "0.13.6"
+socket2 = { version = "0.6.5", features = ["all"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

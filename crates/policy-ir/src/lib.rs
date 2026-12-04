@@ -3,15 +3,19 @@
 pub mod ct_label;
 pub mod error;
 pub mod iface_dag;
+pub mod ips_ti_ha_validation;
 pub mod nat_and_rules;
 pub mod object_dag;
+pub mod routing_and_qos;
 pub mod shadowing_diff;
 
 use std::collections::BTreeMap;
 
 use firewall_config::{
-    DnatRuleConfig, FirewallConfig, HardwareProfile, ManagementAuthConfig, SnatRuleConfig,
-    SysctlClassCTuning, ZoneConfig,
+    DnatRuleConfig, DynamicRoutingConfig, FirewallConfig, FlowtableConfig, HaClusterConfig,
+    HardwareProfile, IpsConfig, ManagementAuthConfig, MirroringConfig, MultiWanRoutingConfig,
+    QosConfig, SnatRuleConfig, StormControlConfig, SysctlClassCTuning, TelemetryAnalyticsConfig,
+    TiDnsConfig, XdrPostureConfig, ZoneConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +53,29 @@ pub struct PolicyIr {
     pub management_auth: ManagementAuthConfig,
     pub sysctl_tuning: SysctlClassCTuning,
     pub shadowed_warnings: Vec<ShadowingWarning>,
+    // ---- Скомпилированные секции P1 Enterprise ----
+    #[serde(default)]
+    pub routing: MultiWanRoutingConfig,
+    #[serde(default)]
+    pub dynamic_routing: Option<DynamicRoutingConfig>,
+    #[serde(default)]
+    pub qos: QosConfig,
+    #[serde(default)]
+    pub mirroring: MirroringConfig,
+    #[serde(default)]
+    pub l2_storm_control: StormControlConfig,
+    #[serde(default)]
+    pub flowtable: FlowtableConfig,
+    #[serde(default)]
+    pub ips: IpsConfig,
+    #[serde(default)]
+    pub ti_and_dns: TiDnsConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryAnalyticsConfig,
+    #[serde(default)]
+    pub xdr_posture: XdrPostureConfig,
+    #[serde(default)]
+    pub ha: HaClusterConfig,
 }
 
 /// Валидирует и компилирует декларативную конфигурацию в согласованный `PolicyIr`.
@@ -61,6 +88,15 @@ pub fn compile_policy(
     let mut objects = compile_object_dag(&cfg.cluster_shared, &mut errors);
     let (zones, dnat_rules, snat_rules, rules) =
         validate_and_compile_policy_rules(cfg, &network, &mut objects, ctx, &mut errors);
+
+    routing_and_qos::validate_p1_routing_qos_and_mirroring(
+        cfg,
+        &network,
+        &zones,
+        &rules,
+        &mut errors,
+    );
+    ips_ti_ha_validation::validate_p1_ips_ti_telemetry_and_ha(cfg, &network, &mut errors);
 
     if !errors.is_empty() {
         return Err(errors);
@@ -84,6 +120,17 @@ pub fn compile_policy(
         management_auth: cfg.cluster_shared.management_auth.clone(),
         sysctl_tuning: cfg.cluster_shared.sysctl_tuning.clone(),
         shadowed_warnings,
+        routing: cfg.cluster_shared.routing.clone(),
+        dynamic_routing: cfg.cluster_shared.dynamic_routing.clone(),
+        qos: cfg.cluster_shared.qos.clone(),
+        mirroring: cfg.cluster_shared.mirroring.clone(),
+        l2_storm_control: cfg.cluster_shared.l2_storm_control.clone(),
+        flowtable: cfg.cluster_shared.flowtable.clone(),
+        ips: cfg.cluster_shared.ips.clone(),
+        ti_and_dns: cfg.cluster_shared.ti_and_dns.clone(),
+        telemetry: cfg.cluster_shared.telemetry.clone(),
+        xdr_posture: cfg.cluster_shared.xdr_posture.clone(),
+        ha: cfg.cluster_shared.ha.clone(),
     })
 }
 
@@ -139,6 +186,7 @@ mod tests {
             wan_slaac: false,
             ipv6_ra_server: false,
             master_vrf: None,
+            ..Default::default()
         }];
         cfg.cluster_shared
             .objects
@@ -246,6 +294,7 @@ mod tests {
                 wan_slaac: false,
                 ipv6_ra_server: false,
                 master_vrf: None,
+                ..Default::default()
             },
             InterfaceConfig {
                 name: "eth1".to_owned(),
@@ -263,6 +312,7 @@ mod tests {
                 wan_slaac: false,
                 ipv6_ra_server: false,
                 master_vrf: None,
+                ..Default::default()
             },
         ];
         // SNAT на node_address в HA обязан отклоняться (ErrHaNodeAddressForbidden)
@@ -488,5 +538,213 @@ mod tests {
             ir_t4.rules[0].semantics_digest
         );
         assert_eq!(ir_t4.rules[0].ct_label.rule_gen, 5);
+    }
+
+    #[test]
+    fn validates_p1_qinq_bond_mirror_loop_multiwan_bird2_qos_and_ips_rules() {
+        let mut cfg = empty_test_config("fw-p1", "cl-p1");
+        cfg.node_local.ha_enabled = true;
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "wan-inet".to_owned(),
+                role: ZoneRole::External,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::Strict,
+            },
+            ZoneConfig {
+                name: "wan-voice".to_owned(),
+                role: ZoneRole::ExternalDedicated,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+            ZoneConfig {
+                name: "lan".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "eth0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("lan".to_owned()), // НАРУШЕНИЕ: slave bond имеет зону!
+                mtu: 1500,
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "bond0".to_owned(),
+                kind: InterfaceKind::Bond,
+                mtu: 1500,
+                bond: Some(firewall_config::BondConfig {
+                    slaves: vec!["eth0".to_owned()],
+                    min_links: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "bond0.500".to_owned(),
+                kind: InterfaceKind::Vlan8021ad,
+                parent: Some("bond0".to_owned()),
+                vlan_id: Some(500),
+                mtu: 1500, // НАРУШЕНИЕ для дочернего C-VLAN MTU 1500 (нужно 1504)!
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "bond0.500.20".to_owned(),
+                kind: InterfaceKind::Vlan8021q,
+                parent: Some("bond0.500".to_owned()),
+                vlan_id: Some(20),
+                mtu: 1500,
+                zone: Some("lan".to_owned()),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "vrf-telemetry".to_owned(),
+                kind: InterfaceKind::VrfTelemetry,
+                vrf_table_id: Some(250), // НАРУШЕНИЕ: для vrf-telemetry обязателен table 251!
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "wan0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("wan-inet".to_owned()),
+                node_addresses: vec![net("198.51.100.2/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "wan1".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("wan-voice".to_owned()),
+                node_addresses: vec![net("100.64.10.2/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "wg-soc".to_owned(),
+                kind: InterfaceKind::Wireguard,
+                zone: Some("wan-inet".to_owned()),
+                wireguard: Some(firewall_config::WireguardConfig {
+                    listen_port: 51820,
+                    external_snat_vip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        198, 51, 100, 2,
+                    ))), // НАРУШЕНИЕ: node_address в HA!
+                    egress_wan_interface: Some("wan0".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        // Смешение external + external_dedicated в одной группе без allow_cross_zone_failover
+        cfg.cluster_shared.routing.gateways = vec![
+            firewall_config::WanGatewayConfig {
+                id: "gw1".to_owned(),
+                interface: "wan0".to_owned(),
+                family: AddressFamily::Ipv4,
+                nexthop: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    198, 51, 100, 1,
+                ))),
+                table_id: 101,
+                mark_id: 1,
+                health_check: Default::default(),
+            },
+            firewall_config::WanGatewayConfig {
+                id: "gw2".to_owned(),
+                interface: "wan1".to_owned(),
+                family: AddressFamily::Ipv4,
+                nexthop: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    100, 64, 10, 1,
+                ))),
+                table_id: 102,
+                mark_id: 2,
+                health_check: Default::default(),
+            },
+        ];
+        cfg.cluster_shared.routing.gateway_groups = vec![firewall_config::GatewayGroupConfig {
+            id: "grp-mixed".to_owned(),
+            mode: firewall_config::GatewayGroupMode::Failover,
+            failback: Default::default(),
+            sticky: Default::default(),
+            members: vec![
+                firewall_config::GatewayGroupMemberConfig {
+                    gateway: "gw1".to_owned(),
+                    tier: 1,
+                    weight: 50,
+                },
+                firewall_config::GatewayGroupMemberConfig {
+                    gateway: "gw2".to_owned(),
+                    tier: 2,
+                    weight: 50,
+                },
+            ],
+            on_all_down: Default::default(),
+            allow_cross_zone_failover: false,
+        }];
+        // Петля ERSPAN через underlay wg-soc (`wan0`)!
+        cfg.cluster_shared.mirroring.destinations =
+            vec![firewall_config::MirrorDestinationConfig {
+                id: "dst-soc".to_owned(),
+                kind: firewall_config::MirrorDestinationKind::Erspan,
+                interface: None,
+                parent: None,
+                vlan_id: None,
+                preserve_inner_vlan: false,
+                erspan: Some(firewall_config::ErspanConfig {
+                    version: 2,
+                    remote_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 251, 0, 50)),
+                    egress_interface: "wg-soc".to_owned(),
+                    session_id: 42,
+                }),
+            }];
+        cfg.cluster_shared.mirroring.sessions = vec![firewall_config::MirrorSessionConfig {
+            id: "s1".to_owned(),
+            sources: vec![firewall_config::MirrorSourceConfig {
+                interface: "wan0".to_owned(),
+                direction: firewall_config::MirrorDirection::Both,
+            }],
+            destination: "dst-soc".to_owned(),
+            rate_limit_mbps: 100,
+            sampling_ratio: 1,
+            ttl_secs: None,
+        }];
+        // QoS sum(CIR) > egress_kbps
+        cfg.cluster_shared.qos.interfaces = vec![firewall_config::QosInterfaceConfig {
+            interface: "wan0".to_owned(),
+            profile: firewall_config::QosProfileKind::SlaHierarchical,
+            egress_kbps: 100_000,
+            ingress_kbps: None,
+            overhead_bytes: 0,
+            vrf_ct_zone: 0,
+            sla_classes: vec![
+                firewall_config::QosSlaClassConfig {
+                    class_id: 1,
+                    name: "voice".to_owned(),
+                    cir_kbps: 60_000,
+                    pir_kbps: 100_000,
+                },
+                firewall_config::QosSlaClassConfig {
+                    class_id: 2,
+                    name: "corp".to_owned(),
+                    cir_kbps: 50_000,
+                    pir_kbps: 100_000,
+                },
+            ],
+        }];
+        // Suricata fileinfo_sha256 inline запрещён
+        cfg.cluster_shared.ips.suricata_fileinfo_sha256_inline = true;
+
+        let errs = match compile_policy(&cfg, &CompileContext::default()) {
+            Ok(_) => panic!("ожидались ошибки валидации P1"),
+            Err(e) => e,
+        };
+        let codes: Vec<_> = errs.iter().map(|e| e.code).collect();
+        assert!(codes.contains(&ValidationCode::ErrBondSlaveHasL3OrZone));
+        assert!(codes.contains(&ValidationCode::ErrMtuCascadeViolation));
+        assert!(codes.contains(&ValidationCode::ErrVrfTelemetryInvalid));
+        assert!(codes.contains(&ValidationCode::ErrInvalidMultiWanSpec));
+        assert!(codes.contains(&ValidationCode::ErrMirrorLoopOrForbidden));
+        assert!(codes.contains(&ValidationCode::ErrQosBandwidthExceeded));
+        assert!(codes.contains(&ValidationCode::ErrIpsConfigInvalid));
+        assert!(codes.contains(&ValidationCode::ErrHaNodeAddressForbidden));
     }
 }

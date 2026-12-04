@@ -9,15 +9,17 @@ use crate::nl_wire::{
     NetlinkProto, NetlinkSocket, NlBuf, ack_flags, push_batch_begin, push_batch_end,
 };
 use crate::uapi::{
-    NFNETLINK_V0, NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NFT_MSG_DELTABLE, NFT_MSG_DESTROYTABLE,
-    NFT_MSG_NEWCHAIN, NFT_MSG_NEWRULE, NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE,
-    NFT_TABLE_F_DORMANT, NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME, NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE,
-    NFTA_CHAIN_TYPE, NFTA_DATA_VALUE, NFTA_HOOK_HOOKNUM, NFTA_HOOK_PRIORITY, NFTA_LIST_ELEM,
-    NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS, NFTA_RULE_TABLE, NFTA_RULE_USERDATA,
-    NFTA_SET_ELEM_FLAGS, NFTA_SET_ELEM_KEY, NFTA_SET_ELEM_LIST_ELEMENTS, NFTA_SET_ELEM_LIST_SET,
-    NFTA_SET_ELEM_LIST_TABLE, NFTA_SET_FLAGS, NFTA_SET_ID, NFTA_SET_KEY_LEN, NFTA_SET_KEY_TYPE,
-    NFTA_SET_NAME, NFTA_SET_TABLE, NFTA_TABLE_FLAGS, NFTA_TABLE_NAME, NLM_F_APPEND, NLM_F_CREATE,
-    NLM_F_EXCL, nfnl_msg_type,
+    NFNETLINK_V0, NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NFT_FLOWTABLE_HW_OFFLOAD, NFT_MSG_DELTABLE,
+    NFT_MSG_DESTROYTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWFLOWTABLE, NFT_MSG_NEWRULE, NFT_MSG_NEWSET,
+    NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE, NFT_TABLE_F_DORMANT, NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME,
+    NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE, NFTA_CHAIN_TYPE, NFTA_DATA_VALUE, NFTA_DEVICE_NAME,
+    NFTA_FLOWTABLE_FLAGS, NFTA_FLOWTABLE_HOOK, NFTA_FLOWTABLE_HOOK_DEVS, NFTA_FLOWTABLE_HOOK_NUM,
+    NFTA_FLOWTABLE_HOOK_PRIORITY, NFTA_FLOWTABLE_NAME, NFTA_FLOWTABLE_TABLE, NFTA_HOOK_HOOKNUM,
+    NFTA_HOOK_PRIORITY, NFTA_LIST_ELEM, NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS, NFTA_RULE_TABLE,
+    NFTA_RULE_USERDATA, NFTA_SET_ELEM_FLAGS, NFTA_SET_ELEM_KEY, NFTA_SET_ELEM_LIST_ELEMENTS,
+    NFTA_SET_ELEM_LIST_SET, NFTA_SET_ELEM_LIST_TABLE, NFTA_SET_FLAGS, NFTA_SET_ID,
+    NFTA_SET_KEY_LEN, NFTA_SET_KEY_TYPE, NFTA_SET_NAME, NFTA_SET_TABLE, NFTA_TABLE_FLAGS,
+    NFTA_TABLE_NAME, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, nfnl_msg_type,
 };
 
 /// Чисто Rust клиент управления `nf_tables` напрямую через `AF_NETLINK` (`NETLINK_NETFILTER`).
@@ -252,6 +254,34 @@ impl NftNetlinkClient {
                     buf.end_nlmsg(me);
                 }
             }
+        }
+
+        // 2б. NEWFLOWTABLE (`nf_flowtable @fastpath` для P1)
+        for ft in &plan.flowtables {
+            let s = self.sock.next_seq();
+            ack_seqs.push(s);
+            labels.push((s, format!("NEWFLOWTABLE {}", ft.name)));
+            let m = buf.begin_nlmsg(
+                nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWFLOWTABLE),
+                ack_flags(NLM_F_CREATE | NLM_F_EXCL),
+                s,
+            );
+            buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
+            buf.attr_str(NFTA_FLOWTABLE_TABLE, &plan.table_name);
+            buf.attr_str(NFTA_FLOWTABLE_NAME, &ft.name);
+            buf.nested(NFTA_FLOWTABLE_HOOK, |h| {
+                h.attr_be32(NFTA_FLOWTABLE_HOOK_NUM, ft.hooknum);
+                h.attr_be32_signed(NFTA_FLOWTABLE_HOOK_PRIORITY, ft.priority);
+                h.nested(NFTA_FLOWTABLE_HOOK_DEVS, |devs| {
+                    for dev in &ft.devices {
+                        devs.attr_str(NFTA_DEVICE_NAME, dev);
+                    }
+                });
+            });
+            if ft.hw_offload {
+                buf.attr_be32(NFTA_FLOWTABLE_FLAGS, NFT_FLOWTABLE_HW_OFFLOAD);
+            }
+            buf.end_nlmsg(m);
         }
 
         // 3. NEWCHAIN (поддерживает базовые hook-цепочки и обычные подцепочки, например `check_wan_bogons`)

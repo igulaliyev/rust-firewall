@@ -33,6 +33,17 @@ pub enum ValidationCode {
     ErrInvalidSysctlTuning,
     ErrInvalidBackupConfig,
     ErrInvalidSshKey,
+    // ---- Коды валидации P1 Enterprise ----
+    ErrVlanDepthExceeded,
+    ErrBondSlaveHasL3OrZone,
+    ErrVrfTelemetryInvalid,
+    ErrMirrorLoopOrForbidden,
+    ErrInvalidMultiWanSpec,
+    ErrPbrShadowedOrDisconnected,
+    ErrBird2PolicyViolation,
+    ErrQosBandwidthExceeded,
+    ErrIpsConfigInvalid,
+    ErrHaOrPostureConfigInvalid,
 }
 
 impl ValidationCode {
@@ -67,6 +78,16 @@ impl ValidationCode {
             Self::ErrInvalidSysctlTuning => "ERR_INVALID_SYSCTL_TUNING",
             Self::ErrInvalidBackupConfig => "ERR_INVALID_BACKUP_CONFIG",
             Self::ErrInvalidSshKey => "ERR_INVALID_SSH_KEY",
+            Self::ErrVlanDepthExceeded => "ERR_VLAN_DEPTH_EXCEEDED",
+            Self::ErrBondSlaveHasL3OrZone => "ERR_BOND_SLAVE_L3_OR_ZONE",
+            Self::ErrVrfTelemetryInvalid => "ERR_VRF_TELEMETRY_INVALID",
+            Self::ErrMirrorLoopOrForbidden => "ERR_MIRROR_LOOP_OR_FORBIDDEN",
+            Self::ErrInvalidMultiWanSpec => "ERR_INVALID_MULTI_WAN_SPEC",
+            Self::ErrPbrShadowedOrDisconnected => "ERR_PBR_SHADOWED_OR_DISCONNECTED",
+            Self::ErrBird2PolicyViolation => "ERR_BIRD2_POLICY_VIOLATION",
+            Self::ErrQosBandwidthExceeded => "ERR_QOS_BANDWIDTH_EXCEEDED",
+            Self::ErrIpsConfigInvalid => "ERR_IPS_CONFIG_INVALID",
+            Self::ErrHaOrPostureConfigInvalid => "ERR_HA_OR_POSTURE_CONFIG_INVALID",
         }
     }
 }

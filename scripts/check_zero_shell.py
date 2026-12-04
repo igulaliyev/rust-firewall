@@ -19,7 +19,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CRATES_DIR = ROOT / "crates"
 
-# Все 13 боевых крейтов workspace обязаны не вызывать внешние процессы / оболочки
+# Все 18 боевых крейтов workspace обязаны не вызывать внешние процессы / оболочки
 STRICT_NO_PROCESS_CRATES = {
     "packet-core",
     "firewall-crypto",
@@ -28,6 +28,11 @@ STRICT_NO_PROCESS_CRATES = {
     "policy-core",
     "firewall-netlink",
     "firewall-privileged",
+    "firewall-services",
+    "firewall-l7-guard",
+    "firewall-ti-ingestor",
+    "firewall-dns-proxy",
+    "firewall-ha",
     "firewall-agent",
     "firewall-telemetry",
     "firewall-diag",
@@ -84,6 +89,14 @@ FORBIDDEN_BINARIES = {
     "sysctl",
     "tar",
     "conntrack",
+    "tc",
+    "wg",
+    "wg-quick",
+    "birdc",
+    "unbound-control",
+    "suricata",
+    "conntrackd",
+    "swanctl",
 }
 
 

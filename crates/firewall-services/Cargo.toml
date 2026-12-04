@@ -1,0 +1,25 @@
+[package]
+name = "firewall-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Типизированные Zero-Shell адаптеры BIRD 2 (bird.ctl), WireGuard/Rosenpass, strongSwan (VICI), Kea DHCP, Suricata EVE и Multi-WAN SLA Prober"
+
+[dependencies]
+firewall-config.workspace = true
+firewall-netlink.workspace = true
+ipnet.workspace = true
+policy-ir.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

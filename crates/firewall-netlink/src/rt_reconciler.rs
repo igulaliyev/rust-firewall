@@ -1,9 +1,14 @@
-//! Идемпотентный `NETLINK_ROUTE` (`rtnetlink`) реконсилятор `Interface DAG`, адресов и `blackhole`-маршрутов.
+//! Идемпотентный `NETLINK_ROUTE` (`rtnetlink`) реконсилятор `P0` + `P1 Enterprise`:
+//! `Interface DAG` (`Physical`, `Bond/LAG`, `802.1Q`, `802.1ad QinQ`, `WireGuard`, `XFRM`, `IFB`,
+//! `vrf-mgmt` 250, `vrf-telemetry` 251), 7-уровневая RPDB (`RTM_NEWRULE`), `Selective Proxy ARP/NDP`
+//! (`NTF_PROXY`), `RTPROT_FIREWALL` (186), `blackhole`/`unreachable` маршруты и `floating_vips` (`IFA_F_NODAD`).
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use firewall_config::InterfaceKind;
+use firewall_config::{
+    BondConfig, BondMode, BondXmitHashPolicy, InterfaceKind, LacpRate, MultiWanRoutingConfig,
+};
 use ipnet::IpNet;
 use policy_ir::{CompiledInterface, CompiledNetwork, CompiledRoute, Ipv6AddrGenMode};
 use serde::{Deserialize, Serialize};
@@ -11,20 +16,40 @@ use serde::{Deserialize, Serialize};
 use crate::error::NetlinkError;
 use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas};
 use crate::uapi::{
-    AF_INET, AF_INET6, AF_UNSPEC, IFA_ADDRESS, IFA_F_NODAD, IFA_F_PERMANENT, IFA_FLAGS, IFA_LOCAL,
-    IFF_UP, IFLA_AF_SPEC, IFLA_IFNAME, IFLA_INET6_ADDR_GEN_MODE, IFLA_INFO_DATA, IFLA_INFO_KIND,
-    IFLA_LINK, IFLA_LINKINFO, IFLA_MASTER, IFLA_MTU, IFLA_VLAN_ID, IFLA_VRF_TABLE,
-    IN6_ADDR_GEN_MODE_EUI64, IN6_ADDR_GEN_MODE_NONE, IN6_ADDR_GEN_MODE_STABLE_PRIVACY, NLM_F_ACK,
-    NLM_F_ACK_TLVS, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
-    RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY,
-    RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTM_GETLINK, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
-    RTM_SETLINK, RTN_BLACKHOLE, RTN_UNICAST, RTPROT_STATIC,
+    AF_INET, AF_INET6, AF_UNSPEC, ETH_P_8021AD, ETH_P_8021Q, FR_ACT_TO_TBL, FRA_FWMARK, FRA_FWMASK,
+    FRA_IIFNAME, FRA_OIFNAME, FRA_PRIORITY, FRA_SUPPRESS_PREFIXLEN, FRA_TABLE, IFA_ADDRESS,
+    IFA_F_NODAD, IFA_F_PERMANENT, IFA_FLAGS, IFA_LOCAL, IFF_UP, IFLA_AF_SPEC,
+    IFLA_BOND_AD_LACP_RATE, IFLA_BOND_MIIMON, IFLA_BOND_MIN_LINKS, IFLA_BOND_MODE,
+    IFLA_BOND_XMIT_HASH_POLICY, IFLA_IFNAME, IFLA_INET6_ADDR_GEN_MODE, IFLA_INFO_DATA,
+    IFLA_INFO_KIND, IFLA_LINK, IFLA_LINKINFO, IFLA_MASTER, IFLA_MTU, IFLA_VLAN_ID,
+    IFLA_VLAN_PROTOCOL, IFLA_VRF_TABLE, IFLA_XFRM_IF_ID, IFLA_XFRM_LINK, IN6_ADDR_GEN_MODE_EUI64,
+    IN6_ADDR_GEN_MODE_NONE, IN6_ADDR_GEN_MODE_STABLE_PRIVACY, MARK_STRICT_OVERRIDE,
+    MARK_WAN_BLACKHOLE, MARK_WAN_ID_MASK, NDA_DST, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE,
+    NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NTF_PROXY, NUD_PERMANENT, RT_SCOPE_LINK,
+    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY,
+    RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTM_DELADDR, RTM_GETLINK, RTM_NEWADDR, RTM_NEWLINK,
+    RTM_NEWNEIGH, RTM_NEWROUTE, RTM_NEWRULE, RTM_SETLINK, RTN_BLACKHOLE, RTN_UNICAST,
+    RTN_UNREACHABLE, RTPROT_FIREWALL,
 };
+
+pub const TABLE_MULTI_WAN_BLACKHOLE: u32 = 249;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcilePlan {
     pub interfaces: Vec<CompiledInterface>,
     pub routes: Vec<CompiledRoute>,
+}
+
+/// Декларативная запись 7-уровневой таблицы `ip rule` (RPDB через `rtnetlink`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpdbRuleSpec {
+    pub family: u8,
+    pub priority: u32,
+    pub table_id: u32,
+    pub fwmark: Option<(u32, u32)>,
+    pub iifname: Option<String>,
+    pub oifname: Option<String>,
+    pub suppress_prefixlen: Option<u32>,
 }
 
 #[must_use]
@@ -35,7 +60,165 @@ pub fn build_reconcile_plan(net: &CompiledNetwork) -> ReconcilePlan {
     }
 }
 
-/// Pure-Rust `NETLINK_ROUTE` клиент для сверки интерфейсов, VRF, VLAN, адресов и маршрутов.
+/// Формирует каноническую 7-уровневую RPDB для IPv4 и IPv6 (`WAN-01..05`, `ROUTE-04`):
+/// `pref 0` local -> `pref 100` `vrf-mgmt` (250) -> `pref 105` `vrf-telemetry` (251) ->
+/// `pref 200` strict WAN override `(0x200|N)/0x2FF` -> `pref 300` `main suppress_prefixlength 0` ->
+/// `pref 400` outgoing PBR `N/0x0FF` + `0xFE -> table_blackhole` -> `pref 500` `main`.
+#[must_use]
+pub fn build_seven_tier_rpdb(
+    net: &CompiledNetwork,
+    routing: &MultiWanRoutingConfig,
+) -> Vec<RpdbRuleSpec> {
+    let mut rules = Vec::new();
+    let has_vrf_mgmt = net
+        .ordered_interfaces
+        .iter()
+        .any(|i| i.kind == InterfaceKind::VrfMgmt);
+    let has_vrf_tel = net
+        .ordered_interfaces
+        .iter()
+        .any(|i| i.kind == InterfaceKind::VrfTelemetry);
+
+    for family in [AF_INET, AF_INET6] {
+        // Уровень 1 (pref 0): local
+        rules.push(RpdbRuleSpec {
+            family,
+            priority: 0,
+            table_id: RT_TABLE_LOCAL,
+            fwmark: None,
+            iifname: None,
+            oifname: None,
+            suppress_prefixlen: None,
+        });
+
+        // Уровень 2 (pref 100): vrf-mgmt (table 250)
+        if has_vrf_mgmt {
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 100,
+                table_id: 250,
+                fwmark: None,
+                iifname: Some("vrf-mgmt".to_owned()),
+                oifname: None,
+                suppress_prefixlen: None,
+            });
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 100,
+                table_id: 250,
+                fwmark: None,
+                iifname: None,
+                oifname: Some("vrf-mgmt".to_owned()),
+                suppress_prefixlen: None,
+            });
+        }
+
+        // Уровень 3 (pref 105): vrf-telemetry (table 251)
+        if has_vrf_tel {
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 105,
+                table_id: 251,
+                fwmark: None,
+                iifname: Some("vrf-telemetry".to_owned()),
+                oifname: None,
+                suppress_prefixlen: None,
+            });
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 105,
+                table_id: 251,
+                fwmark: None,
+                iifname: None,
+                oifname: Some("vrf-telemetry".to_owned()),
+                suppress_prefixlen: None,
+            });
+        }
+
+        // Уровень 4 (pref 200): strict WAN reply symmetry & override-PBR
+        for gw in &routing.gateways {
+            let gw_family = match gw.family {
+                firewall_config::AddressFamily::Ipv4 => AF_INET,
+                firewall_config::AddressFamily::Ipv6 => AF_INET6,
+            };
+            if gw_family != family {
+                continue;
+            }
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 200,
+                table_id: gw.table_id,
+                fwmark: Some((
+                    u32::from(gw.mark_id) | MARK_STRICT_OVERRIDE,
+                    MARK_WAN_ID_MASK | MARK_STRICT_OVERRIDE,
+                )),
+                iifname: None,
+                oifname: None,
+                suppress_prefixlen: None,
+            });
+        }
+
+        // Уровень 5 (pref 300): main suppress_prefixlength 0 (connected/static/BIRD2 до PBR!)
+        if !routing.gateways.is_empty() {
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 300,
+                table_id: u32::from(RT_TABLE_MAIN),
+                fwmark: None,
+                iifname: None,
+                oifname: None,
+                suppress_prefixlen: Some(0),
+            });
+        }
+
+        // Уровень 6 (pref 400): исходящий PBR + blackhole 0xFE
+        for gw in &routing.gateways {
+            let gw_family = match gw.family {
+                firewall_config::AddressFamily::Ipv4 => AF_INET,
+                firewall_config::AddressFamily::Ipv6 => AF_INET6,
+            };
+            if gw_family != family {
+                continue;
+            }
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 400,
+                table_id: gw.table_id,
+                fwmark: Some((u32::from(gw.mark_id), MARK_WAN_ID_MASK)),
+                iifname: None,
+                oifname: None,
+                suppress_prefixlen: None,
+            });
+        }
+        if !routing.gateways.is_empty() {
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 400,
+                table_id: TABLE_MULTI_WAN_BLACKHOLE,
+                fwmark: Some((MARK_WAN_BLACKHOLE, MARK_WAN_ID_MASK)),
+                iifname: None,
+                oifname: None,
+                suppress_prefixlen: None,
+            });
+        }
+
+        // Уровень 7 (pref 500): системный fallback main
+        if !routing.gateways.is_empty() {
+            rules.push(RpdbRuleSpec {
+                family,
+                priority: 500,
+                table_id: u32::from(RT_TABLE_MAIN),
+                fwmark: None,
+                iifname: None,
+                oifname: None,
+                suppress_prefixlen: None,
+            });
+        }
+    }
+    rules
+}
+
+/// Pure-Rust `NETLINK_ROUTE` клиент для сверки интерфейсов, VRF, VLAN/QinQ, Bond, WireGuard, XFRM, RPDB, pneigh и маршрутов.
 pub struct RtNetlinkClient {
     sock: NetlinkSocket,
 }
@@ -78,21 +261,43 @@ impl RtNetlinkClient {
         Ok(map)
     }
 
-    /// Применяет весь `Interface DAG`, `floating_vips`, `untagged_trunk` (`IN6_ADDR_GEN_MODE_NONE`) и маршруты.
+    /// Применяет весь `Interface DAG`, `floating_vips`, `proxy_neighbors` (`NTF_PROXY`), `untagged_trunk` и маршруты.
     pub fn reconcile(&mut self, net: &CompiledNetwork) -> Result<(), NetlinkError> {
         let mut ifindexes = self.list_ifindexes()?;
 
         // 1. Создание / обновление интерфейсов в топологическом порядке Interface DAG
         for iface in &net.ordered_interfaces {
             match iface.kind {
-                InterfaceKind::VrfMgmt => {
+                InterfaceKind::VrfMgmt | InterfaceKind::VrfTelemetry => {
                     if !ifindexes.contains_key(&iface.name) {
-                        let table_id = iface.vrf_table_id.unwrap_or(250);
+                        let default_tbl = if iface.kind == InterfaceKind::VrfTelemetry {
+                            251
+                        } else {
+                            250
+                        };
+                        let table_id = iface.vrf_table_id.unwrap_or(default_tbl);
                         self.create_vrf(&iface.name, table_id)?;
                         ifindexes = self.list_ifindexes()?;
                     }
                 }
-                InterfaceKind::Vlan8021q => {
+                InterfaceKind::Bond => {
+                    if !ifindexes.contains_key(&iface.name)
+                        && let Some(bond_cfg) = &iface.bond
+                    {
+                        self.create_bond(&iface.name, bond_cfg)?;
+                        ifindexes = self.list_ifindexes()?;
+                    }
+                    if let (Some(&bond_idx), Some(bond_cfg)) =
+                        (ifindexes.get(&iface.name), &iface.bond)
+                    {
+                        for slave_name in &bond_cfg.slaves {
+                            if let Some(&slave_idx) = ifindexes.get(slave_name) {
+                                self.enslave_port_to_bond(slave_idx, bond_idx)?;
+                            }
+                        }
+                    }
+                }
+                InterfaceKind::Vlan8021q | InterfaceKind::Vlan8021ad => {
                     if !ifindexes.contains_key(&iface.name) {
                         let parent_name = iface.parent.as_deref().ok_or_else(|| {
                             NetlinkError::CompileError(format!(
@@ -112,11 +317,38 @@ impl RtNetlinkClient {
                                 iface.name
                             ))
                         })?;
-                        self.create_vlan(&iface.name, parent_idx, vlan_id)?;
+                        let proto = if iface.kind == InterfaceKind::Vlan8021ad {
+                            ETH_P_8021AD
+                        } else {
+                            ETH_P_8021Q
+                        };
+                        self.create_vlan(&iface.name, parent_idx, vlan_id, proto)?;
                         ifindexes = self.list_ifindexes()?;
                     }
                 }
-                InterfaceKind::Physical | InterfaceKind::Loopback => {}
+                InterfaceKind::Wireguard => {
+                    if !ifindexes.contains_key(&iface.name) {
+                        self.create_simple_link(&iface.name, "wireguard")?;
+                        ifindexes = self.list_ifindexes()?;
+                    }
+                }
+                InterfaceKind::Xfrm => {
+                    if !ifindexes.contains_key(&iface.name)
+                        && let Some(if_id) = iface.xfrm_if_id
+                    {
+                        let link_idx = iface
+                            .parent
+                            .as_deref()
+                            .and_then(|p| ifindexes.get(p).copied())
+                            .unwrap_or(1);
+                        self.create_xfrm_iface(&iface.name, link_idx, if_id)?;
+                        ifindexes = self.list_ifindexes()?;
+                    }
+                }
+                InterfaceKind::Physical
+                | InterfaceKind::Loopback
+                | InterfaceKind::Pppoe
+                | InterfaceKind::Erspan => {}
             }
 
             if let Some(&ifindex) = ifindexes.get(&iface.name) {
@@ -134,9 +366,17 @@ impl RtNetlinkClient {
                     let u_idx = u32::try_from(ifindex).unwrap_or(0);
                     self.ensure_address(u_idx, addr)?;
                 }
+                // Selective Proxy ARP/NDP (`NTF_PROXY`, при `proxy_arp = 0`)
+                for pn in &iface.proxy_neighbors {
+                    self.ensure_proxy_neighbor(ifindex, pn.ip)?;
+                }
             } else if matches!(
                 iface.kind,
-                InterfaceKind::Vlan8021q | InterfaceKind::VrfMgmt
+                InterfaceKind::Vlan8021q
+                    | InterfaceKind::Vlan8021ad
+                    | InterfaceKind::VrfMgmt
+                    | InterfaceKind::VrfTelemetry
+                    | InterfaceKind::Bond
             ) {
                 return Err(NetlinkError::CompileError(format!(
                     "не удалось найти созданный интерфейс '{}'",
@@ -145,7 +385,7 @@ impl RtNetlinkClient {
             }
         }
 
-        // 2. Маршруты (`static_routes` + `blackhole` для `routed_nat_pools`)
+        // 2. Маршруты (`static_routes`, `blackhole` для `routed_nat_pools`, `unreachable` для VRF)
         for route in &net.routes {
             let oif = route
                 .interface
@@ -156,6 +396,242 @@ impl RtNetlinkClient {
         }
 
         Ok(())
+    }
+
+    /// Применяет 7-уровневую RPDB (`ip rule`) и персональные таблицы Multi-WAN (`table_id 100..=199` + `blackhole`).
+    pub fn reconcile_multi_wan_rpdb(
+        &mut self,
+        net: &CompiledNetwork,
+        routing: &MultiWanRoutingConfig,
+    ) -> Result<(), NetlinkError> {
+        let ifindexes = self.list_ifindexes()?;
+        let rpdb = build_seven_tier_rpdb(net, routing);
+        for rule in &rpdb {
+            // pref 0 local уже существует в ядре
+            if rule.priority == 0 {
+                continue;
+            }
+            self.ensure_rpdb_rule(rule)?;
+        }
+
+        // Персональные таблицы Multi-WAN (100..=199) и blackhole-таблица (249)
+        for gw in &routing.gateways {
+            let default_dst = match gw.family {
+                firewall_config::AddressFamily::Ipv4 => "0.0.0.0/0",
+                firewall_config::AddressFamily::Ipv6 => "::/0",
+            };
+            if let Ok(dst) = default_dst.parse::<IpNet>() {
+                let oif = ifindexes
+                    .get(&gw.interface)
+                    .copied()
+                    .and_then(|i| u32::try_from(i).ok());
+                let route = CompiledRoute {
+                    destination: dst,
+                    gateway: gw.nexthop,
+                    interface: Some(gw.interface.clone()),
+                    table_id: gw.table_id,
+                    metric: 100,
+                    is_blackhole: false,
+                    is_unreachable: false,
+                };
+                if oif.is_some() {
+                    self.ensure_route(&route, oif)?;
+                }
+            }
+        }
+        if !routing.gateways.is_empty() {
+            for default_dst in ["0.0.0.0/0", "::/0"] {
+                if let Ok(dst) = default_dst.parse::<IpNet>() {
+                    let bh = CompiledRoute {
+                        destination: dst,
+                        gateway: None,
+                        interface: None,
+                        table_id: TABLE_MULTI_WAN_BLACKHOLE,
+                        metric: 100,
+                        is_blackhole: true,
+                        is_unreachable: false,
+                    };
+                    self.ensure_route(&bh, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Атомарно заменяет `default` в персональной таблице упавшего WAN-шлюза на `blackhole default`
+    /// (защита от утечки выделенного канала Voice/MPLS в таблицу `main`).
+    pub fn set_gateway_table_blackhole(
+        &mut self,
+        table_id: u32,
+        family: firewall_config::AddressFamily,
+    ) -> Result<(), NetlinkError> {
+        let dst_str = match family {
+            firewall_config::AddressFamily::Ipv4 => "0.0.0.0/0",
+            firewall_config::AddressFamily::Ipv6 => "::/0",
+        };
+        let dst: IpNet = dst_str
+            .parse()
+            .map_err(|_| NetlinkError::InvalidWire("bad default prefix"))?;
+        self.ensure_route(
+            &CompiledRoute {
+                destination: dst,
+                gateway: None,
+                interface: None,
+                table_id,
+                metric: 100,
+                is_blackhole: true,
+                is_unreachable: false,
+            },
+            None,
+        )
+    }
+
+    /// Назначает (`active = true`) или снимает (`active = false`) все `floating_vips` единой группой HA
+    /// с флагом `IFA_F_NODAD` (исключая 1–2 с задержку IPv6 DAD для `RTO < 1 с`).
+    pub fn apply_floating_vips_nodad(
+        &mut self,
+        vips: &[(String, IpNet)],
+        active: bool,
+    ) -> Result<usize, NetlinkError> {
+        let ifindexes = self.list_ifindexes()?;
+        let mut applied = 0usize;
+        for (ifname, addr) in vips {
+            if let Some(&idx) = ifindexes.get(ifname) {
+                let u_idx = u32::try_from(idx).unwrap_or(0);
+                if active {
+                    self.ensure_address(u_idx, *addr)?;
+                } else {
+                    self.delete_address(u_idx, *addr)?;
+                }
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Создаёт виртуальный интерфейс `ifb` (для WAN download QoS `sch_cake`).
+    pub fn ensure_ifb(&mut self, name: &str) -> Result<i32, NetlinkError> {
+        let mut ifindexes = self.list_ifindexes()?;
+        if !ifindexes.contains_key(name) {
+            self.create_simple_link(name, "ifb")?;
+            ifindexes = self.list_ifindexes()?;
+        }
+        ifindexes.get(name).copied().ok_or_else(|| {
+            NetlinkError::CompileError(format!("не удалось создать IFB-интерфейс '{name}'"))
+        })
+    }
+
+    fn create_simple_link(&mut self, name: &str, kind: &str) -> Result<(), NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(
+            RTM_NEWLINK,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
+            seq,
+        );
+        buf.push_ifinfomsg(AF_UNSPEC, 0, IFF_UP, IFF_UP);
+        buf.attr_str(IFLA_IFNAME, name);
+        buf.nested(IFLA_LINKINFO, |li| {
+            li.attr_str(IFLA_INFO_KIND, kind);
+        });
+        buf.end_nlmsg(m);
+        self.sock.transact_ack(buf.as_slice(), &[seq])
+    }
+
+    fn create_bond(&mut self, name: &str, bond: &BondConfig) -> Result<(), NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(
+            RTM_NEWLINK,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
+            seq,
+        );
+        buf.push_ifinfomsg(AF_UNSPEC, 0, IFF_UP, IFF_UP);
+        buf.attr_str(IFLA_IFNAME, name);
+        let mode_u8 = match bond.mode {
+            BondMode::Ieee8023ad => 4u8,
+            BondMode::ActiveBackup => 1u8,
+            BondMode::BalanceXor => 2u8,
+        };
+        let xmit_u8 = match bond.xmit_hash_policy {
+            BondXmitHashPolicy::Layer2 => 0u8,
+            BondXmitHashPolicy::Layer2Plus3 => 2u8,
+            BondXmitHashPolicy::Layer3Plus4 => 1u8,
+        };
+        let lacp_rate_u8 = match bond.lacp_rate {
+            LacpRate::Slow => 0u8,
+            LacpRate::Fast => 1u8,
+        };
+        buf.nested(IFLA_LINKINFO, |li| {
+            li.attr_str(IFLA_INFO_KIND, "bond");
+            li.nested(IFLA_INFO_DATA, |d| {
+                d.attr_u8(IFLA_BOND_MODE, mode_u8);
+                d.attr_ne32(IFLA_BOND_MIIMON, bond.miimon_ms);
+                d.attr_u8(IFLA_BOND_XMIT_HASH_POLICY, xmit_u8);
+                d.attr_ne32(IFLA_BOND_MIN_LINKS, u32::from(bond.min_links));
+                if bond.mode == BondMode::Ieee8023ad {
+                    d.attr_u8(IFLA_BOND_AD_LACP_RATE, lacp_rate_u8);
+                }
+            });
+        });
+        buf.end_nlmsg(m);
+        self.sock.transact_ack(buf.as_slice(), &[seq])
+    }
+
+    fn enslave_port_to_bond(
+        &mut self,
+        slave_ifindex: i32,
+        bond_ifindex: i32,
+    ) -> Result<(), NetlinkError> {
+        // Перед привязкой к bond переводим slave в DOWN (требование ядра Linux)
+        let mut down = NlBuf::new();
+        let seq1 = self.sock.next_seq();
+        let m1 = down.begin_nlmsg(
+            RTM_SETLINK,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
+            seq1,
+        );
+        down.push_ifinfomsg(AF_UNSPEC, slave_ifindex, 0, IFF_UP);
+        down.end_nlmsg(m1);
+        let _ = self.sock.transact_ack(down.as_slice(), &[seq1]);
+
+        let mut buf = NlBuf::new();
+        let seq2 = self.sock.next_seq();
+        let m2 = buf.begin_nlmsg(
+            RTM_SETLINK,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
+            seq2,
+        );
+        buf.push_ifinfomsg(AF_UNSPEC, slave_ifindex, IFF_UP, IFF_UP);
+        buf.attr_ne32(IFLA_MASTER, u32::try_from(bond_ifindex).unwrap_or(0));
+        buf.end_nlmsg(m2);
+        self.sock.transact_ack(buf.as_slice(), &[seq2])
+    }
+
+    fn create_xfrm_iface(
+        &mut self,
+        name: &str,
+        link_ifindex: i32,
+        if_id: u32,
+    ) -> Result<(), NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(
+            RTM_NEWLINK,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
+            seq,
+        );
+        buf.push_ifinfomsg(AF_UNSPEC, 0, IFF_UP, IFF_UP);
+        buf.attr_str(IFLA_IFNAME, name);
+        buf.nested(IFLA_LINKINFO, |li| {
+            li.attr_str(IFLA_INFO_KIND, "xfrm");
+            li.nested(IFLA_INFO_DATA, |d| {
+                d.attr_ne32(IFLA_XFRM_LINK, u32::try_from(link_ifindex).unwrap_or(1));
+                d.attr_ne32(IFLA_XFRM_IF_ID, if_id);
+            });
+        });
+        buf.end_nlmsg(m);
+        self.sock.transact_ack(buf.as_slice(), &[seq])
     }
 
     fn create_vrf(&mut self, name: &str, table_id: u32) -> Result<(), NetlinkError> {
@@ -183,6 +659,7 @@ impl RtNetlinkClient {
         name: &str,
         parent_ifindex: i32,
         vlan_id: u16,
+        protocol: u16,
     ) -> Result<(), NetlinkError> {
         let mut buf = NlBuf::new();
         let seq = self.sock.next_seq();
@@ -197,6 +674,7 @@ impl RtNetlinkClient {
         buf.nested(IFLA_LINKINFO, |li| {
             li.attr_str(IFLA_INFO_KIND, "vlan");
             li.nested(IFLA_INFO_DATA, |d| {
+                d.attr_be16(IFLA_VLAN_PROTOCOL, protocol);
                 d.attr_ne16(IFLA_VLAN_ID, vlan_id);
             });
         });
@@ -216,8 +694,6 @@ impl RtNetlinkClient {
             Ipv6AddrGenMode::StablePrivacy => IN6_ADDR_GEN_MODE_STABLE_PRIVACY,
         };
         match self.send_setlink(ifindex, iface.mtu, master_ifindex, gen_mode) {
-            // Если ядро в пустом netns ещё не имеет stable_secret, безопасно откатываем StablePrivacy на Eui64,
-            // но для untagged_trunk (IN6_ADDR_GEN_MODE_NONE) откат запрещён.
             Err(NetlinkError::KernelAck { code: -22, .. })
                 if iface.ipv6_addr_gen_mode == Ipv6AddrGenMode::StablePrivacy =>
             {
@@ -251,6 +727,40 @@ impl RtNetlinkClient {
         self.sock.transact_ack(buf.as_slice(), &[seq])
     }
 
+    fn ensure_proxy_neighbor(&mut self, ifindex: i32, ip: IpAddr) -> Result<(), NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(
+            RTM_NEWNEIGH,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+            seq,
+        );
+        match ip {
+            IpAddr::V4(v4) => {
+                buf.push_ndmsg(AF_INET, ifindex, NUD_PERMANENT, NTF_PROXY, RTN_UNICAST);
+                buf.attr(NDA_DST, &v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                buf.push_ndmsg(AF_INET6, ifindex, NUD_PERMANENT, NTF_PROXY, RTN_UNICAST);
+                buf.attr(NDA_DST, &v6.octets());
+            }
+        }
+        buf.end_nlmsg(m);
+        match self.sock.transact_ack(buf.as_slice(), &[seq]) {
+            Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn ensure_rpdb_rule(&mut self, rule: &RpdbRuleSpec) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_rpdb_rule_msg(rule, seq);
+        match self.sock.transact_ack(&msg, &[seq]) {
+            Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn ensure_address(&mut self, ifindex: u32, net: IpNet) -> Result<(), NetlinkError> {
         let mut buf = NlBuf::new();
         let seq = self.sock.next_seq();
@@ -270,13 +780,35 @@ impl RtNetlinkClient {
                 buf.push_ifaddrmsg(AF_INET6, v6.prefix_len(), 0, RT_SCOPE_UNIVERSE, ifindex);
                 buf.attr(IFA_LOCAL, &v6.addr().octets());
                 buf.attr(IFA_ADDRESS, &v6.addr().octets());
-                // Отключаем DAD на loopback/lab/veth и VIPs чтобы избежать зависаний tentative!
                 buf.attr_ne32(IFA_FLAGS, IFA_F_NODAD | IFA_F_PERMANENT);
             }
         }
         buf.end_nlmsg(m);
         match self.sock.transact_ack(buf.as_slice(), &[seq]) {
-            Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()), // EEXIST
+            Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn delete_address(&mut self, ifindex: u32, net: IpNet) -> Result<(), NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS, seq);
+        match net {
+            IpNet::V4(v4) => {
+                buf.push_ifaddrmsg(AF_INET, v4.prefix_len(), 0, RT_SCOPE_UNIVERSE, ifindex);
+                buf.attr(IFA_LOCAL, &v4.addr().octets());
+                buf.attr(IFA_ADDRESS, &v4.addr().octets());
+            }
+            IpNet::V6(v6) => {
+                buf.push_ifaddrmsg(AF_INET6, v6.prefix_len(), 0, RT_SCOPE_UNIVERSE, ifindex);
+                buf.attr(IFA_LOCAL, &v6.addr().octets());
+                buf.attr(IFA_ADDRESS, &v6.addr().octets());
+            }
+        }
+        buf.end_nlmsg(m);
+        match self.sock.transact_ack(buf.as_slice(), &[seq]) {
+            Ok(()) | Err(NetlinkError::KernelAck { code: -99 | -2, .. }) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -298,7 +830,7 @@ impl RtNetlinkClient {
             IpNet::V6(v6) => (AF_INET6, v6.prefix_len(), v6.network().octets().to_vec()),
         };
         let table_u8 = u8::try_from(route.table_id).unwrap_or(RT_TABLE_MAIN);
-        let scope = if route.is_blackhole {
+        let scope = if route.is_blackhole || route.is_unreachable {
             RT_SCOPE_NOWHERE
         } else if route.gateway.is_some() {
             RT_SCOPE_UNIVERSE
@@ -307,6 +839,8 @@ impl RtNetlinkClient {
         };
         let rtm_type = if route.is_blackhole {
             RTN_BLACKHOLE
+        } else if route.is_unreachable {
+            RTN_UNREACHABLE
         } else {
             RTN_UNICAST
         };
@@ -315,7 +849,7 @@ impl RtNetlinkClient {
             prefix_len,
             0,
             table_u8,
-            RTPROT_STATIC,
+            RTPROT_FIREWALL,
             scope,
             rtm_type,
             0,
@@ -326,7 +860,7 @@ impl RtNetlinkClient {
         if prefix_len > 0 {
             buf.attr(RTA_DST, &dst_bytes);
         }
-        if !route.is_blackhole {
+        if !route.is_blackhole && !route.is_unreachable {
             if let Some(gw) = route.gateway {
                 match gw {
                     IpAddr::V4(v4) => buf.attr(RTA_GATEWAY, &v4.octets()),
@@ -347,4 +881,36 @@ impl RtNetlinkClient {
             Err(e) => Err(e),
         }
     }
+}
+
+/// Сериализует `RTM_NEWRULE` для 7-уровневой RPDB (применяется в ядре и проверяется в unit-тестах).
+#[must_use]
+pub fn encode_rpdb_rule_msg(rule: &RpdbRuleSpec, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWRULE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
+        seq,
+    );
+    let table_u8 = u8::try_from(rule.table_id).unwrap_or(0);
+    buf.push_fib_rule_hdr(rule.family, table_u8, FR_ACT_TO_TBL, 0);
+    if rule.table_id >= 256 {
+        buf.attr_ne32(FRA_TABLE, rule.table_id);
+    }
+    buf.attr_ne32(FRA_PRIORITY, rule.priority);
+    if let Some((mark, mask)) = rule.fwmark {
+        buf.attr_ne32(FRA_FWMARK, mark);
+        buf.attr_ne32(FRA_FWMASK, mask);
+    }
+    if let Some(iif) = &rule.iifname {
+        buf.attr_str(FRA_IIFNAME, iif);
+    }
+    if let Some(oif) = &rule.oifname {
+        buf.attr_str(FRA_OIFNAME, oif);
+    }
+    if let Some(sp) = rule.suppress_prefixlen {
+        buf.attr_ne32(FRA_SUPPRESS_PREFIXLEN, sp);
+    }
+    buf.end_nlmsg(m);
+    buf.into_vec()
 }

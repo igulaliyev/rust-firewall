@@ -84,6 +84,7 @@ mod tests {
                 wan_slaac: false,
                 ipv6_ra_server: false,
                 master_vrf: None,
+                ..Default::default()
             },
             InterfaceConfig {
                 name: "mgmt0".to_owned(),
@@ -101,6 +102,7 @@ mod tests {
                 wan_slaac: false,
                 ipv6_ra_server: false,
                 master_vrf: Some("vrf-mgmt".to_owned()),
+                ..Default::default()
             },
             InterfaceConfig {
                 name: "wan0".to_owned(),
@@ -121,6 +123,7 @@ mod tests {
                 wan_slaac: true,
                 ipv6_ra_server: false,
                 master_vrf: None,
+                ..Default::default()
             },
             InterfaceConfig {
                 name: "lan0".to_owned(),
@@ -138,6 +141,7 @@ mod tests {
                 wan_slaac: false,
                 ipv6_ra_server: true,
                 master_vrf: None,
+                ..Default::default()
             },
             InterfaceConfig {
                 name: "dmz0".to_owned(),
@@ -155,6 +159,7 @@ mod tests {
                 wan_slaac: false,
                 ipv6_ra_server: false,
                 master_vrf: None,
+                ..Default::default()
             },
         ];
         cfg.node_local.static_routes = vec![StaticRouteConfig {

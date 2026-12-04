@@ -419,3 +419,182 @@ pub const RTA_PRIORITY: u16 = 6;
 pub const RTA_METRICS: u16 = 8;
 pub const RTA_TABLE: u16 = 15;
 pub const RTAX_MTU: u16 = 2;
+
+// ============================================================================
+// P1 Enterprise: Единая 32-битная раскладка `ct mark` / `meta mark`
+// ============================================================================
+pub const MARK_WAN_ID_MASK: u32 = 0x0000_00FF;
+pub const MARK_WAN_BLACKHOLE: u32 = 0x0000_00FE;
+pub const MARK_FLOW_ORIGIN_WAN: u32 = 0x0000_0100;
+pub const MARK_STRICT_OVERRIDE: u32 = 0x0000_0200;
+pub const MARK_IPS_MASK: u32 = 0x0000_FC00;
+pub const MARK_IPS_L7_GUARD_REQ: u32 = 0x0000_0400;
+pub const MARK_IPS_DEEP_DPI_REQ: u32 = 0x0000_0800;
+pub const MARK_IPS_BYPASS: u32 = 0x0000_1000;
+pub const MARK_IPS_NO_FASTPATH: u32 = 0x0000_2000;
+pub const MARK_QOS_CLASS_MASK: u32 = 0x00FF_0000;
+pub const META_IPS_VERDICT_PENDING: u32 = 0x8000_0000;
+
+// ---- nf_tables P1 (mangle, flowtable, mark, counters, queue) ----
+pub const NF_IP_PRI_MANGLE: i32 = -150;
+pub const NF_IP_PRI_IPS_FORWARD: i32 = 5;
+pub const NF_IP_PRI_IPS_MARK_COMMIT: i32 = 10;
+
+pub const NFT_MSG_NEWFLOWTABLE: u8 = 22;
+pub const NFT_MSG_DELFLOWTABLE: u8 = 24;
+pub const NFTA_FLOWTABLE_TABLE: u16 = 1;
+pub const NFTA_FLOWTABLE_NAME: u16 = 2;
+pub const NFTA_FLOWTABLE_HOOK: u16 = 3;
+pub const NFTA_FLOWTABLE_FLAGS: u16 = 7;
+pub const NFTA_FLOWTABLE_HOOK_NUM: u16 = 1;
+pub const NFTA_FLOWTABLE_HOOK_PRIORITY: u16 = 2;
+pub const NFTA_FLOWTABLE_HOOK_DEVS: u16 = 3;
+pub const NFTA_DEVICE_NAME: u16 = 1;
+pub const NFT_FLOWTABLE_HW_OFFLOAD: u32 = 1;
+pub const NFTA_FLOW_TABLE_NAME: u16 = 1;
+
+pub const NFT_META_MARK: u32 = 3;
+pub const NFT_CT_MARK: u32 = 3;
+pub const NFT_CT_PKTS: u32 = 14;
+pub const NFT_CT_BYTES: u32 = 15;
+
+pub const NFTA_QUEUE_NUM: u16 = 1;
+pub const NFTA_QUEUE_TOTAL: u16 = 2;
+pub const NFTA_QUEUE_FLAGS: u16 = 3;
+pub const NFT_QUEUE_FLAG_BYPASS: u16 = 1;
+pub const NFT_QUEUE_FLAG_CPU_FANOUT: u16 = 2;
+
+// ---- NFNL_SUBSYS_QUEUE (`NFQUEUE`) ----
+pub const NFNL_SUBSYS_QUEUE: u16 = 3;
+pub const NFQNL_MSG_PACKET: u8 = 0;
+pub const NFQNL_MSG_VERDICT: u8 = 1;
+pub const NFQNL_MSG_CONFIG: u8 = 2;
+pub const NFQA_PACKET_HDR: u16 = 1;
+pub const NFQA_VERDICT_HDR: u16 = 2;
+pub const NFQA_MARK: u16 = 3;
+pub const NFQA_IFINDEX_INDEV: u16 = 5;
+pub const NFQA_IFINDEX_OUTDEV: u16 = 6;
+pub const NFQA_PAYLOAD: u16 = 10;
+pub const NFQA_CT: u16 = 11;
+pub const NFQA_CT_INFO: u16 = 12;
+pub const NFQA_CFG_CMD: u16 = 1;
+pub const NFQA_CFG_PARAMS: u16 = 2;
+pub const NFQA_CFG_QUEUE_MAXLEN: u16 = 3;
+pub const NFQA_CFG_MASK: u16 = 4;
+pub const NFQA_CFG_FLAGS: u16 = 5;
+pub const NFQNL_CFG_CMD_BIND: u8 = 1;
+pub const NFQNL_CFG_CMD_UNBIND: u8 = 2;
+pub const NFQNL_CFG_CMD_PF_BIND: u8 = 3;
+pub const NFQNL_CFG_CMD_PF_UNBIND: u8 = 4;
+pub const NFQNL_COPY_PACKET: u8 = 2;
+pub const NFQA_CFG_F_CONNTRACK: u32 = 2;
+pub const NFQA_CFG_F_GSO: u32 = 4;
+
+// ---- ctnetlink P1 (promote / mark / counters / BE_LIBERAL) ----
+pub const IPCTNL_MSG_CT_NEW: u8 = 0;
+pub const CTA_TUPLE_REPLY: u16 = 2;
+pub const CTA_PROTOINFO: u16 = 4;
+pub const CTA_COUNTERS_ORIG: u16 = 9;
+pub const CTA_COUNTERS_REPLY: u16 = 10;
+pub const CTA_PROTOINFO_TCP: u16 = 1;
+pub const CTA_PROTOINFO_TCP_STATE: u16 = 1;
+pub const CTA_PROTOINFO_TCP_FLAGS_ORIGINAL: u16 = 4;
+pub const CTA_PROTOINFO_TCP_FLAGS_REPLY: u16 = 5;
+pub const IP_CT_TCP_FLAG_BE_LIBERAL: u8 = 8;
+pub const TCP_CONNTRACK_ESTABLISHED: u8 = 3;
+pub const IPS_SEEN_REPLY: u32 = 1 << 1;
+pub const IPS_ASSURED: u32 = 1 << 2;
+pub const IPS_CONFIRMED: u32 = 1 << 3;
+
+// ---- rtnetlink P1 (`RTPROT_FIREWALL`, `RPDB`, `bond`, `802.1ad`, `XFRM`, `pneigh`, `TC`) ----
+pub const RTPROT_FIREWALL: u8 = 186;
+pub const RTN_UNREACHABLE: u8 = 7;
+pub const RT_TABLE_LOCAL: u32 = 255;
+
+pub const RTM_NEWNEIGH: u16 = 28;
+pub const RTM_DELNEIGH: u16 = 29;
+pub const RTM_NEWRULE: u16 = 32;
+pub const RTM_DELRULE: u16 = 33;
+pub const RTM_GETRULE: u16 = 34;
+pub const RTM_NEWQDISC: u16 = 36;
+pub const RTM_DELQDISC: u16 = 37;
+pub const RTM_NEWTCLASS: u16 = 40;
+pub const RTM_NEWTFILTER: u16 = 44;
+
+pub const NUD_PERMANENT: u16 = 128;
+pub const NTF_PROXY: u8 = 8;
+pub const NDA_DST: u16 = 1;
+pub const NDA_LLADDR: u16 = 2;
+
+pub const FRA_IIFNAME: u16 = 3;
+pub const FRA_PRIORITY: u16 = 6;
+pub const FRA_FWMARK: u16 = 10;
+pub const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
+pub const FRA_TABLE: u16 = 15;
+pub const FRA_FWMASK: u16 = 16;
+pub const FRA_OIFNAME: u16 = 17;
+pub const FRA_L3MDEV: u16 = 19;
+pub const FR_ACT_TO_TBL: u8 = 1;
+
+pub const IFLA_VLAN_PROTOCOL: u16 = 5;
+pub const ETH_P_8021Q: u16 = 0x8100;
+pub const ETH_P_8021AD: u16 = 0x88A8;
+pub const IFLA_BOND_MODE: u16 = 1;
+pub const IFLA_BOND_MIIMON: u16 = 3;
+pub const IFLA_BOND_XMIT_HASH_POLICY: u16 = 14;
+pub const IFLA_BOND_MIN_LINKS: u16 = 18;
+pub const IFLA_BOND_AD_LACP_RATE: u16 = 21;
+pub const IFLA_XFRM_LINK: u16 = 1;
+pub const IFLA_XFRM_IF_ID: u16 = 2;
+
+pub const TC_H_ROOT: u32 = 0xFFFF_FFFF;
+pub const TC_H_CLSACT: u32 = 0xFFFF_FFF1;
+pub const TC_H_MIN_INGRESS: u32 = 0xFFF2;
+pub const TC_H_MIN_EGRESS: u32 = 0xFFF3;
+pub const TCA_KIND: u16 = 1;
+pub const TCA_OPTIONS: u16 = 2;
+pub const TCA_CAKE_BASE_RATE64: u16 = 2;
+pub const TCA_CAKE_DIFFSERV_MODE: u16 = 3;
+pub const TCA_CAKE_OVERHEAD: u16 = 6;
+pub const TCA_CAKE_NAT: u16 = 11;
+pub const TCA_CAKE_FWMARK: u16 = 18;
+pub const TCA_MIRRED_PARMS: u16 = 2;
+pub const TCA_EGRESS_REDIR: i32 = 1;
+pub const TCA_EGRESS_MIRROR: i32 = 2;
+pub const TCA_CTINFO_ACT: u16 = 3;
+pub const TCA_CTINFO_ZONE: u16 = 4;
+pub const TCA_CTINFO_PARMS_CPMARK_MASK: u16 = 7;
+
+// ---- Generic Netlink (`WireGuard` & `ETHTOOL_GENL`) + `NETLINK_XFRM` ----
+pub const GENL_ID_CTRL: u16 = 0x10;
+pub const CTRL_CMD_GETFAMILY: u8 = 3;
+pub const CTRL_ATTR_FAMILY_ID: u16 = 1;
+pub const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+
+pub const WG_GENL_NAME: &str = "wireguard";
+pub const WG_GENL_VERSION: u8 = 1;
+pub const WG_CMD_GET_DEVICE: u8 = 0;
+pub const WG_CMD_SET_DEVICE: u8 = 1;
+pub const WGDEVICE_A_IFNAME: u16 = 2;
+pub const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
+pub const WGDEVICE_A_LISTEN_PORT: u16 = 6;
+pub const WGDEVICE_A_FWMARK: u16 = 7;
+pub const WGDEVICE_A_PEERS: u16 = 8;
+pub const WGPEER_A_PUBLIC_KEY: u16 = 1;
+pub const WGPEER_A_PRESHARED_KEY: u16 = 2;
+pub const WGPEER_A_ENDPOINT: u16 = 4;
+pub const WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL: u16 = 5;
+pub const WGPEER_A_ALLOWEDIPS: u16 = 9;
+pub const WGALLOWEDIP_A_FAMILY: u16 = 1;
+pub const WGALLOWEDIP_A_IPADDR: u16 = 2;
+pub const WGALLOWEDIP_A_CIDR_MASK: u16 = 3;
+
+pub const ETHTOOL_GENL_NAME: &str = "ethtool";
+pub const ETHTOOL_GENL_VERSION: u8 = 1;
+pub const ETHTOOL_MSG_FEATURES_SET: u8 = 12;
+pub const ETHTOOL_MSG_RSS_GET: u8 = 38;
+pub const ETHTOOL_A_HEADER_DEV_NAME: u16 = 2;
+
+pub const XFRM_MSG_NEWSA: u16 = 16;
+pub const XFRM_MSG_NEWPOLICY: u16 = 19;
+pub const XFRMA_IF_ID: u16 = 31;

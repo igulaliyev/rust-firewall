@@ -5,12 +5,28 @@
 //! - межслотовый `Revocation Overlay v1`.
 
 pub mod error;
+pub mod p1_schema;
 pub mod revision_ring;
 pub mod revocation_overlay;
 pub mod schema;
 pub mod yaml_guard;
 
 pub use error::ConfigError;
+pub use p1_schema::{
+    AllDownPolicy, BfdProfileConfig, BgpAuthConfig, BgpAuthMode, BgpConfig, BgpHaStandbyMode,
+    BgpMaxPrefixConfig, BgpNeighborConfig, BgpRole, BondConfig, BondMode, BondXmitHashPolicy,
+    DnsProfileConfig, DnsProxyConfig, DynamicRoutingConfig, ErspanConfig, FailbackPolicy,
+    FlowtableConfig, FlushStatesMode, GatewayGroupConfig, GatewayGroupMemberConfig,
+    GatewayGroupMode, GatewayHealthCheckConfig, GatewayHealthMethod, HaClusterConfig, IpsConfig,
+    IpsEngine, IpsFailMode, IpsProfileConfig, LacpRate, MaxPrefixAction, MirrorDestinationConfig,
+    MirrorDestinationKind, MirrorDirection, MirrorSessionConfig, MirrorSourceConfig,
+    MirroringConfig, MultiWanRoutingConfig, OspfAreaConfig, OspfConfig, OspfInterfaceConfig,
+    PbrRuleConfig, PostureStaleAction, PrefixListConfig, PrefixListEntryConfig,
+    ProxyNeighborConfig, QosConfig, QosInterfaceConfig, QosProfileKind, QosSlaClassConfig,
+    RpkiConfig, RpkiValidatorConfig, StickyMode, StormControlConfig, StormControlInterfaceConfig,
+    TelemetryAnalyticsConfig, TelemetryPushConfig, TiDnsConfig, TiFeedConfig, TiFeedKind,
+    WanGatewayConfig, WireguardConfig, WireguardPeerConfig, XdrPostureConfig,
+};
 pub use revision_ring::{
     BootRecoveryOutcome, MAX_LKG_CANDIDATES, MAX_RECOVERY_ATTEMPTS, MAX_RING_REVISIONS,
     PendingCommitBarrier, RevisionHeader, RevisionStore, SlotIndex, SystemSlot,

@@ -32,6 +32,12 @@ pub struct RuntimeEvaluationEnv {
     pub dual_bind_ssh_ports: Vec<u16>,
     /// Текущее время Unix (сек) для проверки `expires_at_unix` в `RevocationOverlayV1`.
     pub now_unix: Option<u64>,
+    /// Карантинные хосты (`@posture_quarantine` из `Signed Posture Feed`).
+    pub posture_quarantine: Vec<IpNet>,
+    /// Разрешённые цели восстановления для карантинных хостов (`Remediation Allowlist`).
+    pub posture_remediation_allowlist: Vec<IpNet>,
+    /// Недоступные Multi-WAN шлюзы (по `mark_id`), исключаемые при выборе PBR-цели.
+    pub down_wan_marks: BTreeSet<u8>,
 }
 
 impl RuntimeEvaluationEnv {
@@ -105,6 +111,15 @@ pub struct EvaluationTrace {
     pub translated_dst_port: Option<u16>,
     pub hairpin_snat_applied: bool,
     pub clamped_tcp_mss: Option<u16>,
+    /// Назначенный Multi-WAN PBR `wan_mark_id` (`1..=250` или `0xFE` blackhole).
+    #[serde(default)]
+    pub assigned_wan_mark: Option<u8>,
+    /// Назначенные биты IPS в `ct mark` (`0x0400`/`0x0800`/`0x2000`).
+    #[serde(default)]
+    pub assigned_ips_mark: u32,
+    /// Назначенный класс QoS (`qos_class_id`).
+    #[serde(default)]
+    pub assigned_qos_class: Option<u8>,
     pub reason: String,
 }
 
@@ -194,6 +209,19 @@ pub fn evaluate_packet(
             pkt,
             ingress_zone,
             "источник или назначение заблокированы в @edl_deny / RevocationOverlay до check_wan_bogons",
+        );
+    }
+
+    // Continuous Device Posture Gate (`@posture_quarantine`): оставляем только Remediation Allowlist
+    if ip_in_nets(pkt.src_ip, &env.posture_quarantine)
+        && !ip_in_nets(pkt.dst_ip, &env.posture_remediation_allowlist)
+        && !ip_in_nets(pkt.dst_ip, &ir.xdr_posture.remediation_allowlist)
+    {
+        return drop_trace(
+            DecisionStage::RawPreroutingEdlOrRevoke,
+            pkt,
+            ingress_zone,
+            "хост в @posture_quarantine: доступ разрешён только к Remediation Allowlist",
         );
     }
 
@@ -287,9 +315,34 @@ pub fn evaluate_packet(
         );
     }
 
-    // Разрешение выходного интерфейса с учётом изоляции management VRF
-    let route_iface_opt =
-        resolve_route_interface(eff_dst, in_vrf_mgmt, mgmt_vrf.as_ref(), &ir.network);
+    // 4а. Multi-WAN PBR (строгий first-match; исключает @local_and_floating_vips и Hairpin DNAT!)
+    let mut pbr_wan_mark: Option<u8> = None;
+    let mut pbr_qos_class: Option<u8> = None;
+    let mut pbr_egress_override: Option<String> = None;
+    if !in_vrf_mgmt && !dnat_applied && !is_local_gateway_ip(pkt.dst_ip, &ir.network) {
+        if let Some((mark, qos, oif_opt)) =
+            evaluate_multi_wan_pbr(ir, env, pkt, ingress_zone.as_deref())
+        {
+            pbr_wan_mark = Some(mark);
+            pbr_qos_class = qos;
+            if mark == 0xFE {
+                let mut tr = drop_trace(
+                    DecisionStage::RoutingUnreachableOrBlackhole,
+                    pkt,
+                    ingress_zone,
+                    "Multi-WAN PBR: все шлюзы группы недоступны (on_all_down: blackhole, mark=0xFE)",
+                );
+                tr.assigned_wan_mark = Some(0xFE);
+                tr.assigned_qos_class = qos;
+                return tr;
+            }
+            pbr_egress_override = oif_opt;
+        }
+    }
+
+    // Разрешение выходного интерфейса с учётом изоляции management VRF и Multi-WAN PBR
+    let route_iface_opt = pbr_egress_override
+        .or_else(|| resolve_route_interface(eff_dst, in_vrf_mgmt, mgmt_vrf.as_ref(), &ir.network));
     let Some(egress_iface_name) = route_iface_opt else {
         return drop_trace(
             DecisionStage::RoutingUnreachableOrBlackhole,
@@ -320,6 +373,23 @@ pub fn evaluate_packet(
         egress_iface_name,
         &zones_by_name,
     );
+    fwd_trace.assigned_wan_mark = pbr_wan_mark;
+    fwd_trace.assigned_qos_class = pbr_qos_class;
+    if fwd_trace.verdict == Verdict::Allow
+        && let Some(ref rule_id) = fwd_trace.matched_rule_id
+        && let Some(rule) = ir.rules.iter().find(|r| &r.id == rule_id)
+        && let Some(ref prof_name) = rule.ips_profile
+        && let Some(prof) = ir.ips.profiles.iter().find(|p| &p.id == prof_name)
+    {
+        let mut mark = match prof.engine {
+            firewall_config::IpsEngine::L7Guard => 0x0000_0400,
+            firewall_config::IpsEngine::SuricataDeep => 0x0000_0800,
+        };
+        if prof.force_no_fastpath {
+            mark |= 0x0000_2000;
+        }
+        fwd_trace.assigned_ips_mark = mark;
+    }
 
     // 6. nat_postrouting (Hairpin SNAT, 1:1 Outbound SNAT, SNAT правила — строго синхронно с nft_compiler)
     if fwd_trace.verdict == Verdict::Allow
@@ -1766,8 +1836,149 @@ fn make_trace(
         translated_dst_port,
         hairpin_snat_applied,
         clamped_tcp_mss,
+        assigned_wan_mark: None,
+        assigned_ips_mark: 0,
+        assigned_qos_class: None,
         reason: reason.into(),
     }
+}
+
+fn evaluate_multi_wan_pbr(
+    ir: &PolicyIr,
+    env: &RuntimeEvaluationEnv,
+    pkt: &SimulatedPacket,
+    ingress_zone: Option<&str>,
+) -> Option<(u8, Option<u8>, Option<String>)> {
+    let iz = ingress_zone?;
+    let pkt_family = packet_family(pkt.src_ip, pkt.dst_ip)?;
+
+    for rule in &ir.routing.pbr_rules {
+        if rule.family != pkt_family || rule.ingress_zone != iz {
+            continue;
+        }
+        if let Some(src_net) = rule.source_cidr
+            && !src_net.contains(&pkt.src_ip)
+        {
+            continue;
+        }
+        if let Some(dst_net) = rule.destination_cidr
+            && !dst_net.contains(&pkt.dst_ip)
+        {
+            continue;
+        }
+        if let Some(req_proto) = rule.protocol
+            && l4_proto_to_iana(req_proto) != pkt.proto
+        {
+            continue;
+        }
+        if !rule.destination_ports.is_empty() {
+            let Some(dport) = pkt.dst_port else {
+                continue;
+            };
+            if !rule.destination_ports.iter().any(|pr| pr.contains(dport)) {
+                continue;
+            }
+        }
+        // Если bypass_local_routes = true и есть специфичный connected/static маршрут (не default) -> пропускаем PBR!
+        if rule.bypass_local_routes && has_specific_local_route(pkt.dst_ip, &ir.network) {
+            return None;
+        }
+
+        let grp = ir
+            .routing
+            .gateway_groups
+            .iter()
+            .find(|g| g.id == rule.target_group)?;
+        let mut active: Vec<&firewall_config::WanGatewayConfig> = grp
+            .members
+            .iter()
+            .filter_map(|m| {
+                let gw = ir.routing.gateways.iter().find(|g| g.id == m.gateway)?;
+                if env.down_wan_marks.contains(&gw.mark_id) {
+                    None
+                } else {
+                    Some((m.tier, gw))
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(_, g)| g)
+            .collect();
+        if active.is_empty() {
+            return match grp.on_all_down {
+                firewall_config::AllDownPolicy::Blackhole => Some((0xFE, rule.qos_class_id, None)),
+                firewall_config::AllDownPolicy::MainFallback => None,
+            };
+        }
+        let chosen = match grp.mode {
+            firewall_config::GatewayGroupMode::Failover => {
+                // Выбираем минимальный tier
+                let mut best: Option<(u8, &firewall_config::WanGatewayConfig)> = None;
+                for m in &grp.members {
+                    if let Some(gw) = ir.routing.gateways.iter().find(|g| g.id == m.gateway)
+                        && !env.down_wan_marks.contains(&gw.mark_id)
+                        && best.is_none_or(|(bt, _)| m.tier < bt)
+                    {
+                        best = Some((m.tier, gw));
+                    }
+                }
+                best.map(|(_, g)| g)?
+            }
+            firewall_config::GatewayGroupMode::LoadBalance => {
+                // Детерминированный sticky-хэш (`src_dst` или `five_tuple`)
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut mix = |bytes: &[u8]| {
+                    for &b in bytes {
+                        hash ^= u64::from(b);
+                        hash = hash.wrapping_mul(0x0100_0000_01b3);
+                    }
+                };
+                match pkt.src_ip {
+                    IpAddr::V4(v4) => mix(&v4.octets()),
+                    IpAddr::V6(v6) => mix(&v6.octets()),
+                }
+                match pkt.dst_ip {
+                    IpAddr::V4(v4) => mix(&v4.octets()),
+                    IpAddr::V6(v6) => mix(&v6.octets()),
+                }
+                if grp.sticky == firewall_config::StickyMode::FiveTuple {
+                    mix(&[pkt.proto]);
+                    if let Some(sp) = pkt.src_port {
+                        mix(&sp.to_be_bytes());
+                    }
+                    if let Some(dp) = pkt.dst_port {
+                        mix(&dp.to_be_bytes());
+                    }
+                }
+                let idx = usize::try_from(hash % (active.len() as u64)).unwrap_or(0);
+                active.swap_remove(idx)
+            }
+        };
+        return Some((
+            chosen.mark_id,
+            rule.qos_class_id,
+            Some(chosen.interface.clone()),
+        ));
+    }
+    None
+}
+
+fn has_specific_local_route(dst: IpAddr, net: &CompiledNetwork) -> bool {
+    for iface in net.by_name.values() {
+        if iface.master_vrf.is_some() {
+            continue;
+        }
+        if iface
+            .node_addresses
+            .iter()
+            .any(|n| n.prefix_len() > 0 && n.contains(&dst))
+        {
+            return true;
+        }
+    }
+    net.routes.iter().any(|r| {
+        r.table_id == 254 && r.destination.prefix_len() > 0 && r.destination.contains(&dst)
+    })
 }
 
 fn drop_trace(

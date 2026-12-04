@@ -7,13 +7,19 @@ rust-version.workspace = true
 description = "Lock-free SPSC очереди телеметрии, Audit/Security Event кольца с CRC32C + HMAC-SHA256 ratchet, Crypto-PAn, Prometheus /metrics и sd_notify"
 
 [dependencies]
+aws-lc-rs.workspace = true
 crossbeam-queue.workspace = true
 firewall-crypto.workspace = true
 packet-core.workspace = true
 rustix.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile = "3.27.0"

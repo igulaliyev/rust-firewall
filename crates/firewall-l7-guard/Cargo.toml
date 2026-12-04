@@ -1,0 +1,25 @@
+[package]
+name = "firewall-l7-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Контур 1 P1 inline IPS (100% Rust, 0 caps через SCM_RIGHTS): Protocol-Port/ALPN Guard, TLS/QUIC v1+v2 handshake reassembly, JA4+, FST SNI и строгий Stream Bypass"
+
+[dependencies]
+arc-swap.workspace = true
+aws-lc-rs.workspace = true
+firewall-config.workspace = true
+firewall-netlink.workspace = true
+firewall-ti-ingestor.workspace = true
+packet-core.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

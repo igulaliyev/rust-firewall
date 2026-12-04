@@ -166,8 +166,58 @@ impl NlBuf {
         self.attr(attr_type, &v.to_ne_bytes());
     }
 
+    pub fn attr_ne64(&mut self, attr_type: u16, v: u64) {
+        self.attr(attr_type, &v.to_ne_bytes());
+    }
+
+    pub fn attr_be64(&mut self, attr_type: u16, v: u64) {
+        self.attr(attr_type, &v.to_be_bytes());
+    }
+
     pub fn attr_ne16(&mut self, attr_type: u16, v: u16) {
         self.attr(attr_type, &v.to_ne_bytes());
+    }
+
+    /// Записывает `struct ndmsg` (12 байт host endian) для `RTM_NEWNEIGH` (`NTF_PROXY` / `NUD_PERMANENT`).
+    pub fn push_ndmsg(&mut self, family: u8, ifindex: i32, state: u16, flags: u8, ndm_type: u8) {
+        self.buf.push(family);
+        self.buf.push(0); // pad1
+        self.buf.extend_from_slice(&0u16.to_ne_bytes()); // pad2
+        self.buf.extend_from_slice(&ifindex.to_ne_bytes());
+        self.buf.extend_from_slice(&state.to_ne_bytes());
+        self.buf.push(flags);
+        self.buf.push(ndm_type);
+    }
+
+    /// Записывает `struct fib_rule_hdr` (12 байт host endian) для `RTM_NEWRULE` / `RTM_DELRULE`.
+    pub fn push_fib_rule_hdr(&mut self, family: u8, table: u8, action: u8, flags: u32) {
+        self.buf.push(family);
+        self.buf.push(0); // dst_len
+        self.buf.push(0); // src_len
+        self.buf.push(0); // tos
+        self.buf.push(table);
+        self.buf.push(0); // res1
+        self.buf.push(0); // res2
+        self.buf.push(action);
+        self.buf.extend_from_slice(&flags.to_ne_bytes());
+    }
+
+    /// Записывает `struct tcmsg` (20 байт host endian) для `RTM_NEWQDISC` / `RTM_NEWTCLASS` / `RTM_NEWTFILTER`.
+    pub fn push_tcmsg(&mut self, family: u8, ifindex: i32, handle: u32, parent: u32, info: u32) {
+        self.buf.push(family);
+        self.buf.push(0);
+        self.buf.extend_from_slice(&0u16.to_ne_bytes());
+        self.buf.extend_from_slice(&ifindex.to_ne_bytes());
+        self.buf.extend_from_slice(&handle.to_ne_bytes());
+        self.buf.extend_from_slice(&parent.to_ne_bytes());
+        self.buf.extend_from_slice(&info.to_ne_bytes());
+    }
+
+    /// Записывает `struct genlmsghdr` (4 байта) для `NETLINK_GENERIC`.
+    pub fn push_genlmsghdr(&mut self, cmd: u8, version: u8) {
+        self.buf.push(cmd);
+        self.buf.push(version);
+        self.buf.extend_from_slice(&0u16.to_ne_bytes());
     }
 
     /// Вложенный атрибут (`attr_type | NLA_F_NESTED`).
@@ -252,6 +302,8 @@ pub fn iter_nlas(mut bytes: &[u8]) -> Result<Vec<ParsedNla<'_>>, NetlinkError> {
 pub enum NetlinkProto {
     Route,
     Netfilter,
+    Generic,
+    Xfrm,
 }
 
 /// Безопасный синхронный сокет `AF_NETLINK` на `rustix` (100% без `unsafe`).
@@ -266,6 +318,8 @@ impl NetlinkSocket {
             // `NETLINK_ROUTE` имеет номер 0, а `rustix` использует NonZeroU32 => передаём None.
             NetlinkProto::Route => None,
             NetlinkProto::Netfilter => Some(rustix::net::netlink::NETFILTER),
+            NetlinkProto::Generic => Some(rustix::net::netlink::GENERIC),
+            NetlinkProto::Xfrm => Some(rustix::net::netlink::XFRM),
         };
         let fd = socket_with(
             AddressFamily::NETLINK,
@@ -283,6 +337,25 @@ impl NetlinkSocket {
         let addr = SocketAddrNetlink::new(0, multicast_groups);
         bind(&fd, &addr).map_err(std::io::Error::from)?;
         Ok(Self { fd, next_seq: 1 })
+    }
+
+    /// Оборачивает уже настроенный `OwnedFd` (например, переданный по `SCM_RIGHTS` для `NFQUEUE`).
+    #[must_use]
+    pub fn from_owned_fd(fd: OwnedFd) -> Self {
+        Self { fd, next_seq: 1 }
+    }
+
+    /// Извлекает владение `OwnedFd` (для передачи через `SCM_RIGHTS`).
+    #[must_use]
+    pub fn into_owned_fd(self) -> OwnedFd {
+        self.fd
+    }
+
+    /// Читает один сырой Netlink-пакет из сокета.
+    pub fn recv_raw(&self, buf: &mut [u8]) -> Result<usize, NetlinkError> {
+        let (read_bytes, _) =
+            recv(&self.fd, buf, RecvFlags::empty()).map_err(std::io::Error::from)?;
+        Ok(read_bytes)
     }
 
     pub fn next_seq(&mut self) -> u32 {

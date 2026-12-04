@@ -1,0 +1,31 @@
+[package]
+name = "firewall-ha"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "P1 Active/Passive кластер без Keepalived/VRRP: witness fencing, <= 1360 Б WireGuard/mTLS синхронизация ревизий/overlay/dns_snoop и внешний userspace-кэш conntrack"
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+firewall-config.workspace = true
+firewall-crypto.workspace = true
+firewall-netlink.workspace = true
+firewall-privileged.workspace = true
+firewall-services.workspace = true
+ipnet.workspace = true
+policy-ir.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

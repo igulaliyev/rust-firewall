@@ -1,0 +1,25 @@
+[package]
+name = "firewall-dns-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "P1 Protective DNS Front-End (UDP/53, TCP/53, DoT TCP/853 на rustls) перед loopback Unbound: Raw L1 + Singleflight, Per-VLAN/ZTNA, ECH strip, NXDOMAIN + RFC 8914 EDE 15/17 и dns_snoop_ip"
+
+[dependencies]
+arc-swap.workspace = true
+firewall-config.workspace = true
+firewall-ti-ingestor.workspace = true
+ipnet.workspace = true
+packet-core.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

@@ -5,6 +5,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
+use crate::p1_schema::{
+    BondConfig, DynamicRoutingConfig, ErspanConfig, FlowtableConfig, HaClusterConfig, IpsConfig,
+    MirroringConfig, MultiWanRoutingConfig, ProxyNeighborConfig, QosConfig, StormControlConfig,
+    TelemetryAnalyticsConfig, TiDnsConfig, WireguardConfig, XdrPostureConfig,
+};
+
 /// Эталонный аппаратный профиль из раздела 12.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +100,29 @@ pub struct ClusterSharedConfig {
     pub backup: BackupConfig,
     #[serde(default)]
     pub sysctl_tuning: SysctlClassCTuning,
+    // ---- Расширения P1 Enterprise ----
+    #[serde(default)]
+    pub routing: MultiWanRoutingConfig,
+    #[serde(default)]
+    pub dynamic_routing: Option<DynamicRoutingConfig>,
+    #[serde(default)]
+    pub qos: QosConfig,
+    #[serde(default)]
+    pub mirroring: MirroringConfig,
+    #[serde(default)]
+    pub l2_storm_control: StormControlConfig,
+    #[serde(default)]
+    pub flowtable: FlowtableConfig,
+    #[serde(default)]
+    pub ips: IpsConfig,
+    #[serde(default)]
+    pub ti_and_dns: TiDnsConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryAnalyticsConfig,
+    #[serde(default)]
+    pub xdr_posture: XdrPostureConfig,
+    #[serde(default)]
+    pub ha: HaClusterConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,14 +132,22 @@ pub enum DefaultAction {
     Deny,
 }
 
-/// Тип сетевого интерфейса в `P0` (`Interface DAG`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Тип сетевого интерфейса (`P0` + `P1 Enterprise` `Interface DAG`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceKind {
+    #[default]
     Physical,
+    Bond,
     Vlan8021q,
+    Vlan8021ad,
+    Pppoe,
+    Wireguard,
+    Xfrm,
     Loopback,
     VrfMgmt,
+    VrfTelemetry,
+    Erspan,
 }
 
 /// Политика входящего L4-трафика к `floating_vip` на самом шлюзе.
@@ -169,9 +206,51 @@ pub struct InterfaceConfig {
     pub wan_slaac: bool,
     #[serde(default)]
     pub ipv6_ra_server: bool,
-    /// Для `VrfMgmt` slave-интерфейсов: привязка к master `"vrf-mgmt"`.
+    /// Для `VrfMgmt`/`VrfTelemetry` slave-интерфейсов: привязка к master `"vrf-mgmt"` / `"vrf-telemetry"`.
     #[serde(default)]
     pub master_vrf: Option<String>,
+    /// Параметры агрегации портов (`InterfaceKind::Bond`).
+    #[serde(default)]
+    pub bond: Option<BondConfig>,
+    /// Параметры туннеля `WireGuard` (`InterfaceKind::Wireguard`).
+    #[serde(default)]
+    pub wireguard: Option<WireguardConfig>,
+    /// Идентификатор `XFRM interface` (`InterfaceKind::Xfrm`).
+    #[serde(default)]
+    pub xfrm_if_id: Option<u32>,
+    /// Параметры `ERSPAN` (`InterfaceKind::Erspan`).
+    #[serde(default)]
+    pub erspan: Option<ErspanConfig>,
+    /// Адресный `Selective Proxy ARP/NDP` (`rtnetlink NTF_PROXY`, `proxy_arp = 0`).
+    #[serde(default)]
+    pub proxy_neighbors: Vec<ProxyNeighborConfig>,
+}
+
+impl Default for InterfaceConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: InterfaceKind::Physical,
+            parent: None,
+            vlan_id: None,
+            vrf_table_id: None,
+            zone: None,
+            untagged_trunk: false,
+            mtu: default_mtu(),
+            pci_or_mac_match: None,
+            node_addresses: Vec::new(),
+            floating_vips: Vec::new(),
+            dhcp4_client: false,
+            wan_slaac: false,
+            ipv6_ra_server: false,
+            master_vrf: None,
+            bond: None,
+            wireguard: None,
+            xfrm_if_id: None,
+            erspan: None,
+            proxy_neighbors: Vec::new(),
+        }
+    }
 }
 
 const fn default_mtu() -> u16 {
@@ -846,6 +925,17 @@ pub fn empty_test_config(node_id: &str, cluster_id: &str) -> FirewallConfig {
             web_gui: WebGuiConfig::default(),
             backup: BackupConfig::default(),
             sysctl_tuning: SysctlClassCTuning::default(),
+            routing: MultiWanRoutingConfig::default(),
+            dynamic_routing: None,
+            qos: QosConfig::default(),
+            mirroring: MirroringConfig::default(),
+            l2_storm_control: StormControlConfig::default(),
+            flowtable: FlowtableConfig::default(),
+            ips: IpsConfig::default(),
+            ti_and_dns: TiDnsConfig::default(),
+            telemetry: TelemetryAnalyticsConfig::default(),
+            xdr_posture: XdrPostureConfig::default(),
+            ha: HaClusterConfig::default(),
         },
     }
 }

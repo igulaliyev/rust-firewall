@@ -71,6 +71,17 @@ const fn default_inet_family() -> u8 {
     NFPROTO_INET
 }
 
+/// Описание ядерного `nf_flowtable` (`NFT_MSG_NEWFLOWTABLE`) для ускорения потоков после tap-окна.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftFlowtableSpec {
+    pub name: String,
+    pub hooknum: u32,
+    pub priority: i32,
+    pub devices: Vec<String>,
+    #[serde(default)]
+    pub hw_offload: bool,
+}
+
 /// Полный компилированный план таблицы `inet` или `arp` для `NFNL_SUBSYS_NFTABLES`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledNftTable {
@@ -78,6 +89,8 @@ pub struct CompiledNftTable {
     #[serde(default = "default_inet_family")]
     pub table_family: u8,
     pub sets: Vec<NftSetSpec>,
+    #[serde(default)]
+    pub flowtables: Vec<NftFlowtableSpec>,
     pub chains: Vec<NftChainSpec>,
     pub rules: Vec<NftRuleSpec>,
 }
@@ -125,6 +138,12 @@ pub struct NftCompileEnv {
     /// Текущее время Unix (сек) для фильтрации просроченных `expires_at_unix` в `RevocationOverlayV1`.
     #[serde(default)]
     pub now_unix: Option<u64>,
+    /// Недоступные Multi-WAN шлюзы (`mark_id`), исключаемые при компиляции PBR-целей.
+    #[serde(default)]
+    pub down_wan_marks: BTreeSet<u8>,
+    /// Карантинные подсети/хосты (`@posture_quarantine` из `Signed Posture Feed`).
+    #[serde(default)]
+    pub posture_quarantine: Vec<IpNet>,
 }
 
 /// Генерирует минимальную таблицу раннего `Boot Lockdown` (политика `DROP` на `INPUT`/`FORWARD`/`OUTPUT`,
@@ -181,6 +200,7 @@ pub fn build_bootstrap_lockdown_table(table_name: &str) -> CompiledNftTable {
         table_name: table_name.to_owned(),
         table_family: NFPROTO_INET,
         sets: Vec::new(),
+        flowtables: Vec::new(),
         chains,
         rules,
     }
@@ -256,6 +276,7 @@ pub fn compile_arp_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable {
         table_name: table_name.to_owned(),
         table_family: NFPROTO_ARP,
         sets: Vec::new(),
+        flowtables: Vec::new(),
         chains,
         rules,
     }
@@ -396,7 +417,7 @@ pub fn compile_policy_to_nft(
     });
 
     // 2. Канонические цепочки Edition 33 (вкл. `raw_output`, регулярную подцепочку `check_wan_bogons` и `filter_output policy drop`)
-    let chains = vec![
+    let mut chains = vec![
         NftChainSpec {
             name: "raw_prerouting".to_owned(),
             hook: Some(NftChainHook {
@@ -1792,10 +1813,22 @@ pub fn compile_policy_to_nft(
         }
     }
 
+    let mut flowtables = Vec::new();
+    crate::nft_compiler_p1::append_p1_chains_and_rules(
+        ir,
+        env,
+        &ifaces_by_zone,
+        &mut sets,
+        &mut flowtables,
+        &mut chains,
+        &mut rules,
+    );
+
     Ok(CompiledNftTable {
         table_name: table_name.to_owned(),
         table_family: NFPROTO_INET,
         sets,
+        flowtables,
         chains,
         rules,
     })
