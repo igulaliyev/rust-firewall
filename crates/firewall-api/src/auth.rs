@@ -20,7 +20,9 @@ use aws_lc_rs::digest;
 use aws_lc_rs::hmac;
 use aws_lc_rs::pbkdf2::{self, PBKDF2_HMAC_SHA256};
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1, ED25519, ML_DSA_65, ML_DSA_65_SIGNING, UnparsedPublicKey,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use firewall_config::{
@@ -30,6 +32,8 @@ use firewall_crypto::to_canonical_bytes;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
+
+use crate::p2_auth::P2AuthState;
 
 pub const PBKDF2_ITERATIONS: u32 = 210_000;
 pub const TOTP_PERIOD_SECS: u64 = 30;
@@ -42,12 +46,28 @@ pub const MAX_AUTH_MAP_ENTRIES: usize = 16_384;
 pub const MAX_CHALLENGES_PER_USER: usize = 8;
 pub const MAX_WEBAUTHN_CREDS_PER_USER: usize = 16;
 
-/// Алгоритм открытого ключа WebAuthn/CTAP 2.1 (COSE alg -7 ES256 или -8 EdDSA).
+/// Идентификатор COSE для постквантового CTAP 2.3 ML-DSA-65 (FIPS 204).
+pub const COSE_ALG_ML_DSA_65: i32 = -49;
+
+/// Алгоритм открытого ключа WebAuthn/CTAP 2.1/2.3 (COSE alg -7 ES256, -8 EdDSA, -49 ML-DSA-65).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebAuthnAlgorithm {
     Es256,
     EdDsa,
+    /// P2: CTAP 2.3 постквантовый ML-DSA-65 (FIPS 204, COSE alg = -49).
+    MlDsa65,
+}
+
+impl WebAuthnAlgorithm {
+    #[must_use]
+    pub const fn cose_alg_id(self) -> i32 {
+        match self {
+            Self::Es256 => -7,
+            Self::EdDsa => -8,
+            Self::MlDsa65 => COSE_ALG_ML_DSA_65,
+        }
+    }
 }
 
 /// Зарегистрированный аппаратный FIDO2/WebAuthn ключ администратора.
@@ -252,6 +272,12 @@ pub struct ActiveSession {
     pub channel: AuthChannel,
     /// Отпечаток клиентского mTLS сертификата (`RFC 8705 x5t#S256`), привязанный к сессии.
     pub bound_x5t_s256: Option<String>,
+    /// P2: Привязанный идентификатор сессии W3C DBSC.
+    pub bound_dbsc_session_id: Option<String>,
+    /// P2: SHA-256 thumbprint ключа устройства W3C DBSC.
+    pub bound_dbsc_key_thumbprint: Option<String>,
+    /// P2: RFC 7638 JWK thumbprint (`cnf.jkt`) привязки RFC 9449 DPoP.
+    pub bound_dpop_jkt: Option<String>,
     pub created_at_unix: u64,
     pub last_activity_unix: u64,
     pub idle_expires_at_unix: u64,
@@ -273,6 +299,8 @@ pub struct AuthManager {
     pub oidc_states: BTreeMap<String, u64>,
     pub four_eyes_proposals: BTreeMap<String, FourEyesProposal>,
     pub webauthn_policy: WebAuthnPolicy,
+    /// P2: Хранилище W3C DBSC и RFC 9449 DPoP (ограничено `<= 16_384`).
+    pub p2_auth: P2AuthState,
     dummy_salt: [u8; 16],
     dummy_hash: [u8; 32],
 }
@@ -310,6 +338,7 @@ impl AuthManager {
                 expected_origin: "https://firewall.local".to_owned(),
                 allowed_aaguids: Vec::new(),
             },
+            p2_auth: P2AuthState::default(),
             dummy_salt,
             dummy_hash,
         };
@@ -651,6 +680,16 @@ impl AuthManager {
                     );
                 }
             }
+            WebAuthnAlgorithm::MlDsa65 => {
+                let want_len = ML_DSA_65_SIGNING.public_key_len();
+                if cred.public_key_bytes.len() != want_len
+                    || cred.public_key_bytes.iter().all(|&b| b == 0)
+                {
+                    return Err(format!(
+                        "невалидный открытый ключ CTAP 2.3 ML-DSA-65: ожидается {want_len} ненулевых байт"
+                    ));
+                }
+            }
         }
         if !self.webauthn_policy.allowed_aaguids.is_empty()
             && !self.webauthn_policy.allowed_aaguids.contains(&cred.aaguid)
@@ -912,6 +951,13 @@ impl AuthManager {
             }
             WebAuthnAlgorithm::EdDsa => UnparsedPublicKey::new(&ED25519, &cred.public_key_bytes)
                 .verify(&signed_payload, &sig_bytes),
+            WebAuthnAlgorithm::MlDsa65 => {
+                if sig_bytes.len() != ML_DSA_65_SIGNING.signature_len() {
+                    return Err("authentication failed".to_owned());
+                }
+                UnparsedPublicKey::new(&ML_DSA_65, &cred.public_key_bytes)
+                    .verify(&signed_payload, &sig_bytes)
+            }
         };
         if verify_res.is_err() {
             return Err("authentication failed".to_owned());
@@ -1053,6 +1099,9 @@ impl AuthManager {
             role,
             channel,
             bound_x5t_s256,
+            bound_dbsc_session_id: None,
+            bound_dbsc_key_thumbprint: None,
+            bound_dpop_jkt: None,
             created_at_unix: now_unix,
             last_activity_unix: now_unix,
             idle_expires_at_unix: now_unix.saturating_add(SESSION_IDLE_TTL_SECS),
@@ -1094,16 +1143,38 @@ impl AuthManager {
             .then_some(s)
     }
 
-    /// Немедленно отзывает конкретную сессию (logout).
+    /// Немедленно отзывает конкретную сессию (logout) и её P2 DBSC-привязки.
     pub fn revoke_session(&mut self, session_id: &str) -> Option<String> {
+        self.p2_auth.remove_session(session_id);
         self.sessions.remove(session_id).map(|s| s.username)
     }
 
-    /// Немедленно отзывает ВСЕ активные сессии пользователя.
+    /// Немедленно отзывает ВСЕ активные сессии пользователя и его DBSC-привязки.
     pub fn revoke_user_sessions(&mut self, username: &str) -> usize {
+        self.p2_auth.remove_user(username);
         let before = self.sessions.len();
         self.sessions.retain(|_, s| s.username != username);
         before.saturating_sub(self.sessions.len())
+    }
+
+    /// Привязывает W3C DBSC к активной сессии после проверки JWS PoP.
+    pub fn attach_dbsc_to_session(
+        &mut self,
+        session_id: &str,
+        dbsc_session_id: String,
+        key_thumbprint: String,
+    ) {
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.bound_dbsc_session_id = Some(dbsc_session_id);
+            s.bound_dbsc_key_thumbprint = Some(key_thumbprint);
+        }
+    }
+
+    /// Привязывает RFC 9449 DPoP `cnf.jkt` к активной сессии.
+    pub fn attach_dpop_jkt_to_session(&mut self, session_id: &str, jkt: String) {
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.bound_dpop_jkt = Some(jkt);
+        }
     }
 
     #[must_use]

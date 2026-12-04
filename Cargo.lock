@@ -723,6 +723,8 @@ name = "firewall-cli"
 version = "0.1.0"
 dependencies = [
  "age",
+ "aws-lc-rs",
+ "base64",
  "clap",
  "firewall-agent",
  "firewall-config",
@@ -794,6 +796,8 @@ name = "firewall-dns-proxy"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "aws-lc-rs",
+ "base64",
  "firewall-config",
  "firewall-ti-ingestor",
  "ipnet",

@@ -9,6 +9,11 @@ use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::digest;
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{Parser, Subcommand};
 use firewall_agent::{
     AgentRequest, AgentResponse, current_unix_sec, send_agent_rpc_blocking, send_broker_rpc,
@@ -161,6 +166,32 @@ pub enum Commands {
     Telemetry {
         #[arg(long = "action", default_value = "status")]
         action: String,
+    },
+    /// P2: Диагностика VLAN-aware Bridge/SVI, DAI и `mstpd` UDS.
+    Bridge {
+        #[arg(long = "action", default_value = "status")]
+        action: String,
+        #[arg(long = "mstpd-sock", default_value = "/var/run/mstpd.sock")]
+        mstpd_sock: PathBuf,
+    },
+    /// P2: Инспекция Multi-Tenant VRF-Lite (`1001..2000`) и BGP FlowSpec RX.
+    Vrf {
+        #[arg(long = "action", default_value = "status")]
+        action: String,
+    },
+    /// P2: Статус eBPF-ускорения (`XDP`, `TC EDT`, `TC RTT`, `pwru`).
+    Ebpf {
+        #[arg(long = "action", default_value = "status")]
+        action: String,
+    },
+    /// P2: Генерация нативного `RFC 9449 DPoP` proof (`Ed25519`, `Zeroizing`) для CLI/API.
+    DpopProof {
+        #[arg(long = "htm", default_value = "GET")]
+        htm: String,
+        #[arg(long = "htu")]
+        htu: String,
+        #[arg(long = "access-token")]
+        access_token: Option<String>,
     },
 }
 
@@ -380,6 +411,12 @@ pub fn enforce_ssh_dispatch_policy(
         Commands::Diag { .. } => ("diag", false),
         Commands::Ti { .. } => ("ti", false),
         Commands::Telemetry { .. } => ("telemetry", false),
+        Commands::Bridge { .. } => ("bridge", false),
+        Commands::Vrf { .. } => ("vrf", false),
+        Commands::Ebpf { .. } => ("ebpf", false),
+        Commands::DpopProof { .. } => {
+            return Err("подкоманда dpop-proof запрещена в режиме --ssh-dispatch".to_owned());
+        }
     };
 
     // Fail-closed RPC к единому владельцу активной политики и RevocationOverlayV1 (`firewall-agent`)
@@ -850,6 +887,140 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
             })
             .to_string())
         }
+        Commands::Bridge { action, mstpd_sock } => Ok(serde_json::json!({
+            "subsystem": "p2-bridge-dai-mstpd",
+            "action": action,
+            "mstpd_socket": mstpd_sock.display().to_string(),
+            "nft_family": "bridge",
+            "br_netfilter_required_zero": true,
+            "dai_sources": ["static_config", "kea_uds", "nflog_group_21_passive_dhcp"],
+        })
+        .to_string()),
+        Commands::Vrf { action } => Ok(serde_json::json!({
+            "subsystem": "p2-multi-tenant-vrf-lite",
+            "action": action,
+            "tenant_table_range": [1001, 2000],
+            "rpdb_l3mdev_pref": 150,
+            "rpdb_local_pref": 160,
+            "inter_vrf_leaks": "explicit_forward_acl_required",
+            "bird2_protocol_pipe": false,
+        })
+        .to_string()),
+        Commands::Ebpf { action } => Ok(serde_json::json!({
+            "subsystem": "p2-ebpf-xdp-tc-pwru",
+            "action": action,
+            "xdp_fragments_policy": "mandatory_xdp_pass_for_l3_reassembly",
+            "xdp_generation_switch": "atomic_2gen_percpu_lpm",
+            "tc_rtt_priority": 250,
+            "pwru_max_ttl_secs": 30,
+        })
+        .to_string()),
+        Commands::DpopProof {
+            htm,
+            htu,
+            access_token,
+        } => {
+            let key = DpopClientKey::generate()?;
+            let proof = key.sign_proof(&htm, &htu, access_token.as_deref(), current_unix_sec())?;
+            Ok(serde_json::json!({
+                "alg": "EdDSA",
+                "typ": "dpop+jwt",
+                "jkt": key.jwk_thumbprint(),
+                "dpop": proof,
+            })
+            .to_string())
+        }
+    }
+}
+
+/// Клиентский эфемерный/постоянный Ed25519 ключ для генерации `RFC 9449 DPoP` proof (`Zeroizing`).
+pub struct DpopClientKey {
+    pkcs8_der: Zeroizing<Vec<u8>>,
+    pub_bytes: [u8; 32],
+    jkt: String,
+}
+
+impl DpopClientKey {
+    /// Генерирует новый Ed25519 ключ и вычисляет RFC 7638 JWK thumbprint (`jkt`).
+    pub fn generate() -> Result<Self, String> {
+        let rng = SystemRandom::new();
+        let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|_| "сбой генерации Ed25519 ключа для DPoP".to_owned())?;
+        let pkcs8_der = Zeroizing::new(doc.as_ref().to_vec());
+        let kp = Ed25519KeyPair::from_pkcs8(&pkcs8_der)
+            .map_err(|_| "сбой загрузки Ed25519 ключа для DPoP".to_owned())?;
+        let mut pub_bytes = [0u8; 32];
+        if kp.public_key().as_ref().len() != 32 {
+            return Err("неверная длина открытого ключа Ed25519".to_owned());
+        }
+        pub_bytes.copy_from_slice(kp.public_key().as_ref());
+        let x_b64 = URL_SAFE_NO_PAD.encode(pub_bytes);
+        let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x_b64}"}}"#);
+        let jkt =
+            URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref());
+        Ok(Self {
+            pkcs8_der,
+            pub_bytes,
+            jkt,
+        })
+    }
+
+    #[must_use]
+    pub fn jwk_thumbprint(&self) -> &str {
+        &self.jkt
+    }
+
+    /// Подписывает `RFC 9449 DPoP` compact JWS (`typ="dpop+jwt"`, `alg="EdDSA"`).
+    pub fn sign_proof(
+        &self,
+        htm: &str,
+        htu: &str,
+        access_token: Option<&str>,
+        now_unix: u64,
+    ) -> Result<String, String> {
+        let kp = Ed25519KeyPair::from_pkcs8(&self.pkcs8_der)
+            .map_err(|_| "сбой восстановления Ed25519 ключа DPoP".to_owned())?;
+        let mut jti_raw = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut jti_raw)
+            .map_err(|_| "сбой RNG jti для DPoP".to_owned())?;
+        let jti = URL_SAFE_NO_PAD.encode(jti_raw);
+
+        let norm_htu = htu
+            .split('#')
+            .next()
+            .unwrap_or(htu)
+            .split('?')
+            .next()
+            .unwrap_or(htu);
+        let hdr_json = serde_json::json!({
+            "typ": "dpop+jwt",
+            "alg": "EdDSA",
+            "jwk": {
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": URL_SAFE_NO_PAD.encode(self.pub_bytes),
+            }
+        })
+        .to_string();
+        let mut pay_obj = serde_json::json!({
+            "jti": jti,
+            "htm": htm.to_ascii_uppercase(),
+            "htu": norm_htu,
+            "iat": now_unix,
+        });
+        if let Some(tok) = access_token
+            && let Some(map) = pay_obj.as_object_mut()
+        {
+            let ath =
+                URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, tok.as_bytes()).as_ref());
+            map.insert("ath".to_owned(), serde_json::Value::String(ath));
+        }
+        let h_b64 = URL_SAFE_NO_PAD.encode(hdr_json.as_bytes());
+        let p_b64 = URL_SAFE_NO_PAD.encode(pay_obj.to_string().as_bytes());
+        let input = format!("{h_b64}.{p_b64}");
+        let sig = kp.sign(input.as_bytes());
+        Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref())))
     }
 }
 
@@ -1097,5 +1268,22 @@ mod tests {
             Err(e) => panic!("stat restored: {e}"),
         };
         assert_eq!(mode, 0o600);
+
+        // P2: Проверка нативного генератора RFC 9449 DPoP proof
+        let dpop_key = match DpopClientKey::generate() {
+            Ok(k) => k,
+            Err(e) => panic!("dpop keygen: {e}"),
+        };
+        let proof = match dpop_key.sign_proof(
+            "POST",
+            "https://firewall.local/api/v1/policy/stage?dry=1",
+            Some("tok-123"),
+            1_750_000_000,
+        ) {
+            Ok(p) => p,
+            Err(e) => panic!("dpop sign: {e}"),
+        };
+        assert_eq!(proof.split('.').count(), 3);
+        assert_eq!(dpop_key.jwk_thumbprint().len(), 43);
     }
 }

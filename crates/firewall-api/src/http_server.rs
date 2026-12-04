@@ -16,8 +16,8 @@ use firewall_agent::{
     SimPacketSpec, current_unix_sec, send_agent_rpc_async, send_agent_rpc_blocking,
 };
 use firewall_config::{
-    AdminRole, FirewallConfig, RevocationOverlayV1, RevokedCidrEntry, WebAuthProfile,
-    parse_strict_json,
+    AdminRole, FirewallConfig, P2EnforcementMode, RevocationOverlayV1, RevokedCidrEntry,
+    WebAuthProfile, parse_strict_json,
 };
 use firewall_crypto::{
     CryptoError, CryptoPan, HardwareSecurityModule, HybridKeyPair, ManagementClientCa,
@@ -45,11 +45,13 @@ use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 use crate::auth::{
-    AuthManager, Permission, WebAuthnAssertionInput, WebAuthnCredential, check_rbac_and_access,
+    ActiveSession, AuthManager, Permission, WebAuthnAssertionInput, WebAuthnCredential,
+    check_rbac_and_access,
 };
 use crate::csrf_and_ratelimit::{
     SubnetRateLimiter, validate_double_csrf, validate_preauth_same_origin, validate_read_sec_fetch,
 };
+use crate::p2_auth::P2AuthState;
 
 /// Строгий CSP Edition 33 (включая `default-src 'none'`, `form-action 'none'` и Trusted Types `'none'`).
 pub const STRICT_CSP_HEADER: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
@@ -387,6 +389,13 @@ struct WebAuthnRegisterReq {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DbscProofReq {
+    #[serde(default)]
+    proof_jwt: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SimulateReq {
     src_ip: IpAddr,
     dst_ip: IpAddr,
@@ -630,6 +639,268 @@ fn check_strict_mtls_policy(
     Ok(())
 }
 
+fn attach_dbsc_registration_headers_if_enabled(
+    auth: &mut AuthManager,
+    active_cfg: Option<&FirewallConfig>,
+    session_id: &str,
+    resp: &mut HttpResponse,
+    now_unix: u64,
+) {
+    let mode = active_cfg.map_or(P2EnforcementMode::Disabled, |c| {
+        c.cluster_shared.management_auth.dbsc_p2_mode
+    });
+    if mode == P2EnforcementMode::Disabled {
+        return;
+    }
+    if let Ok(challenge) = auth.p2_auth.issue_dbsc_challenge(session_id, now_unix) {
+        resp.extra_headers.push((
+            "Sec-Session-Registration".to_owned(),
+            P2AuthState::build_registration_header(&challenge),
+        ));
+        resp.extra_headers.push((
+            "Sec-Session-Challenge".to_owned(),
+            format!("\"{challenge}\""),
+        ));
+    }
+}
+
+fn enforce_p2_dbsc_and_dpop(
+    auth: &mut AuthManager,
+    req: &HttpRequest,
+    sess: &mut ActiveSession,
+    mtls: Option<&PresentedMtlsIdentity>,
+    active_cfg: Option<&FirewallConfig>,
+    now_unix: u64,
+) -> Result<(), HttpResponse> {
+    let Some(cfg) = active_cfg else {
+        return Ok(());
+    };
+    let dbsc_mode = cfg.cluster_shared.management_auth.dbsc_p2_mode;
+    let dpop_mode = cfg.cluster_shared.management_auth.dpop_p2_mode;
+    let presented_x5t = mtls.map(|m| m.x5t_s256.as_str());
+
+    // 1. W3C DBSC (`Disabled | Opportunistic | Required`) поверх `x5t#S256`
+    let is_dbsc_exempt = matches!(
+        req.path.as_str(),
+        "/api/v1/auth/dbsc/challenge"
+            | "/api/v1/auth/dbsc/register"
+            | "/api/v1/auth/dbsc/refresh"
+            | "/api/v1/auth/logout"
+    );
+    if !is_dbsc_exempt {
+        match dbsc_mode {
+            P2EnforcementMode::Disabled => {}
+            P2EnforcementMode::Opportunistic => {
+                if sess.bound_dbsc_session_id.is_some()
+                    && auth
+                        .p2_auth
+                        .get_bound_dbsc(&sess.session_id, presented_x5t)
+                        .is_none()
+                {
+                    return Err(HttpResponse::json(
+                        401,
+                        &serde_json::json!({"error": "DBSC/mTLS binding mismatch"}),
+                    ));
+                }
+            }
+            P2EnforcementMode::Required => {
+                let bound_ok = sess.bound_dbsc_session_id.is_some()
+                    && auth
+                        .p2_auth
+                        .get_bound_dbsc(&sess.session_id, presented_x5t)
+                        .is_some();
+                if !bound_ok {
+                    let mut resp = HttpResponse::json(
+                        401,
+                        &serde_json::json!({"error": "W3C DBSC device-bound session registration required"}),
+                    );
+                    if let Ok(ch) = auth
+                        .p2_auth
+                        .issue_dbsc_challenge(&sess.session_id, now_unix)
+                    {
+                        resp.extra_headers
+                            .push(("Sec-Session-Challenge".to_owned(), format!("\"{ch}\"")));
+                        resp.extra_headers.push((
+                            "Sec-Session-Registration".to_owned(),
+                            P2AuthState::build_registration_header(&ch),
+                        ));
+                    }
+                    return Err(resp);
+                }
+            }
+        }
+    }
+
+    // 2. RFC 9449 DPoP (`Disabled | Opportunistic | Required`) поверх `x5t#S256`
+    if dpop_mode != P2EnforcementMode::Disabled {
+        let dpop_hdr = header_ci(&req.headers, "dpop");
+        let must_verify = dpop_mode == P2EnforcementMode::Required
+            || dpop_hdr.is_some()
+            || sess.bound_dpop_jkt.is_some();
+        if must_verify {
+            let Some(proof) = dpop_hdr else {
+                return Err(HttpResponse::json(
+                    401,
+                    &serde_json::json!({"error": "RFC 9449 DPoP proof header required"}),
+                ));
+            };
+            let host = header_ci(&req.headers, "host").unwrap_or("firewall.local");
+            let expected_htu = format!("https://{host}{}", req.path);
+            let token_for_ath = header_ci(&req.headers, "authorization")
+                .and_then(|v| v.strip_prefix("DPoP ").or_else(|| v.strip_prefix("dpop ")))
+                .unwrap_or(sess.session_id.as_str());
+
+            match auth.p2_auth.verify_dpop_proof(
+                proof,
+                &req.method,
+                &expected_htu,
+                Some(token_for_ath),
+                sess.bound_dpop_jkt.as_deref(),
+                now_unix,
+            ) {
+                Ok(verified) => {
+                    if sess.bound_dpop_jkt.is_none() {
+                        auth.attach_dpop_jkt_to_session(&sess.session_id, verified.jkt.clone());
+                        sess.bound_dpop_jkt = Some(verified.jkt);
+                    }
+                }
+                Err(reason) => {
+                    return Err(HttpResponse::json(
+                        401,
+                        &serde_json::json!({"error": reason}),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_dbsc_endpoint<E: DataplaneExecutor, H: HardwareSecurityModule>(
+    st: &mut ApiServerState<E, H>,
+    req: &HttpRequest,
+    sess: &ActiveSession,
+    mtls: Option<&PresentedMtlsIdentity>,
+    now_unix: u64,
+) -> Option<HttpResponse> {
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return None;
+    }
+    match req.path.as_str() {
+        "/api/v1/auth/dbsc/challenge" => {
+            match st
+                .auth
+                .p2_auth
+                .issue_dbsc_challenge(&sess.session_id, now_unix)
+            {
+                Ok(ch) => {
+                    let mut resp = HttpResponse::json(200, &serde_json::json!({"challenge": ch}));
+                    resp.extra_headers
+                        .push(("Sec-Session-Challenge".to_owned(), format!("\"{ch}\"")));
+                    Some(resp)
+                }
+                Err(e) => Some(HttpResponse::json(500, &serde_json::json!({"error": e}))),
+            }
+        }
+        "/api/v1/auth/dbsc/register" => {
+            let proof = header_ci(&req.headers, "sec-session-response")
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    serde_json::from_slice::<DbscProofReq>(&req.body)
+                        .ok()
+                        .and_then(|r| r.proof_jwt)
+                });
+            let Some(proof_jws) = proof else {
+                return Some(HttpResponse::json(
+                    400,
+                    &serde_json::json!({"error": "missing DBSC proof_jwt or Sec-Session-Response"}),
+                ));
+            };
+            let bound_x5t = mtls
+                .map(|m| m.x5t_s256.clone())
+                .or_else(|| sess.bound_x5t_s256.clone());
+            match st.auth.p2_auth.register_dbsc_session(
+                &sess.session_id,
+                &sess.username,
+                bound_x5t,
+                &proof_jws,
+                now_unix,
+            ) {
+                Ok(bound) => {
+                    st.auth.attach_dbsc_to_session(
+                        &sess.session_id,
+                        bound.dbsc_session_id.clone(),
+                        bound.key_thumbprint.clone(),
+                    );
+                    let _ = st.audit.append_event(
+                        now_unix.saturating_mul(1000),
+                        0,
+                        "dbsc_session_registered",
+                        &sess.username,
+                        &serde_json::json!({
+                            "dbsc_session_id": bound.dbsc_session_id,
+                            "alg": bound.algorithm,
+                        }),
+                    );
+                    Some(HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "registered": true,
+                            "dbsc_session_id": bound.dbsc_session_id,
+                            "key_thumbprint": bound.key_thumbprint,
+                        }),
+                    ))
+                }
+                Err(e) => Some(HttpResponse::json(401, &serde_json::json!({"error": e}))),
+            }
+        }
+        "/api/v1/auth/dbsc/refresh" => {
+            let proof = header_ci(&req.headers, "sec-session-response")
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    serde_json::from_slice::<DbscProofReq>(&req.body)
+                        .ok()
+                        .and_then(|r| r.proof_jwt)
+                });
+            let Some(proof_jws) = proof else {
+                return Some(HttpResponse::json(
+                    400,
+                    &serde_json::json!({"error": "missing DBSC refresh proof_jwt"}),
+                ));
+            };
+            let presented_x5t = mtls.map(|m| m.x5t_s256.as_str());
+            match st.auth.p2_auth.refresh_dbsc_session(
+                &sess.session_id,
+                presented_x5t,
+                &proof_jws,
+                now_unix,
+            ) {
+                Ok(refreshed) => {
+                    let mut resp = HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "refreshed": true,
+                            "dbsc_session_id": refreshed.dbsc_session_id,
+                            "last_refreshed_unix": refreshed.last_refreshed_unix,
+                        }),
+                    );
+                    resp.extra_headers.push((
+                        "Set-Cookie".to_owned(),
+                        format!(
+                            "__Host-session={}; HttpOnly; Secure; SameSite=Strict; Path=/",
+                            sess.session_id
+                        ),
+                    ));
+                    Some(resp)
+                }
+                Err(e) => Some(HttpResponse::json(401, &serde_json::json!({"error": e}))),
+            }
+        }
+        _ => None,
+    }
+}
+
 fn read_ha_status_file() -> Option<(HaNodeState, bool)> {
     let path = std::env::var_os("FIREWALL_HA_STATUS")
         .map(PathBuf::from)
@@ -787,7 +1058,7 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
                 orchestrator.active_config.clone()
             }
             ControlPlaneBackend::AgentRpc { agent_sock } => {
-                if req.path == "/api/v1/auth/login" {
+                if req.path == "/api/v1/auth/login" || req.path == "/api/v1/auth/webauthn/login" {
                     fetch_snapshot_blocking(agent_sock)
                         .ok()
                         .and_then(|s| s.active_config)
@@ -803,7 +1074,7 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
     }
 
     // 3. Авторизованная зона: `__Host-session` + Double CSRF
-    let sess = match authenticate_and_check_csrf(st, req, mtls, now_unix) {
+    let mut sess = match authenticate_and_check_csrf(st, req, mtls, now_unix) {
         Ok(s) => s,
         Err(resp) => return (resp, None),
     };
@@ -832,6 +1103,19 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
     }
     if let Err(resp) = check_strict_mtls_policy(view.active_config.as_ref(), sess.role, mtls) {
         return (resp, None);
+    }
+    if let Err(resp) = enforce_p2_dbsc_and_dpop(
+        &mut st.auth,
+        req,
+        &mut sess,
+        mtls,
+        view.active_config.as_ref(),
+        now_unix,
+    ) {
+        return (resp, None);
+    }
+    if let Some(dbsc_resp) = handle_dbsc_endpoint(st, req, &sess, mtls, now_unix) {
+        return (dbsc_resp, None);
     }
 
     let method_upper = req.method.to_ascii_uppercase();
@@ -2095,6 +2379,13 @@ async fn handle_http_request_async<
                             sess.session_id
                         ),
                     ));
+                    attach_dbsc_registration_headers_if_enabled(
+                        &mut guard.auth,
+                        active_cfg.as_ref(),
+                        &sess.session_id,
+                        &mut resp,
+                        now_unix,
+                    );
                     return (resp, None);
                 }
                 Err(_) => {
@@ -2109,14 +2400,29 @@ async fn handle_http_request_async<
                 }
             }
         }
+        let active_cfg = if req.path == "/api/v1/auth/webauthn/login" {
+            fetch_snapshot_async(&agent_sock)
+                .await
+                .ok()
+                .and_then(|s| s.active_config)
+        } else {
+            None
+        };
         let mut guard = state.lock().await;
         return (
-            handle_preauth_post(&mut guard, req, client_ip, mtls, None, now_unix),
+            handle_preauth_post(
+                &mut guard,
+                req,
+                client_ip,
+                mtls,
+                active_cfg.as_ref(),
+                now_unix,
+            ),
             None,
         );
     }
 
-    let sess = {
+    let mut sess = {
         let mut guard = state.lock().await;
         match authenticate_and_check_csrf(&mut guard, req, mtls, now_unix) {
             Ok(s) => s,
@@ -2145,6 +2451,22 @@ async fn handle_http_request_async<
     }
     if let Err(resp) = check_strict_mtls_policy(view.active_config.as_ref(), sess.role, mtls) {
         return (resp, None);
+    }
+    {
+        let mut guard = state.lock().await;
+        if let Err(resp) = enforce_p2_dbsc_and_dpop(
+            &mut guard.auth,
+            req,
+            &mut sess,
+            mtls,
+            view.active_config.as_ref(),
+            now_unix,
+        ) {
+            return (resp, None);
+        }
+        if let Some(dbsc_resp) = handle_dbsc_endpoint(&mut guard, req, &sess, mtls, now_unix) {
+            return (dbsc_resp, None);
+        }
     }
 
     let method_upper = req.method.to_ascii_uppercase();
@@ -2972,6 +3294,13 @@ fn handle_preauth_post<E: DataplaneExecutor, H: HardwareSecurityModule>(
                             sess.session_id
                         ),
                     ));
+                    attach_dbsc_registration_headers_if_enabled(
+                        &mut st.auth,
+                        active_cfg,
+                        &sess.session_id,
+                        &mut resp,
+                        now_unix,
+                    );
                     resp
                 }
                 Err(_) => {
@@ -3055,6 +3384,13 @@ fn handle_preauth_post<E: DataplaneExecutor, H: HardwareSecurityModule>(
                             sess.session_id
                         ),
                     ));
+                    attach_dbsc_registration_headers_if_enabled(
+                        &mut st.auth,
+                        active_cfg,
+                        &sess.session_id,
+                        &mut resp,
+                        now_unix,
+                    );
                     resp
                 }
                 Err(_) => {
@@ -3233,6 +3569,24 @@ fn build_status_response<E: DataplaneExecutor, H: HardwareSecurityModule>(
     );
     let slot_state: BootSlotState = st.slot_manager.load().unwrap_or_default();
     let ha_state = read_ha_status_file().map_or(HaNodeState::Active, |(s, _)| s);
+    let p2_summary = view.active_config.as_ref().map(|c| {
+        serde_json::json!({
+            "bridge_profiles": c.cluster_shared.bridge_profiles.len(),
+            "tenant_vrfs": c.cluster_shared.tenant_vrfs.len(),
+            "inter_vrf_leaks": c.cluster_shared.inter_vrf_leaks.len(),
+            "flowspec_rx_rules": c.cluster_shared.flowspec_rx_rules.len(),
+            "dbsc_p2_mode": c.cluster_shared.management_auth.dbsc_p2_mode,
+            "dpop_p2_mode": c.cluster_shared.management_auth.dpop_p2_mode,
+            "ctap23_mldsa65_enabled": c.cluster_shared.management_auth.ctap23_mldsa65_enabled,
+            "dns_recursor_engine": c.cluster_shared.ti_and_dns.dns_proxy.recursor_engine,
+            "ebpf_xdp_enabled": c.cluster_shared.ebpf.xdp_enabled,
+            "ebpf_xdp_syn_cookie": c.cluster_shared.ebpf.xdp_syn_cookie,
+            "ebpf_rtt_enabled": c.cluster_shared.ebpf.tc_rtt_telemetry_enabled,
+            "ebpf_pwru_enabled": c.cluster_shared.ebpf.pwru_tracer_enabled,
+            "session_dbsc_bound": sess.bound_dbsc_session_id.is_some(),
+            "session_dpop_bound": sess.bound_dpop_jkt.is_some(),
+        })
+    });
     HttpResponse::json(
         200,
         &serde_json::json!({
@@ -3244,6 +3598,7 @@ fn build_status_response<E: DataplaneExecutor, H: HardwareSecurityModule>(
             "node_id": node_id,
             "slot_state": slot_state,
             "ha_state": ha_state,
+            "p2": p2_summary,
         }),
     )
 }

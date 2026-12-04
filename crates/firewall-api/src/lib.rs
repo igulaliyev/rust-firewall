@@ -5,14 +5,15 @@
 pub mod auth;
 pub mod csrf_and_ratelimit;
 pub mod http_server;
+pub mod p2_auth;
 
 pub use auth::{
-    ActiveSession, AdminAccount, AuthManager, CHALLENGE_TTL_SECS, FOUR_EYES_PROPOSAL_TTL_SECS,
-    FourEyesProposal, MAX_AUTH_MAP_ENTRIES, MAX_CHALLENGES_PER_USER, MAX_WEBAUTHN_CREDS_PER_USER,
-    PBKDF2_ITERATIONS, PendingWebAuthnChallenge, Permission, SESSION_ABS_TTL_SECS,
-    SESSION_IDLE_TTL_SECS, WebAuthnAlgorithm, WebAuthnAssertionInput, WebAuthnCredential,
-    WebAuthnPolicy, base32_decode, base32_encode, check_rbac_and_access, compute_totp_code,
-    role_has_permission, verify_totp, verify_totp_step,
+    ActiveSession, AdminAccount, AuthManager, CHALLENGE_TTL_SECS, COSE_ALG_ML_DSA_65,
+    FOUR_EYES_PROPOSAL_TTL_SECS, FourEyesProposal, MAX_AUTH_MAP_ENTRIES, MAX_CHALLENGES_PER_USER,
+    MAX_WEBAUTHN_CREDS_PER_USER, PBKDF2_ITERATIONS, PendingWebAuthnChallenge, Permission,
+    SESSION_ABS_TTL_SECS, SESSION_IDLE_TTL_SECS, WebAuthnAlgorithm, WebAuthnAssertionInput,
+    WebAuthnCredential, WebAuthnPolicy, base32_decode, base32_encode, check_rbac_and_access,
+    compute_totp_code, role_has_permission, verify_totp, verify_totp_step,
 };
 pub use csrf_and_ratelimit::{
     MAX_RATE_LIMIT_BUCKETS, SubnetRateLimiter, rate_limit_bucket_prefix, validate_double_csrf,
@@ -27,6 +28,11 @@ pub use http_server::{
     load_or_generate_tls_identity, parse_http1_request, read_http1_request, serve_http,
     serve_http_with_listener, serve_mtls_uds, serve_mtls_uds_with_listener,
     serve_tls_with_listener,
+};
+pub use p2_auth::{
+    DBSC_CHALLENGE_TTL_SECS, DPOP_IAT_SKEW_SECS, DPOP_JTI_TTL_SECS, DbscBoundSession, DbscKeyAlg,
+    DpopVerificationResult, MAX_DPOP_PROOF_BYTES, MAX_P2_AUTH_ENTRIES, P2AuthState,
+    PendingDbscChallenge, compute_dpop_ath, normalize_dpop_htu, parse_jwk_and_thumbprint,
 };
 
 #[cfg(test)]
@@ -832,5 +838,358 @@ mod tests {
         tcp_task.abort();
         uds_task.abort();
         agent_task.abort();
+    }
+
+    #[test]
+    fn p2_ctap23_mldsa65_w3c_dbsc_and_rfc9449_dpop_enforcement() -> Result<(), CryptoError> {
+        use aws_lc_rs::signature::{Ed25519KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        use firewall_config::P2EnforcementMode;
+
+        let dir = tempfile::tempdir().map_err(|e| CryptoError::HsmError(e.to_string()))?;
+        let (auth, boot_tok) = match AuthManager::initialize_with_bootstrap(None) {
+            Ok(v) => v,
+            Err(e) => panic!("init auth: {e}"),
+        };
+        let ca = ManagementClientCa::generate("P2-CA", 1000, 86_400)?;
+        let client_cert = ca.issue_client_cert("admin", 1000, 3600)?;
+        let (sse_tx, _) = broadcast::channel(16);
+
+        let signer = HybridKeyPair::generate()?;
+        let mut hsm = InMemoryHsm::new();
+        let mut orchestrator = PolicyOrchestrator::new(dir.path(), SystemSlot::SlotA);
+        let mut cfg = empty_test_config("gw-p2", "cl-p2");
+        cfg.cluster_shared.management_auth.dbsc_p2_mode = P2EnforcementMode::Required;
+        cfg.cluster_shared.management_auth.dpop_p2_mode = P2EnforcementMode::Required;
+        cfg.cluster_shared.management_auth.ctap23_mldsa65_enabled = true;
+        let mut orch_exec = DummyExec;
+        let _ =
+            orchestrator.stage_commit_confirm(&cfg, None, None, 120, &[], &signer, &mut orch_exec);
+        let _ = orchestrator.confirm_pending(&signer, &mut hsm, &mut orch_exec, false);
+
+        let mut st = ApiServerState {
+            backend: ControlPlaneBackend::InProcess {
+                orchestrator: Box::new(orchestrator),
+                executor: DummyExec,
+                hsm,
+                signer: Box::new(signer),
+                client_ca: Some(Box::new(ca)),
+            },
+            auth,
+            auth_store_path: None,
+            rate_limiter: SubnetRateLimiter::new(60, 10),
+            audit: AuditRing::new(64, 1, Zeroizing::new([0x12u8; 32]), None),
+            pcap_ring: HeadersOnlyPcapRing::new(4096, 60),
+            crypto_pan: None,
+            slot_manager: SlotManager::new(dir.path()),
+            ui_dist_dir: dir.path().to_path_buf(),
+            bootstrap_token_file: None,
+            dropped_events_total: 0,
+            stream_registry: StreamRevocationRegistry::default(),
+            sse_tx,
+            dual_bind: DualBindListenerManager::default(),
+        };
+
+        let admin_ip = IpAddr::V4(Ipv4Addr::new(10, 99, 0, 50));
+        let boot_resp = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/auth/bootstrap".to_owned(),
+                headers: BTreeMap::new(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "token": boot_tok.as_str(),
+                    "new_password": "Post-Quantum-Admin-Pass-2026!"
+                }))
+                .unwrap_or_default(),
+            },
+            admin_ip,
+            1000,
+        );
+        assert_eq!(boot_resp.status, 200);
+
+        // 1. CTAP 2.3 ML-DSA-65 (COSE alg = -49): регистрация и криптографическая проверка подписи
+        let pq_kp = match PqdsaKeyPair::generate(&ML_DSA_65_SIGNING) {
+            Ok(k) => k,
+            Err(e) => panic!("mldsa65 keygen: {e}"),
+        };
+        let aaguid = [0x55u8; 16];
+        assert_eq!(WebAuthnAlgorithm::MlDsa65.cose_alg_id(), COSE_ALG_ML_DSA_65);
+        assert!(
+            st.auth
+                .register_webauthn_credential(
+                    "admin",
+                    WebAuthnCredential {
+                        credential_id_b64: "ctap23-pq-1".to_owned(),
+                        algorithm: WebAuthnAlgorithm::MlDsa65,
+                        public_key_bytes: pq_kp.public_key().as_ref().to_vec(),
+                        aaguid,
+                        sign_count: 1,
+                    },
+                )
+                .is_ok()
+        );
+
+        let challenge = match st.auth.issue_webauthn_challenge("admin", None, 1010) {
+            Ok(c) => c,
+            Err(e) => panic!("challenge: {e}"),
+        };
+        let cdata = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": "https://firewall.local",
+            "crossOrigin": false,
+        })
+        .to_string();
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(digest::digest(&digest::SHA256, b"firewall.local").as_ref());
+        auth_data.push(0x05); // UP=1, UV=1, BE=0, BS=0
+        auth_data.extend_from_slice(&2u32.to_be_bytes());
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(digest::digest(&digest::SHA256, cdata.as_bytes()).as_ref());
+        let mut pq_sig = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+        let sig_len = match pq_kp.sign(&signed, &mut pq_sig) {
+            Ok(n) => n,
+            Err(e) => panic!("mldsa65 sign: {e}"),
+        };
+        pq_sig.truncate(sig_len);
+
+        let wa_login = handle_http_request_with_mtls(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/auth/webauthn/login".to_owned(),
+                headers: BTreeMap::new(),
+                body: serde_json::to_vec(&WebAuthnAssertionInput {
+                    username: "admin".to_owned(),
+                    credential_id_b64: "ctap23-pq-1".to_owned(),
+                    authenticator_data_b64: URL_SAFE_NO_PAD.encode(&auth_data),
+                    client_data_json_b64: URL_SAFE_NO_PAD.encode(cdata.as_bytes()),
+                    signature_b64: URL_SAFE_NO_PAD.encode(&pq_sig),
+                })
+                .unwrap_or_default(),
+            },
+            admin_ip,
+            Some(&client_cert.x5t_s256),
+            1011,
+        );
+        assert_eq!(wa_login.status, 200);
+        // При dbsc_p2_mode=Required сервер выдаёт Sec-Session-Registration и Sec-Session-Challenge
+        let dbsc_challenge = wa_login
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k == "Sec-Session-Challenge")
+            .map(|(_, v)| v.trim_matches('"').to_owned())
+            .unwrap_or_default();
+        assert!(!dbsc_challenge.is_empty());
+
+        let cookie_hdr = wa_login
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k == "Set-Cookie")
+            .map(|(_, v)| v.split(';').next().unwrap_or("").to_owned())
+            .unwrap_or_default();
+        let session_id = cookie_hdr
+            .strip_prefix("__Host-session=")
+            .unwrap_or("")
+            .to_owned();
+        let csrf = serde_json::from_slice::<serde_json::Value>(&wa_login.body).unwrap_or_default()
+            ["csrf_token"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+
+        // 2. Без DBSC-регистрации и DPoP запрос /api/v1/status обязан вернуть 401 + Sec-Session-Challenge
+        let mut h_unbound = BTreeMap::new();
+        h_unbound.insert("cookie".to_owned(), cookie_hdr.clone());
+        h_unbound.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+        let unbound_resp = handle_http_request_with_mtls(
+            &mut st,
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/status".to_owned(),
+                headers: h_unbound,
+                body: Vec::new(),
+            },
+            admin_ip,
+            Some(&client_cert.x5t_s256),
+            1012,
+        );
+        assert_eq!(unbound_resp.status, 401);
+        assert!(
+            unbound_resp
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k == "Sec-Session-Challenge")
+        );
+
+        // 3. Собираем Ed25519 DPoP proof helper (RFC 9449) + DBSC JWS proof (ML-DSA-65)
+        let rng = SystemRandom::new();
+        let ed_pkcs8 = match Ed25519KeyPair::generate_pkcs8(&rng) {
+            Ok(p) => p,
+            Err(e) => panic!("ed25519 keygen: {e}"),
+        };
+        let ed_kp = match Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()) {
+            Ok(k) => k,
+            Err(e) => panic!("ed25519 load: {e}"),
+        };
+        let make_dpop = |htm: &str, htu: &str, jti: &str, iat: u64, tok: &str| -> String {
+            let hdr_json = serde_json::json!({
+                "typ": "dpop+jwt",
+                "alg": "EdDSA",
+                "jwk": {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "x": URL_SAFE_NO_PAD.encode(ed_kp.public_key().as_ref()),
+                }
+            })
+            .to_string();
+            let pay_json = serde_json::json!({
+                "jti": jti,
+                "htm": htm,
+                "htu": htu,
+                "iat": iat,
+                "ath": compute_dpop_ath(tok),
+            })
+            .to_string();
+            let h_b64 = URL_SAFE_NO_PAD.encode(hdr_json.as_bytes());
+            let p_b64 = URL_SAFE_NO_PAD.encode(pay_json.as_bytes());
+            let input = format!("{h_b64}.{p_b64}");
+            let sig = ed_kp.sign(input.as_bytes());
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+        };
+
+        // Регистрируем DBSC-сессию постквантовым ML-DSA-65 proof + DPoP
+        let dbsc_hdr = serde_json::json!({
+            "typ": "dbsc+jwt",
+            "alg": "ML-DSA-65",
+            "jwk": {
+                "kty": "AKP",
+                "alg": "ML-DSA-65",
+                "pub": URL_SAFE_NO_PAD.encode(pq_kp.public_key().as_ref()),
+            }
+        })
+        .to_string();
+        let dbsc_pay = serde_json::json!({
+            "jti": dbsc_challenge,
+            "iat": 1012u64,
+        })
+        .to_string();
+        let dbsc_in = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(dbsc_hdr.as_bytes()),
+            URL_SAFE_NO_PAD.encode(dbsc_pay.as_bytes())
+        );
+        let mut dbsc_sig = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+        let dbsc_sig_len = match pq_kp.sign(dbsc_in.as_bytes(), &mut dbsc_sig) {
+            Ok(n) => n,
+            Err(e) => panic!("dbsc sign: {e}"),
+        };
+        dbsc_sig.truncate(dbsc_sig_len);
+        let dbsc_jws = format!("{dbsc_in}.{}", URL_SAFE_NO_PAD.encode(&dbsc_sig));
+
+        let mut h_reg = BTreeMap::new();
+        h_reg.insert("host".to_owned(), "firewall.local".to_owned());
+        h_reg.insert("cookie".to_owned(), cookie_hdr.clone());
+        h_reg.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+        h_reg.insert("x-firewall-csrf".to_owned(), csrf.clone());
+        h_reg.insert(
+            "dpop".to_owned(),
+            make_dpop(
+                "POST",
+                "https://firewall.local/api/v1/auth/dbsc/register",
+                "jti-reg-1",
+                1012,
+                &session_id,
+            ),
+        );
+        let reg_resp = handle_http_request_with_mtls(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/auth/dbsc/register".to_owned(),
+                headers: h_reg,
+                body: serde_json::to_vec(&serde_json::json!({ "proof_jwt": dbsc_jws }))
+                    .unwrap_or_default(),
+            },
+            admin_ip,
+            Some(&client_cert.x5t_s256),
+            1012,
+        );
+        assert_eq!(reg_resp.status, 200);
+
+        // 4. Теперь /api/v1/status с DBSC + DPoP (включая query в htu) + mTLS x5t#S256 -> 200 OK!
+        let dpop_status = make_dpop(
+            "GET",
+            "https://firewall.local/api/v1/status?verbose=1#top",
+            "jti-status-1",
+            1013,
+            &session_id,
+        );
+        let mut h_ok = BTreeMap::new();
+        h_ok.insert("host".to_owned(), "firewall.local".to_owned());
+        h_ok.insert("cookie".to_owned(), cookie_hdr.clone());
+        h_ok.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+        h_ok.insert("dpop".to_owned(), dpop_status.clone());
+        let ok_resp = handle_http_request_with_mtls(
+            &mut st,
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/status".to_owned(),
+                headers: h_ok.clone(),
+                body: Vec::new(),
+            },
+            admin_ip,
+            Some(&client_cert.x5t_s256),
+            1013,
+        );
+        assert_eq!(ok_resp.status, 200);
+        let ok_body = String::from_utf8_lossy(&ok_resp.body);
+        assert!(ok_body.contains("\"session_dbsc_bound\":true"));
+        assert!(ok_body.contains("\"session_dpop_bound\":true"));
+
+        // 5. Replay того же DPoP `jti` обязан отклоняться (401)!
+        let replay_resp = handle_http_request_with_mtls(
+            &mut st,
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/status".to_owned(),
+                headers: h_ok,
+                body: Vec::new(),
+            },
+            admin_ip,
+            Some(&client_cert.x5t_s256),
+            1014,
+        );
+        assert_eq!(replay_resp.status, 401);
+
+        // 6. Несовпадающий htm или просроченный iat -> 401!
+        let mut h_bad_iat = BTreeMap::new();
+        h_bad_iat.insert("host".to_owned(), "firewall.local".to_owned());
+        h_bad_iat.insert("cookie".to_owned(), cookie_hdr);
+        h_bad_iat.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+        h_bad_iat.insert(
+            "dpop".to_owned(),
+            make_dpop(
+                "GET",
+                "https://firewall.local/api/v1/status",
+                "jti-old-1",
+                900, // > 30s skew
+                &session_id,
+            ),
+        );
+        let skew_resp = handle_http_request_with_mtls(
+            &mut st,
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/status".to_owned(),
+                headers: h_bad_iat,
+                body: Vec::new(),
+            },
+            admin_ip,
+            Some(&client_cert.x5t_s256),
+            1015,
+        );
+        assert_eq!(skew_resp.status, 401);
+        Ok(())
     }
 }

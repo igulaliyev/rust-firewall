@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use firewall_config::DnsProxyConfig;
+use firewall_config::{DnsProxyConfig, DnsRecursorEngine};
 use firewall_ti_ingestor::HotDomainFilter;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ use crate::dns_wire::{
     strip_svcb_https_ech_params,
 };
 use crate::l1_cache::{DnsCacheKey, RawDnsL1Cache, SingleflightDns};
+use crate::recursor::SafeRustRecursor;
 use tokio::sync::Semaphore;
 
 /// Политика DNS для конкретного клиента/VLAN/ZTNA-сегмента.
@@ -67,7 +68,8 @@ pub struct DnsProxyOutcome {
 /// Асинхронный колбэк синхронной записи `dns_snoop_ip` (обязан завершиться ДО отправки DNS-ответа клиенту).
 pub type SnoopSink = Arc<dyn Fn(DnsSnoopUpdate) + Send + Sync>;
 
-/// Асинхронный upstream-транспорт (по умолчанию UDP к loopback `Unbound`).
+/// Асинхронный upstream-транспорт (по умолчанию UDP к loopback `Unbound`, а в режиме
+/// `DnsRecursorEngine::HickoryRecursor` — встроенный safe-Rust `SafeRustRecursor`).
 #[derive(Clone)]
 pub struct ProtectiveDnsEngine {
     pub cfg: DnsProxyConfig,
@@ -76,6 +78,8 @@ pub struct ProtectiveDnsEngine {
     pub l1_cache: Arc<RawDnsL1Cache>,
     pub singleflight: Arc<SingleflightDns>,
     pub snoop_sink: Option<SnoopSink>,
+    /// P2: Опциональный встроенный 100% safe-Rust итеративный DNSSEC-рекурсор.
+    pub recursor: Option<Arc<SafeRustRecursor>>,
 }
 
 impl ProtectiveDnsEngine {
@@ -86,6 +90,15 @@ impl ProtectiveDnsEngine {
         domain_filter: Arc<HotDomainFilter>,
         snoop_sink: Option<SnoopSink>,
     ) -> Self {
+        let recursor = if cfg.recursor_engine == DnsRecursorEngine::HickoryRecursor {
+            let mut rcfg = cfg.rust_recursor.clone();
+            if rcfg.root_hints.is_empty() {
+                rcfg.root_hints.push(upstream_unbound);
+            }
+            Some(Arc::new(SafeRustRecursor::new(rcfg)))
+        } else {
+            None
+        };
         Self {
             cfg,
             upstream_unbound,
@@ -93,7 +106,14 @@ impl ProtectiveDnsEngine {
             l1_cache: Arc::new(RawDnsL1Cache::default()),
             singleflight: Arc::new(SingleflightDns::default()),
             snoop_sink,
+            recursor,
         }
+    }
+
+    #[must_use]
+    pub fn with_recursor(mut self, recursor: Arc<SafeRustRecursor>) -> Self {
+        self.recursor = Some(recursor);
+        self
     }
 
     /// Обрабатывает один DNS-запрос:
@@ -150,12 +170,21 @@ impl ProtectiveDnsEngine {
             hit
         } else {
             let upstream_addr = self.upstream_unbound;
+            let recursor_opt = if self.cfg.recursor_engine == DnsRecursorEngine::HickoryRecursor {
+                self.recursor.clone()
+            } else {
+                None
+            };
             let q_owned = query_wire.to_vec();
             let cache_clone = Arc::clone(&self.l1_cache);
             let key_clone = cache_key.clone();
             self.singleflight
                 .do_or_join(cache_key, move || async move {
-                    let resp = query_upstream_udp(upstream_addr, &q_owned).await?;
+                    let resp = if let Some(rec) = recursor_opt {
+                        rec.resolve_iterative(&q_owned, None).await?.0
+                    } else {
+                        query_upstream_udp(upstream_addr, &q_owned).await?
+                    };
                     // Кэшируем ТОЛЬКО успешные ответы (NOERROR / NXDOMAIN), никогда не кэшируя SERVFAIL / REFUSED!
                     if let Some(rh) = parse_dns_header(&resp) {
                         let rcode = rh.flags & 0x000F;

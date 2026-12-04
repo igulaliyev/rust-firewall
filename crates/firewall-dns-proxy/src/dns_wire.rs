@@ -14,16 +14,21 @@ pub const DNS_TYPE_MX: u16 = 15;
 pub const DNS_TYPE_AAAA: u16 = 28;
 pub const DNS_TYPE_SRV: u16 = 33;
 pub const DNS_TYPE_OPT: u16 = 41;
+pub const DNS_TYPE_DS: u16 = 43;
 pub const DNS_TYPE_RRSIG: u16 = 46;
+pub const DNS_TYPE_DNSKEY: u16 = 48;
 pub const DNS_TYPE_SVCB: u16 = 64;
 pub const DNS_TYPE_HTTPS: u16 = 65;
 
 pub const DNS_CLASS_IN: u16 = 1;
 pub const DNS_RCODE_NOERROR: u16 = 0;
+pub const DNS_RCODE_SERVFAIL: u16 = 2;
 pub const DNS_RCODE_NXDOMAIN: u16 = 3;
 
 /// RFC 8914 EDNS0 Option-Code для Extended DNS Error.
 pub const EDNS_OPT_EXTENDED_DNS_ERROR: u16 = 15;
+/// RFC 8914 INFO-CODE 6: DNSSEC Bogus.
+pub const EDE_DNSSEC_BOGUS: u16 = 6;
 /// RFC 8914 INFO-CODE 15: Blocked (политика безопасности / TI).
 pub const EDE_BLOCKED: u16 = 15;
 /// RFC 8914 INFO-CODE 17: Filtered (контент/категорийный фильтр).
@@ -32,10 +37,14 @@ pub const EDE_FILTERED: u16 = 17;
 /// RFC 9460 SvcParamKey для Encrypted Client Hello (`ech`).
 pub const SVCB_PARAM_ECH: u16 = 5;
 
-const DNS_FLAG_QR: u16 = 0x8000;
-const DNS_FLAG_RD: u16 = 0x0100;
-const DNS_FLAG_RA: u16 = 0x0080;
-const DNS_FLAG_AD: u16 = 0x0020;
+pub const DNS_FLAG_QR: u16 = 0x8000;
+pub const DNS_FLAG_AA: u16 = 0x0400;
+pub const DNS_FLAG_TC: u16 = 0x0200;
+pub const DNS_FLAG_RD: u16 = 0x0100;
+pub const DNS_FLAG_RA: u16 = 0x0080;
+pub const DNS_FLAG_AD: u16 = 0x0020;
+pub const DNS_FLAG_CD: u16 = 0x0010;
+pub const EDNS_DO_BIT: u32 = 0x0000_8000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DnsHeader {
@@ -184,12 +193,32 @@ pub fn build_nxdomain_with_ede(
     ede_code: u16,
     extra_text: &str,
 ) -> Option<Vec<u8>> {
+    build_error_response_with_ede(query_pkt, DNS_RCODE_NXDOMAIN, ede_code, extra_text)
+}
+
+/// Строит ответ `SERVFAIL` (`RCODE=2`, `ancount=0`, `AD=0`) с EDNS0 `RFC 8914 EDE`
+/// (например, `EDE 6: DNSSEC Bogus`).
+#[must_use]
+pub fn build_servfail_with_ede(
+    query_pkt: &[u8],
+    ede_code: u16,
+    extra_text: &str,
+) -> Option<Vec<u8>> {
+    build_error_response_with_ede(query_pkt, DNS_RCODE_SERVFAIL, ede_code, extra_text)
+}
+
+fn build_error_response_with_ede(
+    query_pkt: &[u8],
+    rcode: u16,
+    ede_code: u16,
+    extra_text: &str,
+) -> Option<Vec<u8>> {
     let (hdr, q) = parse_dns_query(query_pkt)?;
     let mut out = Vec::with_capacity(q.question_end_offset + 64);
 
-    // Header: QR=1, opcode сохраняем, RD сохраняем, RA=1, AD=0, RCODE=NXDOMAIN (3)
+    // Header: QR=1, opcode сохраняем, RD сохраняем, RA=1, AD=0, RCODE=rcode
     let resp_flags =
-        DNS_FLAG_QR | (hdr.flags & (0x7800 | DNS_FLAG_RD)) | DNS_FLAG_RA | DNS_RCODE_NXDOMAIN;
+        DNS_FLAG_QR | (hdr.flags & (0x7800 | DNS_FLAG_RD)) | DNS_FLAG_RA | (rcode & 0x000F);
     out.extend_from_slice(&hdr.id.to_be_bytes());
     out.extend_from_slice(&resp_flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
@@ -686,4 +715,304 @@ pub fn extract_ips_with_ttl(answers: &[DnsAnswerRecord]) -> Vec<(IpAddr, u32)> {
         }
     }
     ips
+}
+
+/// Полная разобранная ресурсная запись DNS (с декомпрессированным RDATA для итеративного рекурсора и DNSSEC).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedDnsRr {
+    pub name: String,
+    pub rtype: u16,
+    pub rclass: u16,
+    pub ttl: u32,
+    pub rdata: Vec<u8>,
+}
+
+/// Полный разобранный DNS-пакет (Header + Question + Answer + Authority + Additional).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedDnsPacket {
+    pub header: DnsHeader,
+    pub question_raw_name: Option<String>,
+    pub question: Option<DnsQuestion>,
+    pub answers: Vec<ParsedDnsRr>,
+    pub authorities: Vec<ParsedDnsRr>,
+    pub additionals: Vec<ParsedDnsRr>,
+}
+
+/// Разобранная запись `DNSKEY` (RFC 4034 Section 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnskeyRecord {
+    pub flags: u16,
+    pub protocol: u8,
+    pub algorithm: u8,
+    pub public_key: Vec<u8>,
+}
+
+/// Разобранная запись `DS` (RFC 4034 Section 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DsRecord {
+    pub key_tag: u16,
+    pub algorithm: u8,
+    pub digest_type: u8,
+    pub digest: Vec<u8>,
+}
+
+/// Разобранная запись `RRSIG` (RFC 4034 Section 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RrsigRecord {
+    pub type_covered: u16,
+    pub algorithm: u8,
+    pub labels: u8,
+    pub original_ttl: u32,
+    pub sig_expiration: u32,
+    pub sig_inception: u32,
+    pub key_tag: u16,
+    pub signer_name: String,
+    pub signature: Vec<u8>,
+    /// Каноническая шапка RRSIG без подписи (для подписи/верификации RFC 4034 Section 6.2).
+    pub rrsig_rdata_no_sig: Vec<u8>,
+}
+
+/// Декодирует DNS-имя с сохранением точного ASCII-регистра (для проверки `0x20`-эхо).
+#[must_use]
+pub fn decode_dns_name_preserving_case(pkt: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut end_after_first_ptr = None;
+    let mut jumps = 0u8;
+    let mut total_len = 0usize;
+
+    loop {
+        let &len = pkt.get(pos)?;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if (len & 0xC0) == 0xC0 {
+            let &lo = pkt.get(pos + 1)?;
+            if end_after_first_ptr.is_none() {
+                end_after_first_ptr = Some(pos + 2);
+            }
+            let ptr = usize::from(u16::from_be_bytes([len & 0x3F, lo]));
+            if ptr >= pkt.len() || jumps >= 32 {
+                return None;
+            }
+            jumps += 1;
+            pos = ptr;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let llen = usize::from(len);
+        pos += 1;
+        if pos + llen > pkt.len() {
+            return None;
+        }
+        total_len = total_len.saturating_add(llen + 1);
+        if total_len > 255 {
+            return None;
+        }
+        let lbl = std::str::from_utf8(&pkt[pos..pos + llen]).ok()?.to_owned();
+        labels.push(lbl);
+        pos += llen;
+    }
+
+    let next_pos = end_after_first_ptr.unwrap_or(pos);
+    Some((labels.join("."), next_pos))
+}
+
+/// Разбирает все секции DNS-пакета (Answer/Authority/Additional) с декомпрессией доменных имён в RDATA.
+#[must_use]
+pub fn parse_full_dns_packet(pkt: &[u8]) -> Option<ParsedDnsPacket> {
+    let header = parse_dns_header(pkt)?;
+    let mut pos = 12usize;
+    let mut question_raw_name = None;
+    let mut question = None;
+
+    for idx in 0..header.qdcount {
+        let (raw_name, _) = decode_dns_name_preserving_case(pkt, pos)?;
+        let (qname, next) = decode_dns_name(pkt, pos)?;
+        if next + 4 > pkt.len() {
+            return None;
+        }
+        let qtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let qclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+        if idx == 0 {
+            question_raw_name = Some(raw_name);
+            question = Some(DnsQuestion {
+                qname,
+                qtype,
+                qclass,
+                question_end_offset: next + 4,
+            });
+        }
+        pos = next + 4;
+    }
+
+    let parse_sec = |count: u16, p: &mut usize| -> Option<Vec<ParsedDnsRr>> {
+        let mut out = Vec::with_capacity(usize::from(count).min(256));
+        for _ in 0..count {
+            let (name, next) = decode_dns_name(pkt, *p)?;
+            if next + 10 > pkt.len() {
+                return None;
+            }
+            let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+            let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+            let ttl =
+                u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
+            let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
+            let rstart = next + 10;
+            if rstart + rdlen > pkt.len() {
+                return None;
+            }
+            let rdata = decompress_rr_rdata_for_rebuild(pkt, rtype, rstart, rdlen);
+            out.push(ParsedDnsRr {
+                name,
+                rtype,
+                rclass,
+                ttl,
+                rdata,
+            });
+            *p = rstart + rdlen;
+        }
+        Some(out)
+    };
+
+    let answers = parse_sec(header.ancount, &mut pos)?;
+    let authorities = parse_sec(header.nscount, &mut pos)?;
+    let additionals = parse_sec(header.arcount, &mut pos)?;
+
+    Some(ParsedDnsPacket {
+        header,
+        question_raw_name,
+        question,
+        answers,
+        authorities,
+        additionals,
+    })
+}
+
+/// Разбирает RDATA записи `DNSKEY` (type 48).
+#[must_use]
+pub fn parse_dnskey_rdata(rdata: &[u8]) -> Option<DnskeyRecord> {
+    if rdata.len() < 5 {
+        return None;
+    }
+    Some(DnskeyRecord {
+        flags: u16::from_be_bytes([rdata[0], rdata[1]]),
+        protocol: rdata[2],
+        algorithm: rdata[3],
+        public_key: rdata[4..].to_vec(),
+    })
+}
+
+/// Вычисляет 16-битный `Key Tag` записи `DNSKEY` строго по RFC 4034 Appendix B.
+#[must_use]
+pub fn compute_dnskey_key_tag(rdata: &[u8]) -> u16 {
+    let mut ac: u32 = 0;
+    for (idx, &b) in rdata.iter().enumerate() {
+        if (idx & 1) == 0 {
+            ac = ac.wrapping_add(u32::from(b) << 8);
+        } else {
+            ac = ac.wrapping_add(u32::from(b));
+        }
+    }
+    ac = ac.wrapping_add((ac >> 16) & 0xFFFF);
+    (ac & 0xFFFF) as u16
+}
+
+/// Разбирает RDATA записи `DS` (type 43).
+#[must_use]
+pub fn parse_ds_rdata(rdata: &[u8]) -> Option<DsRecord> {
+    if rdata.len() < 5 {
+        return None;
+    }
+    Some(DsRecord {
+        key_tag: u16::from_be_bytes([rdata[0], rdata[1]]),
+        algorithm: rdata[2],
+        digest_type: rdata[3],
+        digest: rdata[4..].to_vec(),
+    })
+}
+
+/// Разбирает RDATA записи `RRSIG` (type 46, RFC 4034 Section 3.1).
+#[must_use]
+pub fn parse_rrsig_rdata(rdata: &[u8]) -> Option<RrsigRecord> {
+    if rdata.len() < 19 {
+        return None;
+    }
+    let type_covered = u16::from_be_bytes([rdata[0], rdata[1]]);
+    let algorithm = rdata[2];
+    let labels = rdata[3];
+    let original_ttl = u32::from_be_bytes([rdata[4], rdata[5], rdata[6], rdata[7]]);
+    let sig_expiration = u32::from_be_bytes([rdata[8], rdata[9], rdata[10], rdata[11]]);
+    let sig_inception = u32::from_be_bytes([rdata[12], rdata[13], rdata[14], rdata[15]]);
+    let key_tag = u16::from_be_bytes([rdata[16], rdata[17]]);
+    let (signer_name, sig_offset) = decode_dns_name(rdata, 18)?;
+    if sig_offset >= rdata.len() {
+        return None;
+    }
+    let mut rrsig_rdata_no_sig = Vec::with_capacity(18 + signer_name.len() + 2);
+    rrsig_rdata_no_sig.extend_from_slice(&rdata[..18]);
+    rrsig_rdata_no_sig.extend_from_slice(&encode_dns_name(&signer_name.to_ascii_lowercase()));
+
+    Some(RrsigRecord {
+        type_covered,
+        algorithm,
+        labels,
+        original_ttl,
+        sig_expiration,
+        sig_inception,
+        key_tag,
+        signer_name,
+        signature: rdata[sig_offset..].to_vec(),
+        rrsig_rdata_no_sig,
+    })
+}
+
+/// Строит итеративный EDNS0 DNS-запрос (`RD=0`, `UDP payload=1232`, опционально `DO=1`)
+/// с точным сохранением `0x20`-регистра имени `qname_cased`.
+#[must_use]
+pub fn build_iterative_edns0_query(
+    txid: u16,
+    qname_cased: &str,
+    qtype: u16,
+    want_dnssec_do: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // RD=0 для итеративного опроса
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1 (EDNS0 OPT)
+
+    out.extend_from_slice(&encode_dns_name(qname_cased));
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+    out.push(0x00);
+    out.extend_from_slice(&DNS_TYPE_OPT.to_be_bytes());
+    out.extend_from_slice(&1232u16.to_be_bytes());
+    let edns_flags = if want_dnssec_do { EDNS_DO_BIT } else { 0 };
+    out.extend_from_slice(&edns_flags.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // RDLEN=0
+    out
+}
+
+/// Выставляет или сбрасывает бит `AD` (Authentic Data) и `RA=1` в DNS-ответе.
+#[must_use]
+pub fn set_dns_ad_flag(raw_resp: &[u8], ad_verified: bool) -> Vec<u8> {
+    let mut out = raw_resp.to_vec();
+    if out.len() >= 4 {
+        let mut flags = u16::from_be_bytes([out[2], out[3]]);
+        flags |= DNS_FLAG_RA;
+        if ad_verified {
+            flags |= DNS_FLAG_AD;
+        } else {
+            flags &= !DNS_FLAG_AD;
+        }
+        out[2..4].copy_from_slice(&flags.to_be_bytes());
+    }
+    out
 }
