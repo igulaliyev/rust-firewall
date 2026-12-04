@@ -30,12 +30,28 @@ pub struct WgPeerNetlinkSpec {
 }
 
 /// Описание устройства для `WG_CMD_SET_DEVICE` (приватный ключ в `Zeroizing`).
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WgDeviceNetlinkSpec {
     pub ifname: String,
     pub private_key: Option<Zeroizing<[u8; 32]>>,
     pub listen_port: u16,
     pub fwmark: u32,
     pub peers: Vec<WgPeerNetlinkSpec>,
+}
+
+impl std::fmt::Debug for WgDeviceNetlinkSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgDeviceNetlinkSpec")
+            .field("ifname", &self.ifname)
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("listen_port", &self.listen_port)
+            .field("fwmark", &self.fwmark)
+            .field("peers_count", &self.peers.len())
+            .finish()
+    }
 }
 
 /// Симметричный 40-байтный ключ Toeplitz RSS (обеспечивает попадание обоих направлений 5-tuple в одну очередь NIC).

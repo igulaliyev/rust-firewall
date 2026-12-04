@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod ipc;
+pub mod p1_ops;
 pub mod sysctl;
 pub mod trace_watchdog;
 
@@ -10,6 +11,10 @@ pub use ipc::{
     BrokerConfig, FLUSH_CONNTRACK_COOLDOWN_SECS, IPC_IO_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNS,
     MAX_IPC_FRAME_BYTES, PrivilegedRequest, PrivilegedResponse, process_request,
     resolve_allowed_uids, run_broker_server, verify_peer_uid,
+};
+pub use p1_ops::{
+    HaPromoteFilterReport, MAX_SCM_RIGHTS_FDS, SanitizedHaPromoteItem,
+    filter_and_sanitize_ha_promote_entries, recv_scm_rights_fds, send_scm_rights_fds,
 };
 pub use sysctl::{
     SysctlDrift, SysctlPlan, apply_sysctl_plan, detect_sysctl_drift, plan_boot_lockdown,
@@ -166,6 +171,118 @@ mod tests {
         wd.disable().await?;
 
         let _ = fs::remove_file(&sock_path);
+        Ok(())
+    }
+
+    #[test]
+    fn scm_rights_fd_handoff_and_ha_promote_sanitization_work() -> Result<(), PrivilegedError> {
+        use std::io::{Read as _, Write as _};
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::os::fd::AsFd as _;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        use firewall_netlink::ConntrackEntrySummary;
+        use firewall_netlink::uapi::{
+            AF_INET, MARK_IPS_BYPASS, MARK_IPS_DEEP_DPI_REQ, META_IPS_VERDICT_PENDING,
+            TCP_CONNTRACK_ESTABLISHED,
+        };
+        use ipnet::IpNet;
+        use policy_ir::CtRuleLabel;
+
+        // 1. Safe SCM_RIGHTS: передаём pipe/socket FD через UnixStream pair без единого unsafe!
+        let (tx, rx) = StdUnixStream::pair()?;
+        let (mut payload_w, payload_r) = StdUnixStream::pair()?;
+        payload_w.write_all(b"nfq-ok")?;
+        send_scm_rights_fds(&tx, b"Q100", &[payload_r.as_fd()])?;
+
+        let (tag, mut fds) = recv_scm_rights_fds(&rx, 64)?;
+        assert_eq!(tag, b"Q100");
+        assert_eq!(fds.len(), 1);
+        let mut received_sock = StdUnixStream::from(fds.remove(0));
+        let mut got = [0u8; 6];
+        received_sock.read_exact(&mut got)?;
+        assert_eq!(&got, b"nfq-ok");
+
+        // 2. HA Promote санитарный фильтр:
+        let revoked_lbl = CtRuleLabel::new(42, 7);
+        let revoked_cidr: IpNet = "198.51.100.50/32"
+            .parse()
+            .unwrap_or_else(|e| panic!("bad ipnet: {e}"));
+        let quarantine_cidr: IpNet = "10.10.0.99/32"
+            .parse()
+            .unwrap_or_else(|e| panic!("bad ipnet: {e}"));
+
+        let mk =
+            |src: Ipv4Addr, proto: u8, tcp_st: Option<u8>, mark: u32, lbl: Option<[u8; 16]>| {
+                ConntrackEntrySummary {
+                    family: AF_INET,
+                    ct_id: Some(1),
+                    labels: lbl,
+                    mark: Some(mark),
+                    status: None,
+                    timeout_secs: Some(120),
+                    l4_proto: Some(proto),
+                    src_ip: Some(IpAddr::V4(src)),
+                    dst_ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+                    src_port: Some(40000),
+                    dst_port: Some(443),
+                    tcp_state: tcp_st,
+                    tuple_orig_raw: vec![1, 2, 3, 4],
+                    tuple_reply_raw: vec![5, 6, 7, 8],
+                    zone_raw: None,
+                }
+            };
+
+        let entries = vec![
+            // Отозван по label
+            mk(
+                Ipv4Addr::new(10, 10, 0, 10),
+                6,
+                Some(TCP_CONNTRACK_ESTABLISHED),
+                0,
+                Some(revoked_lbl.to_be_bytes()),
+            ),
+            // Отозван по CIDR
+            mk(
+                Ipv4Addr::new(198, 51, 100, 50),
+                6,
+                Some(TCP_CONNTRACK_ESTABLISHED),
+                0,
+                None,
+            ),
+            // В карантине @posture_quarantine
+            mk(
+                Ipv4Addr::new(10, 10, 0, 99),
+                6,
+                Some(TCP_CONNTRACK_ESTABLISHED),
+                0,
+                None,
+            ),
+            // Легитимный TCP ESTABLISHED с DEEP_DPI_REQ | BYPASS | SENTINEL -> BYPASS обязан сняться!
+            mk(
+                Ipv4Addr::new(10, 10, 0, 20),
+                6,
+                Some(TCP_CONNTRACK_ESTABLISHED),
+                MARK_IPS_DEEP_DPI_REQ | MARK_IPS_BYPASS | META_IPS_VERDICT_PENDING,
+                None,
+            ),
+            // Легитимный TCP SYN_SENT (state=1) -> BE_LIBERAL НЕ должен выставляться!
+            mk(Ipv4Addr::new(10, 10, 0, 21), 6, Some(1), 0x01, None),
+        ];
+
+        let rep = filter_and_sanitize_ha_promote_entries(
+            &entries,
+            &[revoked_cidr],
+            &[quarantine_cidr],
+            &[revoked_lbl],
+        );
+        assert_eq!(rep.dropped_revoked, 2);
+        assert_eq!(rep.dropped_quarantined, 1);
+        assert_eq!(rep.cleared_bypass_for_dpi, 1);
+        assert_eq!(rep.accepted.len(), 2);
+        assert_eq!(rep.accepted[0].sanitized_mark, MARK_IPS_DEEP_DPI_REQ);
+        assert!(rep.accepted[0].set_tcp_be_liberal);
+        assert!(!rep.accepted[1].set_tcp_be_liberal);
         Ok(())
     }
 }

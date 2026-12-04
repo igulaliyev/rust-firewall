@@ -787,8 +787,20 @@ pub struct IpsConfig {
     pub block_smb_over_quic_wan: bool,
     #[serde(default)]
     pub suricata_fileinfo_sha256_inline: bool,
+    #[serde(default = "default_never_bypass_ports")]
+    pub never_bypass_ports: Vec<u16>,
+    #[serde(default = "default_never_bypass_alpn")]
+    pub never_bypass_alpn: Vec<String>,
     #[serde(default)]
     pub profiles: Vec<IpsProfileConfig>,
+}
+
+fn default_never_bypass_ports() -> Vec<u16> {
+    vec![389, 636, 445, 135, 88, 3268, 3269, 3389, 5985, 5986]
+}
+
+fn default_never_bypass_alpn() -> Vec<String> {
+    vec!["smb".to_owned(), "ldap".to_owned(), "msrpc".to_owned()]
 }
 
 const fn default_l7_queues() -> (u16, u16) {
@@ -814,6 +826,8 @@ impl Default for IpsConfig {
             min_transit_ttl: default_min_ttl(),
             block_smb_over_quic_wan: true,
             suricata_fileinfo_sha256_inline: false,
+            never_bypass_ports: default_never_bypass_ports(),
+            never_bypass_alpn: default_never_bypass_alpn(),
             profiles: Vec::new(),
         }
     }

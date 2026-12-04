@@ -2,15 +2,18 @@
 //! ограниченным размером кадров (`<= 8 МиБ`), таймаутом I/O (`15 с`), лимитом подключений (`32`)
 //! и строгой сериализацией всех Netlink / sysctl транзакций.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use firewall_netlink::{
-    CtNetlinkClient, NftCompileEnv, NftNetlinkClient, NftraceFilter, RtNetlinkClient,
-    build_bootstrap_lockdown_table, compile_arp_table, compile_policy_to_nft,
+    ConntrackEntrySummary, CtNetlinkClient, NftCompileEnv, NftNetlinkClient, NftraceFilter,
+    RtNetlinkClient, WgDeviceNetlinkSpec, build_bootstrap_lockdown_table, compile_arp_table,
+    compile_policy_to_nft,
 };
 use firewall_telemetry::sd_notify;
+use ipnet::IpNet;
 use policy_ir::{CtRuleLabel, PolicyIr};
 use rustix::net::sockopt::socket_peercred;
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::error::PrivilegedError;
+use crate::p1_ops::{
+    exec_apply_tc_and_rpdb, exec_configure_wireguard, exec_flush_conntrack_by_cidrs,
+    exec_flush_conntrack_by_mark, exec_open_nfqueue_sockets, exec_promote_ha_node,
+};
 use crate::sysctl::{
     apply_sysctl_plan, plan_boot_lockdown, plan_policy_sysctls, read_total_ram_mb,
 };
@@ -68,6 +75,45 @@ pub enum PrivilegedRequest {
     CryptoShred {
         #[serde(default)]
         luks2_header_path: Option<String>,
+    },
+    /// P1: Открывает `NFQUEUE` сокеты и передаёт `OwnedFd` непривилегированному `firewall-l7-guard` по `SCM_RIGHTS`.
+    OpenNfqueueSockets {
+        queue_ids: Vec<u16>,
+        copy_range: u32,
+        queue_maxlen: u32,
+        handoff_socket: String,
+    },
+    /// P1: Конфигурирует ядерный `WireGuard` через `NETLINK_GENERIC` (`WG_CMD_SET_DEVICE`).
+    ConfigureWireguardDevice {
+        spec: Box<WgDeviceNetlinkSpec>,
+    },
+    /// P1: Применяет 7-уровневую `RPDB` и граф `TC` (`clsact`/`cake`/`htb`/`mirred`).
+    ApplyTcAndRpdb {
+        ir: Box<PolicyIr>,
+        iface_indices: BTreeMap<String, i32>,
+    },
+    /// P1: Сброс `conntrack` по маске `CTA_MARK` (`Multi-WAN` down/recover).
+    FlushConntrackByMark {
+        mask: u32,
+        expected: u32,
+        #[serde(default)]
+        only_l4_proto: Option<u8>,
+    },
+    /// P1: Сброс `conntrack` по списку CIDR (`EDL` / `@posture_quarantine`).
+    FlushConntrackByCidrs {
+        cidrs: Vec<IpNet>,
+    },
+    /// P1: Промоут узла HA (`Standby -> Active`) с санитарной фильтрацией conntrack и `IFA_F_NODAD` VIP.
+    PromoteHaNode {
+        entries: Vec<ConntrackEntrySummary>,
+        #[serde(default)]
+        revoked_cidrs: Vec<IpNet>,
+        #[serde(default)]
+        quarantine_cidrs: Vec<IpNet>,
+        #[serde(default)]
+        revoked_labels: Vec<CtRuleLabel>,
+        #[serde(default)]
+        floating_vips: Vec<(String, IpNet)>,
     },
 }
 
@@ -261,7 +307,9 @@ async fn handle_client(
             continue;
         }
         let resp = match serde_json::from_str::<PrivilegedRequest>(trimmed) {
-            Ok(req) => process_request(req, &dp_state, &watchdog, &proc_sys_root).await,
+            Ok(req) => {
+                process_request(req, &dp_state, &watchdog, &proc_sys_root, allowed_uids).await
+            }
             Err(e) => PrivilegedResponse::Error {
                 message: format!("ошибка разбора RPC JSON: {e}"),
             },
@@ -299,6 +347,7 @@ pub async fn process_request(
     dp_state: &Arc<Mutex<SharedDataplaneState>>,
     watchdog: &Arc<Mutex<TraceWatchdog>>,
     proc_sys_root: &Path,
+    allowed_uids: &[u32],
 ) -> PrivilegedResponse {
     match req {
         PrivilegedRequest::Ping => {
@@ -601,6 +650,194 @@ pub async fn process_request(
                     nftrace_active: st.nftrace_active,
                     has_active_policy: st.last_ir.is_some(),
                 }
+            }
+        }
+        PrivilegedRequest::OpenNfqueueSockets {
+            queue_ids,
+            copy_range,
+            queue_maxlen,
+            handoff_socket,
+        } => {
+            let st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let allowed = allowed_uids.to_vec();
+            let res = tokio::task::spawn_blocking(move || -> Result<usize, PrivilegedError> {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                exec_open_nfqueue_sockets(
+                    &queue_ids,
+                    copy_range,
+                    queue_maxlen,
+                    &handoff_socket,
+                    &allowed,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(count)) => PrivilegedResponse::Ok {
+                    detail: format!("handed off {count} NFQUEUE sockets via SCM_RIGHTS"),
+                    ct_deleted: 0,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::ConfigureWireguardDevice { spec } => {
+            let st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let res = tokio::task::spawn_blocking(move || -> Result<(), PrivilegedError> {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                exec_configure_wireguard(&spec)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => PrivilegedResponse::Ok {
+                    detail: "wireguard device configured via NETLINK_GENERIC".to_owned(),
+                    ct_deleted: 0,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::ApplyTcAndRpdb { ir, iface_indices } => {
+            let st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let res =
+                tokio::task::spawn_blocking(move || -> Result<(usize, usize), PrivilegedError> {
+                    let _guard = nl_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    exec_apply_tc_and_rpdb(&ir, &iface_indices)
+                })
+                .await;
+            match res {
+                Ok(Ok((rpdb_n, tc_n))) => PrivilegedResponse::Ok {
+                    detail: format!("applied {rpdb_n} RPDB rules and {tc_n} TC filters"),
+                    ct_deleted: 0,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::FlushConntrackByMark {
+            mask,
+            expected,
+            only_l4_proto,
+        } => {
+            let st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let res = tokio::task::spawn_blocking(move || -> Result<usize, PrivilegedError> {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                exec_flush_conntrack_by_mark(mask, expected, only_l4_proto)
+            })
+            .await;
+            match res {
+                Ok(Ok(deleted)) => PrivilegedResponse::Ok {
+                    detail: "conntrack flushed by mark mask".to_owned(),
+                    ct_deleted: deleted,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::FlushConntrackByCidrs { cidrs } => {
+            let st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let res = tokio::task::spawn_blocking(move || -> Result<usize, PrivilegedError> {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                exec_flush_conntrack_by_cidrs(&cidrs)
+            })
+            .await;
+            match res {
+                Ok(Ok(deleted)) => PrivilegedResponse::Ok {
+                    detail: "conntrack flushed by CIDR list".to_owned(),
+                    ct_deleted: deleted,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::PromoteHaNode {
+            entries,
+            revoked_cidrs,
+            quarantine_cidrs,
+            revoked_labels,
+            floating_vips,
+        } => {
+            let st = dp_state.lock().await;
+            let nl_lock = Arc::clone(&st.netlink_lock);
+            let res = tokio::task::spawn_blocking(move || {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                exec_promote_ha_node(
+                    &entries,
+                    &revoked_cidrs,
+                    &quarantine_cidrs,
+                    &revoked_labels,
+                    &floating_vips,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok((injected, rep))) => PrivilegedResponse::Ok {
+                    detail: format!(
+                        "HA promoted: injected={injected} dropped_revoked={} dropped_quarantined={} cleared_bypass={}",
+                        rep.dropped_revoked, rep.dropped_quarantined, rep.cleared_bypass_for_dpi
+                    ),
+                    ct_deleted: rep.dropped_revoked + rep.dropped_quarantined,
+                    boot_lockdown: st.boot_lockdown_active,
+                    nftrace_active: st.nftrace_active,
+                    has_active_policy: st.last_ir.is_some(),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error {
+                    message: e.to_string(),
+                },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
             }
         }
     }

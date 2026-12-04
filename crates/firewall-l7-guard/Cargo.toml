@@ -12,6 +12,7 @@ aws-lc-rs.workspace = true
 firewall-config.workspace = true
 firewall-netlink.workspace = true
 firewall-ti-ingestor.workspace = true
+hex.workspace = true
 packet-core.workspace = true
 rustix.workspace = true
 serde.workspace = true

@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod ipc_server;
+pub mod multi_draft;
 pub mod saga;
 pub mod sshd_gen;
 pub mod time_floor;
@@ -11,6 +12,10 @@ pub use ipc_server::{
     AgentDaemonState, AgentRequest, AgentResponse, AgentServerConfig, AgentSnapshot,
     BootAuditKeyDto, SimPacketSpec, VerifiedClientCertDto, run_agent_server, send_agent_rpc_async,
     send_agent_rpc_blocking,
+};
+pub use multi_draft::{
+    ASYNC_FOUR_EYES_TTL_SECS, AsyncFourEyesProposal, DraftError, DraftSummary, MAX_NAMED_DRAFTS,
+    MultiDraftStore, NamedDraft, SemanticDiffReport, compute_draft_action_hash,
 };
 pub use saga::{
     CommitOutcome, DataplaneExecutor, DirectNetlinkExecutor, PendingCommitState,
@@ -406,6 +411,152 @@ mod tests {
                 .is_err()
         );
         assert!(orch.pending.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_draft_staging_etag_409_canary_and_async_24h_four_eyes() -> Result<(), AgentError> {
+        let dir = tempfile::tempdir()?;
+        let signer = HybridKeyPair::generate()?;
+        let mut hsm = InMemoryHsm::new();
+        let mut exec = MockExecutor::new();
+        let mut orch = PolicyOrchestrator::new(dir.path(), SystemSlot::SlotA);
+
+        // 1. Активная ревизия 1
+        let cfg1 = base_cfg(8443, true, false);
+        orch.stage_commit_confirm(&cfg1, Some(0), None, 120, &[], &signer, &mut exec)?;
+        assert_eq!(orch.confirm_pending(&signer, &mut hsm, &mut exec, true)?, 1);
+
+        // 2. Создаём именованный черновик с неверным base_rev_id -> 409 Conflict!
+        let cfg2 = base_cfg(8443, true, true);
+        let stale = orch.drafts.upsert_draft(
+            "d-wan",
+            "Add DNS rule",
+            "netops1",
+            0,
+            None,
+            cfg2.clone(),
+            1,
+            10_000,
+        );
+        assert!(matches!(
+            stale,
+            Err(DraftError::ConflictBaseRevisionAdvanced {
+                draft_base_rev: 0,
+                current_active_rev: 1
+            })
+        ));
+
+        // 3. Создаём валидный черновик на base_rev_id = 1, проверяем If-Match ETag
+        let sum1 = orch
+            .drafts
+            .upsert_draft(
+                "d-wan",
+                "Add DNS rule",
+                "netops1",
+                1,
+                None,
+                cfg2.clone(),
+                1,
+                10_000,
+            )
+            .unwrap_or_else(|e| panic!("upsert draft failed: {e}"));
+        assert!(matches!(
+            orch.drafts.upsert_draft(
+                "d-wan",
+                "Add DNS rule v2",
+                "netops1",
+                1,
+                Some("\"wrong-etag\""),
+                cfg2.clone(),
+                1,
+                10_001,
+            ),
+            Err(DraftError::PreconditionFailedEtag { .. })
+        ));
+        let _sum2 = orch
+            .drafts
+            .upsert_draft(
+                "d-wan",
+                "Add DNS rule v2",
+                "netops1",
+                1,
+                Some(&sum1.etag),
+                cfg2,
+                1,
+                10_002,
+            )
+            .unwrap_or_else(|e| panic!("upsert with valid etag failed: {e}"));
+
+        // 4. Semantic Diff + Canary
+        let diff = orch
+            .drafts
+            .semantic_diff_and_canary("d-wan", orch.active_config.as_ref(), 1)
+            .unwrap_or_else(|e| panic!("diff failed: {e}"));
+        assert!(diff.canary_ok);
+        assert_eq!(diff.added_rules, vec!["lan-dns".to_owned()]);
+
+        // 5. Async Four-Eyes Propose (заморозка на 24ч БЕЗ запуска commit-confirm!)
+        let prop = orch
+            .drafts
+            .propose_async_four_eyes("d-wan", "netops1", 120, 1, 10_010)
+            .unwrap_or_else(|e| panic!("propose failed: {e}"));
+        assert!(orch.pending.is_none());
+        assert_eq!(prop.expires_at_unix, 10_010 + ASYNC_FOUR_EYES_TTL_SECS);
+
+        // Самоутверждение sub_2 == sub_1 запрещено!
+        assert!(matches!(
+            orch.drafts.approve_async_four_eyes(
+                &prop.proposal_id,
+                "netops1",
+                &prop.action_hash_hex,
+                1,
+                10_020
+            ),
+            Err(DraftError::SelfApprovalForbidden)
+        ));
+
+        // Утверждение независимым администратором sub_2 != sub_1 через 12 часов (внутри 24ч окна)
+        let (approved, approved_cfg) = orch
+            .drafts
+            .approve_async_four_eyes(
+                &prop.proposal_id,
+                "secops2",
+                &prop.action_hash_hex,
+                1,
+                10_010 + 12 * 3600,
+            )
+            .unwrap_or_else(|e| panic!("approve failed: {e}"));
+        assert_eq!(approved.approved_by.as_deref(), Some("secops2"));
+
+        // Применение -> подтверждение rev 2 автоматически аннулирует конкурирующие замороженные заявки на base_rev 1!
+        let cfg3 = base_cfg(8443, false, true);
+        let _ = orch
+            .drafts
+            .upsert_draft("d-other", "Other", "netops1", 1, None, cfg3, 1, 10_050)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let other_prop = orch
+            .drafts
+            .propose_async_four_eyes("d-other", "netops1", 120, 1, 10_060)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        orch.stage_commit_confirm(&approved_cfg, Some(1), None, 120, &[], &signer, &mut exec)?;
+        assert_eq!(
+            orch.confirm_pending(&signer, &mut hsm, &mut exec, false)?,
+            2
+        );
+
+        // Заявка other_prop на устаревшей base_rev_id=1 автоматически аннулирована!
+        assert!(matches!(
+            orch.drafts.approve_async_four_eyes(
+                &other_prop.proposal_id,
+                "secops2",
+                &other_prop.action_hash_hex,
+                2,
+                10_100
+            ),
+            Err(DraftError::ProposalInvalidated(_))
+        ));
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 //! Anti-SSRF, непривилегированные пробы `ping`/`tcping`, санитизированный `support-bundle` и `self-check`).
 
 pub mod anti_ssrf;
+pub mod filter_ast;
 pub mod pcapng_ring;
 pub mod probe;
 pub mod redactor;
@@ -9,9 +10,11 @@ pub mod self_check;
 pub mod support_bundle;
 
 pub use anti_ssrf::{SsrfPolicy, resolve_and_pin_target, validate_probe_ip};
+pub use filter_ast::{DiagnosticEventMeta, FilterAst, MAX_FILTER_AST_DEPTH, MAX_FILTER_AST_NODES};
 pub use pcapng_ring::{
-    CapturedHeaderPacket, HeadersOnlyPcapRing, MAX_PCAP_PACKETS, MAX_PCAP_RING_BYTES,
-    MAX_PCAP_TTL_SECS,
+    CaptureBannerStatus, CapturedHeaderPacket, FULL_PAYLOAD_FRAME_CAP, FullPayloadCaptureGrant,
+    HeadersOnlyPcapRing, MAX_FULL_PAYLOAD_PCAP_BYTES, MAX_FULL_PAYLOAD_TTL_SECS, MAX_PCAP_PACKETS,
+    MAX_PCAP_RING_BYTES, MAX_PCAP_TTL_SECS, PcapCaptureMode,
 };
 pub use probe::{ProbeResult, icmp_ping_unprivileged, tcping_pinned};
 pub use redactor::{
@@ -243,5 +246,103 @@ after-ok
             assert!(!f.content.contains("SHOULD_VANISH"));
             assert!(!f.content.contains("topsecret"));
         }
+    }
+
+    #[test]
+    fn diag04_full_payload_requires_fido2_and_reason_auto_expires_and_filter_ast_evaluates() {
+        let mut ring = HeadersOnlyPcapRing::new(4096, 60);
+        // Без Step-Up FIDO2 или без incident_reason активация FullPayload отклоняется!
+        assert!(
+            ring.enable_full_payload_capture(
+                FullPayloadCaptureGrant {
+                    incident_reason: "INC-42".to_owned(),
+                    fido2_step_up_verified: false,
+                    authorized_by: "admin".to_owned(),
+                    ttl_secs: 60,
+                    max_bytes: 1024 * 1024,
+                },
+                1000,
+            )
+            .is_err()
+        );
+        assert!(
+            ring.enable_full_payload_capture(
+                FullPayloadCaptureGrant {
+                    incident_reason: "   ".to_owned(),
+                    fido2_step_up_verified: true,
+                    authorized_by: "admin".to_owned(),
+                    ttl_secs: 60,
+                    max_bytes: 1024 * 1024,
+                },
+                1000,
+            )
+            .is_err()
+        );
+
+        let banner = match ring.enable_full_payload_capture(
+            FullPayloadCaptureGrant {
+                incident_reason: "INC-2026-042 TLS anomaly".to_owned(),
+                fido2_step_up_verified: true,
+                authorized_by: "secops".to_owned(),
+                ttl_secs: 60,
+                max_bytes: 2 * 1024 * 1024,
+            },
+            1000,
+        ) {
+            Ok(b) => b,
+            Err(e) => panic!("full payload grant failed: {e}"),
+        };
+        assert!(banner.full_payload_active);
+        assert_eq!(banner.mode, PcapCaptureMode::FullPayload);
+
+        // Кадр с L7-полезной нагрузкой сохраняется целиком в FullPayload
+        let l7 = b"FULL_PAYLOAD_MARKER";
+        let mut frame = vec![0xaa; 12];
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        let total = u16::try_from(20 + 8 + l7.len()).unwrap_or(28);
+        let mut ip = [
+            0x45, 0, 0, 0, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 1, 1, 1, 1,
+        ];
+        ip[2..4].copy_from_slice(&total.to_be_bytes());
+        frame.extend_from_slice(&ip);
+        frame.extend_from_slice(&[0x12, 0x34, 0x00, 0x35, 0x00, 0x1B, 0x00, 0x00]);
+        frame.extend_from_slice(l7);
+        let kept = match ring.push_frame(&frame, 1010) {
+            Ok(n) => n,
+            Err(e) => panic!("push full payload: {e}"),
+        };
+        assert_eq!(kept, frame.len());
+
+        // По истечении TTL FullPayload автоматически отключается и очищает буфер!
+        let after = ring.banner_status(1065);
+        assert!(!after.full_payload_active);
+        assert_eq!(after.mode, PcapCaptureMode::HeadersOnly);
+        assert_eq!(after.packet_count, 0);
+
+        // FilterAst: без regex и без BPF
+        let ast = FilterAst::And {
+            items: vec![
+                FilterAst::SrcCidr {
+                    cidr: "10.0.0.0/8".parse().unwrap_or_else(|e| panic!("{e}")),
+                },
+                FilterAst::DstPort { min: 443, max: 443 },
+                FilterAst::SniSuffix {
+                    suffix: "example.com".to_owned(),
+                },
+            ],
+        };
+        assert!(ast.validate().is_ok());
+        assert!(ast.matches(&DiagnosticEventMeta {
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
+            dst_port: Some(443),
+            sni: Some("api.example.com".to_owned()),
+            ..Default::default()
+        }));
+        assert!(!ast.matches(&DiagnosticEventMeta {
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+            dst_port: Some(443),
+            sni: Some("api.example.com".to_owned()),
+            ..Default::default()
+        }));
     }
 }

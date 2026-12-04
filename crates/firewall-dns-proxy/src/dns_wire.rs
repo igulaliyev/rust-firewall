@@ -1,0 +1,607 @@
+//! 100% Pure-Rust, fuzz-безопасный кодек DNS (RFC 1035), EDNS0 (RFC 6891),
+//! Extended DNS Errors (RFC 8914: `EDE 15 Blocked`, `EDE 17 Filtered`) и
+//! удаление параметра `ech` (`SvcParamKey = 5`) из записей `SVCB` (64) / `HTTPS` (65)
+//! с обязательным сбросом флага `AD = 0` и удалением `RRSIG` (46).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+pub const DNS_TYPE_A: u16 = 1;
+pub const DNS_TYPE_CNAME: u16 = 5;
+pub const DNS_TYPE_AAAA: u16 = 28;
+pub const DNS_TYPE_OPT: u16 = 41;
+pub const DNS_TYPE_RRSIG: u16 = 46;
+pub const DNS_TYPE_SVCB: u16 = 64;
+pub const DNS_TYPE_HTTPS: u16 = 65;
+
+pub const DNS_CLASS_IN: u16 = 1;
+pub const DNS_RCODE_NOERROR: u16 = 0;
+pub const DNS_RCODE_NXDOMAIN: u16 = 3;
+
+/// RFC 8914 EDNS0 Option-Code для Extended DNS Error.
+pub const EDNS_OPT_EXTENDED_DNS_ERROR: u16 = 15;
+/// RFC 8914 INFO-CODE 15: Blocked (политика безопасности / TI).
+pub const EDE_BLOCKED: u16 = 15;
+/// RFC 8914 INFO-CODE 17: Filtered (контент/категорийный фильтр).
+pub const EDE_FILTERED: u16 = 17;
+
+/// RFC 9460 SvcParamKey для Encrypted Client Hello (`ech`).
+pub const SVCB_PARAM_ECH: u16 = 5;
+
+const DNS_FLAG_QR: u16 = 0x8000;
+const DNS_FLAG_RD: u16 = 0x0100;
+const DNS_FLAG_RA: u16 = 0x0080;
+const DNS_FLAG_AD: u16 = 0x0020;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsHeader {
+    pub id: u16,
+    pub flags: u16,
+    pub qdcount: u16,
+    pub ancount: u16,
+    pub nscount: u16,
+    pub arcount: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsQuestion {
+    pub qname: String,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub question_end_offset: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DnsAnswerData {
+    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+    Cname(String),
+    Other(u16),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsAnswerRecord {
+    pub name: String,
+    pub rtype: u16,
+    pub ttl: u32,
+    pub data: DnsAnswerData,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedEdeOption {
+    pub info_code: u16,
+    pub extra_text: String,
+}
+
+/// Разбирает 12-байтный заголовок DNS.
+#[must_use]
+pub fn parse_dns_header(pkt: &[u8]) -> Option<DnsHeader> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    Some(DnsHeader {
+        id: u16::from_be_bytes([pkt[0], pkt[1]]),
+        flags: u16::from_be_bytes([pkt[2], pkt[3]]),
+        qdcount: u16::from_be_bytes([pkt[4], pkt[5]]),
+        ancount: u16::from_be_bytes([pkt[6], pkt[7]]),
+        nscount: u16::from_be_bytes([pkt[8], pkt[9]]),
+        arcount: u16::from_be_bytes([pkt[10], pkt[11]]),
+    })
+}
+
+/// Разбирает первый вопрос DNS-запроса (с защитой от зацикленных указателей сжатия).
+#[must_use]
+pub fn parse_dns_query(pkt: &[u8]) -> Option<(DnsHeader, DnsQuestion)> {
+    let hdr = parse_dns_header(pkt)?;
+    if hdr.qdcount == 0 {
+        return None;
+    }
+    let (qname, next) = decode_dns_name(pkt, 12)?;
+    if next + 4 > pkt.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+    let qclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+    Some((
+        hdr,
+        DnsQuestion {
+            qname,
+            qtype,
+            qclass,
+            question_end_offset: next + 4,
+        },
+    ))
+}
+
+/// Извлекает записи из секции Answer (A, AAAA, CNAME) для анти-клоакинга (`rpz-ip`) и `dns_snoop_ip`.
+#[must_use]
+pub fn extract_response_answers(pkt: &[u8]) -> Vec<DnsAnswerRecord> {
+    let mut out = Vec::new();
+    let Some(hdr) = parse_dns_header(pkt) else {
+        return out;
+    };
+    let mut pos = 12usize;
+    for _ in 0..hdr.qdcount {
+        let Some((_, next)) = decode_dns_name(pkt, pos) else {
+            return out;
+        };
+        if next + 4 > pkt.len() {
+            return out;
+        }
+        pos = next + 4;
+    }
+
+    for _ in 0..hdr.ancount {
+        let Some((name, next)) = decode_dns_name(pkt, pos) else {
+            break;
+        };
+        if next + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let ttl = u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
+        let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
+        let rdata_start = next + 10;
+        if rdata_start + rdlen > pkt.len() {
+            break;
+        }
+        let rdata = &pkt[rdata_start..rdata_start + rdlen];
+        let data = match rtype {
+            DNS_TYPE_A if rdlen == 4 => {
+                DnsAnswerData::A(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]))
+            }
+            DNS_TYPE_AAAA if rdlen == 16 => {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(rdata);
+                DnsAnswerData::Aaaa(Ipv6Addr::from(arr))
+            }
+            DNS_TYPE_CNAME => decode_dns_name(pkt, rdata_start)
+                .map_or(DnsAnswerData::Other(rtype), |(cname, _)| {
+                    DnsAnswerData::Cname(cname)
+                }),
+            _ => DnsAnswerData::Other(rtype),
+        };
+        out.push(DnsAnswerRecord {
+            name,
+            rtype,
+            ttl,
+            data,
+        });
+        pos = rdata_start + rdlen;
+    }
+    out
+}
+
+/// Строит чистый ответ `NXDOMAIN` (`RCODE=3`, `ancount=0`, БЕЗ Sinkhole IP!) с EDNS0 `RFC 8914 EDE`
+/// (`EDE 15: Blocked` или `EDE 17: Filtered` + текст причины `feed_id/rule_id`).
+#[must_use]
+pub fn build_nxdomain_with_ede(
+    query_pkt: &[u8],
+    ede_code: u16,
+    extra_text: &str,
+) -> Option<Vec<u8>> {
+    let (hdr, q) = parse_dns_query(query_pkt)?;
+    let mut out = Vec::with_capacity(q.question_end_offset + 64);
+
+    // Header: QR=1, opcode сохраняем, RD сохраняем, RA=1, AD=0, RCODE=NXDOMAIN (3)
+    let resp_flags =
+        DNS_FLAG_QR | (hdr.flags & (0x7800 | DNS_FLAG_RD)) | DNS_FLAG_RA | DNS_RCODE_NXDOMAIN;
+    out.extend_from_slice(&hdr.id.to_be_bytes());
+    out.extend_from_slice(&resp_flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0 (НИКОГДА Sinkhole IP!)
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    out.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1 (EDNS0 OPT + EDE)
+
+    // Question (копируем исходный вопрос)
+    out.extend_from_slice(&query_pkt[12..q.question_end_offset]);
+
+    // Additional: EDNS0 OPT RR с опцией RFC 8914 EDE (code 15)
+    let text_bytes = extra_text.as_bytes();
+    let clamped_text = &text_bytes[..text_bytes.len().min(128)];
+    let ede_opt_len = (2 + clamped_text.len()) as u16;
+    let opt_rdlen = 4 + ede_opt_len;
+
+    out.push(0x00); // root name
+    out.extend_from_slice(&DNS_TYPE_OPT.to_be_bytes());
+    out.extend_from_slice(&1232u16.to_be_bytes()); // requestor UDP payload size
+    out.extend_from_slice(&0u32.to_be_bytes()); // extended RCODE=0, version=0, flags=0
+    out.extend_from_slice(&opt_rdlen.to_be_bytes());
+    out.extend_from_slice(&EDNS_OPT_EXTENDED_DNS_ERROR.to_be_bytes());
+    out.extend_from_slice(&ede_opt_len.to_be_bytes());
+    out.extend_from_slice(&ede_code.to_be_bytes());
+    out.extend_from_slice(clamped_text);
+
+    Some(out)
+}
+
+/// Извлекает опцию `RFC 8914 EDE` из секции Additional DNS-пакета (для проверки клиентами и тестами).
+#[must_use]
+pub fn extract_ede_option(pkt: &[u8]) -> Option<ParsedEdeOption> {
+    let hdr = parse_dns_header(pkt)?;
+    let mut pos = 12usize;
+    for _ in 0..hdr.qdcount {
+        let (_, next) = decode_dns_name(pkt, pos)?;
+        pos = next.checked_add(4)?;
+        if pos > pkt.len() {
+            return None;
+        }
+    }
+    let skip_rrs = usize::from(hdr.ancount) + usize::from(hdr.nscount);
+    for _ in 0..skip_rrs {
+        let (_, next) = decode_dns_name(pkt, pos)?;
+        if next + 10 > pkt.len() {
+            return None;
+        }
+        let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
+        pos = next + 10 + rdlen;
+        if pos > pkt.len() {
+            return None;
+        }
+    }
+    for _ in 0..hdr.arcount {
+        let (_, next) = decode_dns_name(pkt, pos)?;
+        if next + 10 > pkt.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
+        let rdata_start = next + 10;
+        if rdata_start + rdlen > pkt.len() {
+            return None;
+        }
+        if rtype == DNS_TYPE_OPT {
+            let mut opos = rdata_start;
+            let oend = rdata_start + rdlen;
+            while opos + 4 <= oend {
+                let code = u16::from_be_bytes([pkt[opos], pkt[opos + 1]]);
+                let olen = usize::from(u16::from_be_bytes([pkt[opos + 2], pkt[opos + 3]]));
+                opos += 4;
+                if opos + olen > oend {
+                    break;
+                }
+                if code == EDNS_OPT_EXTENDED_DNS_ERROR && olen >= 2 {
+                    let info_code = u16::from_be_bytes([pkt[opos], pkt[opos + 1]]);
+                    let extra_text =
+                        String::from_utf8_lossy(&pkt[opos + 2..opos + olen]).into_owned();
+                    return Some(ParsedEdeOption {
+                        info_code,
+                        extra_text,
+                    });
+                }
+                opos += olen;
+            }
+        }
+        pos = rdata_start + rdlen;
+    }
+    None
+}
+
+/// Удаляет `SvcParamKey = 5` (`ech`) из всех записей `SVCB` (64) / `HTTPS` (65).
+/// При любой мутации ОБЯЗАТЕЛЬНО:
+/// 1. Декомпрессирует имена пересобранного ответа (чтобы не сломать указатели сжатия);
+/// 2. Сбрасывает бит `AD = 0` (`DNS_FLAG_AD`);
+/// 3. Удаляет все `RRSIG` (type 46), ставшие криптографически невалидными!
+#[must_use]
+pub fn strip_svcb_https_ech_params(raw_resp: &[u8]) -> (Vec<u8>, bool) {
+    let Some(hdr) = parse_dns_header(raw_resp) else {
+        return (raw_resp.to_vec(), false);
+    };
+
+    let mut pos = 12usize;
+    let mut questions = Vec::new();
+    for _ in 0..hdr.qdcount {
+        let Some((name, next)) = decode_dns_name(raw_resp, pos) else {
+            return (raw_resp.to_vec(), false);
+        };
+        if next + 4 > raw_resp.len() {
+            return (raw_resp.to_vec(), false);
+        }
+        let qtype = u16::from_be_bytes([raw_resp[next], raw_resp[next + 1]]);
+        let qclass = u16::from_be_bytes([raw_resp[next + 2], raw_resp[next + 3]]);
+        questions.push((name, qtype, qclass));
+        pos = next + 4;
+    }
+
+    #[derive(Clone)]
+    struct RawRr {
+        name: String,
+        rtype: u16,
+        rclass: u16,
+        ttl: u32,
+        rdata: Vec<u8>,
+    }
+
+    let parse_section = |count: u16, p: &mut usize, mutated: &mut bool| -> Option<Vec<RawRr>> {
+        let mut rrs = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let (name, next) = decode_dns_name(raw_resp, *p)?;
+            if next + 10 > raw_resp.len() {
+                return None;
+            }
+            let rtype = u16::from_be_bytes([raw_resp[next], raw_resp[next + 1]]);
+            let rclass = u16::from_be_bytes([raw_resp[next + 2], raw_resp[next + 3]]);
+            let ttl = u32::from_be_bytes([
+                raw_resp[next + 4],
+                raw_resp[next + 5],
+                raw_resp[next + 6],
+                raw_resp[next + 7],
+            ]);
+            let rdlen = usize::from(u16::from_be_bytes([raw_resp[next + 8], raw_resp[next + 9]]));
+            let rstart = next + 10;
+            if rstart + rdlen > raw_resp.len() {
+                return None;
+            }
+            let rdata = if rtype == DNS_TYPE_SVCB || rtype == DNS_TYPE_HTTPS {
+                let (stripped, changed) =
+                    strip_ech_from_svcb_rdata(&raw_resp[rstart..rstart + rdlen]);
+                if changed {
+                    *mutated = true;
+                }
+                stripped
+            } else if rtype == DNS_TYPE_CNAME {
+                // Разворачиваем сжатие CNAME rdata при пересборке
+                if let Some((cname, _)) = decode_dns_name(raw_resp, rstart) {
+                    encode_dns_name(&cname)
+                } else {
+                    raw_resp[rstart..rstart + rdlen].to_vec()
+                }
+            } else {
+                raw_resp[rstart..rstart + rdlen].to_vec()
+            };
+            rrs.push(RawRr {
+                name,
+                rtype,
+                rclass,
+                ttl,
+                rdata,
+            });
+            *p = rstart + rdlen;
+        }
+        Some(rrs)
+    };
+
+    let mut mutated = false;
+    let Some(mut answers) = parse_section(hdr.ancount, &mut pos, &mut mutated) else {
+        return (raw_resp.to_vec(), false);
+    };
+    let Some(mut authorities) = parse_section(hdr.nscount, &mut pos, &mut mutated) else {
+        return (raw_resp.to_vec(), false);
+    };
+    let Some(mut additionals) = parse_section(hdr.arcount, &mut pos, &mut mutated) else {
+        return (raw_resp.to_vec(), false);
+    };
+
+    if !mutated {
+        return (raw_resp.to_vec(), false);
+    }
+
+    // При мутации ECH ОБЯЗАТЕЛЬНО удаляем RRSIG и сбрасываем флаг AD=0!
+    answers.retain(|rr| rr.rtype != DNS_TYPE_RRSIG);
+    authorities.retain(|rr| rr.rtype != DNS_TYPE_RRSIG);
+    additionals.retain(|rr| rr.rtype != DNS_TYPE_RRSIG);
+
+    let mut out = Vec::with_capacity(raw_resp.len());
+    out.extend_from_slice(&hdr.id.to_be_bytes());
+    out.extend_from_slice(&(hdr.flags & !DNS_FLAG_AD).to_be_bytes());
+    out.extend_from_slice(&(u16::try_from(questions.len()).unwrap_or(0)).to_be_bytes());
+    out.extend_from_slice(&(u16::try_from(answers.len()).unwrap_or(0)).to_be_bytes());
+    out.extend_from_slice(&(u16::try_from(authorities.len()).unwrap_or(0)).to_be_bytes());
+    out.extend_from_slice(&(u16::try_from(additionals.len()).unwrap_or(0)).to_be_bytes());
+
+    for (qname, qtype, qclass) in questions {
+        out.extend_from_slice(&encode_dns_name(&qname));
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&qclass.to_be_bytes());
+    }
+    for sec in [&answers, &authorities, &additionals] {
+        for rr in sec {
+            if rr.rtype == DNS_TYPE_OPT {
+                out.push(0);
+            } else {
+                out.extend_from_slice(&encode_dns_name(&rr.name));
+            }
+            out.extend_from_slice(&rr.rtype.to_be_bytes());
+            out.extend_from_slice(&rr.rclass.to_be_bytes());
+            out.extend_from_slice(&rr.ttl.to_be_bytes());
+            out.extend_from_slice(&(u16::try_from(rr.rdata.len()).unwrap_or(0)).to_be_bytes());
+            out.extend_from_slice(&rr.rdata);
+        }
+    }
+
+    (out, true)
+}
+
+fn strip_ech_from_svcb_rdata(rdata: &[u8]) -> (Vec<u8>, bool) {
+    if rdata.len() < 3 {
+        return (rdata.to_vec(), false);
+    }
+    // 2 bytes SvcPriority + uncompressed TargetName wire labels
+    let mut pos = 2usize;
+    while pos < rdata.len() {
+        let label_len = usize::from(rdata[pos]);
+        pos += 1;
+        if label_len == 0 {
+            break;
+        }
+        if label_len >= 64 || pos + label_len > rdata.len() {
+            return (rdata.to_vec(), false);
+        }
+        pos += label_len;
+    }
+    let header_end = pos;
+    let mut out = rdata[..header_end].to_vec();
+    let mut changed = false;
+
+    while pos + 4 <= rdata.len() {
+        let key = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
+        let vlen = usize::from(u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]));
+        if pos + 4 + vlen > rdata.len() {
+            return (rdata.to_vec(), false);
+        }
+        if key == SVCB_PARAM_ECH {
+            changed = true;
+        } else {
+            out.extend_from_slice(&rdata[pos..pos + 4 + vlen]);
+        }
+        pos += 4 + vlen;
+    }
+    (out, changed)
+}
+
+/// Декодирует DNS-имя с защитой от петель сжатия (`<= 32` переходов) и лимитом длины (`<= 255`).
+#[must_use]
+pub fn decode_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut end_after_first_ptr = None;
+    let mut jumps = 0u8;
+    let mut total_len = 0usize;
+
+    loop {
+        let &len = pkt.get(pos)?;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if (len & 0xC0) == 0xC0 {
+            let &lo = pkt.get(pos + 1)?;
+            if end_after_first_ptr.is_none() {
+                end_after_first_ptr = Some(pos + 2);
+            }
+            let ptr = usize::from(u16::from_be_bytes([len & 0x3F, lo]));
+            if ptr >= pkt.len() || jumps >= 32 {
+                return None;
+            }
+            jumps += 1;
+            pos = ptr;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let llen = usize::from(len);
+        pos += 1;
+        if pos + llen > pkt.len() {
+            return None;
+        }
+        total_len = total_len.saturating_add(llen + 1);
+        if total_len > 255 {
+            return None;
+        }
+        let lbl = std::str::from_utf8(&pkt[pos..pos + llen])
+            .ok()?
+            .to_ascii_lowercase();
+        labels.push(lbl);
+        pos += llen;
+    }
+
+    let next_pos = end_after_first_ptr.unwrap_or(pos);
+    Some((labels.join("."), next_pos))
+}
+
+#[must_use]
+pub fn encode_dns_name(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let trimmed = name.trim_matches('.');
+    if !trimmed.is_empty() {
+        for lbl in trimmed.split('.') {
+            let b = lbl.as_bytes();
+            if b.is_empty() || b.len() > 63 {
+                continue;
+            }
+            out.push(b.len() as u8);
+            out.extend_from_slice(b);
+        }
+    }
+    out.push(0);
+    out
+}
+
+/// Подменяет 2-байтный Transaction ID в DNS-ответе (для возврата из общего Raw L1 кэша).
+#[must_use]
+pub fn rewrite_dns_txid(raw_resp: &[u8], new_id: u16) -> Vec<u8> {
+    let mut out = raw_resp.to_vec();
+    if out.len() >= 2 {
+        out[0..2].copy_from_slice(&new_id.to_be_bytes());
+    }
+    out
+}
+
+/// Помощник для тестов: строит DNS-запрос для `qname` и `qtype`.
+#[must_use]
+pub fn build_test_dns_query(txid: u16, qname: &str, qtype: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&DNS_FLAG_RD.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&encode_dns_name(qname));
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    out
+}
+
+/// Помощник для тестов: строит DNS-ответ с A/AAAA/CNAME или HTTPS(ECH) + RRSIG + `AD=1`.
+#[must_use]
+pub fn build_test_https_ech_response(txid: u16, qname: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let flags = DNS_FLAG_QR | DNS_FLAG_RD | DNS_FLAG_RA | DNS_FLAG_AD;
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QD=1
+    out.extend_from_slice(&2u16.to_be_bytes()); // AN=2 (HTTPS + RRSIG)
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+
+    let qwire = encode_dns_name(qname);
+    out.extend_from_slice(&qwire);
+    out.extend_from_slice(&DNS_TYPE_HTTPS.to_be_bytes());
+    out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+    // RR 1: HTTPS (65) с alpn="h2" (key=1) + ech=[0xde,0xad,0xbe,0xef] (key=5)
+    let mut rdata = Vec::new();
+    rdata.extend_from_slice(&1u16.to_be_bytes()); // SvcPriority=1
+    rdata.push(0); // TargetName = "."
+    // param 1: alpn
+    rdata.extend_from_slice(&1u16.to_be_bytes());
+    rdata.extend_from_slice(&3u16.to_be_bytes());
+    rdata.extend_from_slice(&[2, b'h', b'2']);
+    // param 5: ech
+    rdata.extend_from_slice(&SVCB_PARAM_ECH.to_be_bytes());
+    rdata.extend_from_slice(&4u16.to_be_bytes());
+    rdata.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    out.extend_from_slice(&qwire);
+    out.extend_from_slice(&DNS_TYPE_HTTPS.to_be_bytes());
+    out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    out.extend_from_slice(&300u32.to_be_bytes());
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(&rdata);
+
+    // RR 2: RRSIG (46)
+    let fake_sig = [0xAAu8; 24];
+    out.extend_from_slice(&qwire);
+    out.extend_from_slice(&DNS_TYPE_RRSIG.to_be_bytes());
+    out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    out.extend_from_slice(&300u32.to_be_bytes());
+    out.extend_from_slice(&(fake_sig.len() as u16).to_be_bytes());
+    out.extend_from_slice(&fake_sig);
+
+    out
+}
+
+/// Извлекает IP-адреса и минимальный TTL из A/AAAA записей ответа.
+#[must_use]
+pub fn extract_ips_with_ttl(answers: &[DnsAnswerRecord]) -> Vec<(IpAddr, u32)> {
+    let mut ips = Vec::new();
+    for rr in answers {
+        match rr.data {
+            DnsAnswerData::A(v4) => ips.push((IpAddr::V4(v4), rr.ttl)),
+            DnsAnswerData::Aaaa(v6) => ips.push((IpAddr::V6(v6), rr.ttl)),
+            _ => {}
+        }
+    }
+    ips
+}

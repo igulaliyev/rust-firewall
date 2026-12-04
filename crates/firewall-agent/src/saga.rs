@@ -31,6 +31,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::UnixStream;
 
 use crate::error::AgentError;
+use crate::multi_draft::MultiDraftStore;
 use crate::sshd_gen::sync_sshd_runtime_files;
 use crate::time_floor::{
     TIME_FLOOR_FILENAME, current_unix_sec, evaluate_time_floor, load_persisted_time_floor,
@@ -288,6 +289,7 @@ pub struct PolicyOrchestrator {
     pub pending: Option<PendingCommitState>,
     pub revocation_overlay: RevocationOverlayV1,
     pub revoked_ct_labels: BTreeSet<CtRuleLabel>,
+    pub drafts: MultiDraftStore,
     pub last_verified_utc_sec: u64,
     pub sshd_runtime_dir: Option<PathBuf>,
     time_floor_file: PathBuf,
@@ -309,6 +311,7 @@ impl PolicyOrchestrator {
             pending: None,
             revocation_overlay: RevocationOverlayV1::default(),
             revoked_ct_labels: BTreeSet::new(),
+            drafts: MultiDraftStore::default(),
             last_verified_utc_sec: persisted_floor,
             sshd_runtime_dir: None,
             time_floor_file: floor_path,
@@ -696,6 +699,7 @@ impl PolicyOrchestrator {
         self.active_rev_id = Some(header.rev_id);
         self.active_config = Some(pending.candidate_config);
         self.active_ir = Some(pending.candidate_ir);
+        let _ = self.drafts.on_active_revision_advanced(header.rev_id);
         let _ = save_persisted_time_floor(&self.time_floor_path(), now);
         Ok(header.rev_id)
     }

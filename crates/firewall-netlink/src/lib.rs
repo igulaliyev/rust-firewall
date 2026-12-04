@@ -5,6 +5,7 @@ pub mod ct_client;
 pub mod error;
 pub mod genl_wireguard_ethtool;
 pub mod nflog_trace;
+pub mod nfqueue;
 pub mod nft_batch;
 pub mod nft_compiler;
 pub mod nft_compiler_p1;
@@ -25,6 +26,10 @@ pub use genl_wireguard_ethtool::{
 };
 pub use nflog_trace::{
     NflogEvent, NftraceEvent, decode_nflog_packet, decode_nftrace_event, truncate_ip_l3_l4,
+};
+pub use nfqueue::{
+    DEFAULT_NFQ_COPY_RANGE, NF_REPEAT, NfqPacket, NfqSocket, NfqVerdict, decode_nfq_packet_msg,
+    encode_nfq_config_bind_msg, encode_nfq_config_params_msg, encode_nfq_verdict_msg,
 };
 pub use nft_batch::NftNetlinkClient;
 pub use nft_compiler::{

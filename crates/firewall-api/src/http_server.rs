@@ -21,7 +21,7 @@ use firewall_crypto::{
     NV_INDEX_BACKUP_GENERATION, NV_INDEX_REVISION_EPOCH, RESTORE_SCHEMA_VERSION_V1,
     RestoreBundleHeader, RestoreBundlePayload, SealedBlob, seal_dr_backup,
 };
-use firewall_diag::{HeadersOnlyPcapRing, build_sanitized_support_bundle};
+use firewall_diag::{FullPayloadCaptureGrant, HeadersOnlyPcapRing, build_sanitized_support_bundle};
 use firewall_netlink::NftCompileEnv;
 use firewall_telemetry::{AuditRing, TelemetryMetricsSnapshot};
 use firewall_update::{BootSlotState, SlotManager};
@@ -310,6 +310,7 @@ impl HttpResponse {
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
+            412 => "Precondition Failed",
             413 => "Payload Too Large",
             429 => "Too Many Requests",
             _ => "Internal Server Error",
@@ -426,6 +427,49 @@ struct FourEyesProposeReq {
 struct FourEyesApproveReq {
     proposal_id: String,
     action_digest_hex: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftUpsertReq {
+    draft_id: String,
+    name: String,
+    base_rev_id: u64,
+    config: FirewallConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftIdReq {
+    draft_id: String,
+    #[serde(default = "default_ttl")]
+    confirm_ttl_secs: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftApproveReq {
+    proposal_id: String,
+    action_hash_hex: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FullPayloadEnableReq {
+    incident_reason: String,
+    fido2_step_up_verified: bool,
+    #[serde(default = "default_full_pcap_ttl")]
+    ttl_secs: u64,
+    #[serde(default = "default_full_pcap_bytes")]
+    max_bytes: usize,
+}
+
+const fn default_full_pcap_ttl() -> u64 {
+    300
+}
+
+const fn default_full_pcap_bytes() -> usize {
+    64 * 1024 * 1024
 }
 
 const fn default_ttl() -> u64 {
@@ -656,6 +700,279 @@ fn handle_http_request_sync_inner<E: DataplaneExecutor, H: HardwareSecurityModul
         ("GET", "/api/v1/status") => (build_status_response(st, &sess, &view, now_unix), None),
         ("GET", "/api/v1/metrics") => (build_metrics_response(st, &view), None),
         ("GET", "/api/v1/diag/bundle") => (build_diag_response(st, &view, now_unix), None),
+        ("GET", "/api/v1/diag/pcap/banner") => {
+            let banner = st.pcap_ring.banner_status(now_unix);
+            (HttpResponse::json(200, &banner), None)
+        }
+        ("POST", "/api/v1/diag/pcap/full-payload") => {
+            let Ok(fp) = serde_json::from_slice::<FullPayloadEnableReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            match st.pcap_ring.enable_full_payload_capture(
+                FullPayloadCaptureGrant {
+                    incident_reason: fp.incident_reason.clone(),
+                    fido2_step_up_verified: fp.fido2_step_up_verified,
+                    authorized_by: sess.username.clone(),
+                    ttl_secs: fp.ttl_secs,
+                    max_bytes: fp.max_bytes,
+                },
+                now_unix,
+            ) {
+                Ok(banner) => {
+                    let _ = st.audit.append_event(
+                        now_unix.saturating_mul(1000),
+                        0,
+                        "diag_full_payload_pcap_enabled",
+                        &sess.username,
+                        &serde_json::json!({
+                            "incident_reason": fp.incident_reason,
+                            "expires_at_unix": banner.expires_at_unix,
+                            "max_bytes": banner.max_bytes,
+                        }),
+                    );
+                    (HttpResponse::json(200, &banner), None)
+                }
+                Err(msg) => (
+                    HttpResponse::json(403, &serde_json::json!({"error": msg})),
+                    None,
+                ),
+            }
+        }
+        ("DELETE", "/api/v1/diag/pcap/full-payload") => {
+            st.pcap_ring.disable_full_payload_capture();
+            let banner = st.pcap_ring.banner_status(now_unix);
+            (HttpResponse::json(200, &banner), None)
+        }
+        ("GET", "/api/v1/drafts") => match &st.backend {
+            ControlPlaneBackend::InProcess { orchestrator, .. } => (
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "drafts": orchestrator.drafts.list_drafts(),
+                        "proposals": orchestrator.drafts.list_proposals(),
+                        "active_rev_id": view.active_rev_id.unwrap_or(0),
+                    }),
+                ),
+                None,
+            ),
+            ControlPlaneBackend::AgentRpc { .. } => (
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "drafts": [],
+                        "proposals": [],
+                        "active_rev_id": view.active_rev_id.unwrap_or(0),
+                    }),
+                ),
+                None,
+            ),
+        },
+        ("POST", "/api/v1/drafts") => {
+            let Ok(dreq) = serde_json::from_slice::<DraftUpsertReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let if_match = req.headers.get("if-match").map(String::as_str);
+            let cur_rev = view.active_rev_id.unwrap_or(0);
+            match &mut st.backend {
+                ControlPlaneBackend::InProcess { orchestrator, .. } => match orchestrator
+                    .drafts
+                    .upsert_draft(
+                        &dreq.draft_id,
+                        &dreq.name,
+                        &sess.username,
+                        dreq.base_rev_id,
+                        if_match,
+                        dreq.config,
+                        cur_rev,
+                        now_unix,
+                    ) {
+                    Ok(summary) => {
+                        let mut resp = HttpResponse::json(200, &summary);
+                        resp.extra_headers.push(("ETag".to_owned(), summary.etag));
+                        (resp, None)
+                    }
+                    Err(firewall_agent::DraftError::ConflictBaseRevisionAdvanced { .. }) => (
+                        HttpResponse::json(
+                            409,
+                            &serde_json::json!({"error": "Base Revision Advanced"}),
+                        ),
+                        None,
+                    ),
+                    Err(firewall_agent::DraftError::PreconditionFailedEtag { .. }) => (
+                        HttpResponse::json(
+                            412,
+                            &serde_json::json!({"error": "If-Match ETag mismatch"}),
+                        ),
+                        None,
+                    ),
+                    Err(e) => (
+                        HttpResponse::json(400, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                },
+                ControlPlaneBackend::AgentRpc { .. } => (
+                    HttpResponse::json(
+                        501,
+                        &serde_json::json!({"error": "draft rpc unavailable in offline mock"}),
+                    ),
+                    None,
+                ),
+            }
+        }
+        ("POST", "/api/v1/drafts/diff") => {
+            let Ok(dreq) = serde_json::from_slice::<DraftIdReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let cur_rev = view.active_rev_id.unwrap_or(0);
+            match &st.backend {
+                ControlPlaneBackend::InProcess { orchestrator, .. } => match orchestrator
+                    .drafts
+                    .semantic_diff_and_canary(
+                        &dreq.draft_id,
+                        orchestrator.active_config.as_ref(),
+                        cur_rev,
+                    ) {
+                    Ok(rep) => (HttpResponse::json(200, &rep), None),
+                    Err(firewall_agent::DraftError::ConflictBaseRevisionAdvanced { .. }) => (
+                        HttpResponse::json(
+                            409,
+                            &serde_json::json!({"error": "Base Revision Advanced"}),
+                        ),
+                        None,
+                    ),
+                    Err(e) => (
+                        HttpResponse::json(400, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                },
+                ControlPlaneBackend::AgentRpc { .. } => (
+                    HttpResponse::json(
+                        501,
+                        &serde_json::json!({"error": "draft diff unavailable"}),
+                    ),
+                    None,
+                ),
+            }
+        }
+        ("POST", "/api/v1/drafts/propose") => {
+            let Ok(dreq) = serde_json::from_slice::<DraftIdReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let cur_rev = view.active_rev_id.unwrap_or(0);
+            match &mut st.backend {
+                ControlPlaneBackend::InProcess { orchestrator, .. } => match orchestrator
+                    .drafts
+                    .propose_async_four_eyes(
+                        &dreq.draft_id,
+                        &sess.username,
+                        dreq.confirm_ttl_secs,
+                        cur_rev,
+                        now_unix,
+                    ) {
+                    Ok(prop) => (HttpResponse::json(200, &prop), None),
+                    Err(firewall_agent::DraftError::ConflictBaseRevisionAdvanced { .. }) => (
+                        HttpResponse::json(
+                            409,
+                            &serde_json::json!({"error": "Base Revision Advanced"}),
+                        ),
+                        None,
+                    ),
+                    Err(e) => (
+                        HttpResponse::json(400, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                },
+                ControlPlaneBackend::AgentRpc { .. } => (
+                    HttpResponse::json(
+                        501,
+                        &serde_json::json!({"error": "draft propose unavailable"}),
+                    ),
+                    None,
+                ),
+            }
+        }
+        ("POST", "/api/v1/drafts/approve") => {
+            let Ok(areq) = serde_json::from_slice::<DraftApproveReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let cur_rev = view.active_rev_id.unwrap_or(0);
+            match &mut st.backend {
+                ControlPlaneBackend::InProcess {
+                    orchestrator,
+                    executor,
+                    signer,
+                    ..
+                } => match orchestrator.drafts.approve_async_four_eyes(
+                    &areq.proposal_id,
+                    &sess.username,
+                    &areq.action_hash_hex,
+                    cur_rev,
+                    now_unix,
+                ) {
+                    Ok((prop, cfg)) => {
+                        let dual_port = compute_dual_bind_port(view.active_config.as_ref(), &cfg);
+                        match orchestrator.stage_commit_confirm(
+                            &cfg,
+                            Some(prop.base_rev_id),
+                            Some(client_ip),
+                            prop.confirm_ttl_secs,
+                            &[],
+                            signer,
+                            executor,
+                        ) {
+                            Ok(outcome) => (HttpResponse::json(200, &outcome), dual_port),
+                            Err(e) => (
+                                HttpResponse::json(
+                                    400,
+                                    &serde_json::json!({"error": e.to_string()}),
+                                ),
+                                None,
+                            ),
+                        }
+                    }
+                    Err(firewall_agent::DraftError::ConflictBaseRevisionAdvanced { .. }) => (
+                        HttpResponse::json(
+                            409,
+                            &serde_json::json!({"error": "Base Revision Advanced"}),
+                        ),
+                        None,
+                    ),
+                    Err(
+                        e @ (firewall_agent::DraftError::SelfApprovalForbidden
+                        | firewall_agent::DraftError::ActionHashMismatch),
+                    ) => (
+                        HttpResponse::json(403, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                    Err(e) => (
+                        HttpResponse::json(400, &serde_json::json!({"error": e.to_string()})),
+                        None,
+                    ),
+                },
+                ControlPlaneBackend::AgentRpc { .. } => (
+                    HttpResponse::json(
+                        501,
+                        &serde_json::json!({"error": "draft approve unavailable"}),
+                    ),
+                    None,
+                ),
+            }
+        }
         ("POST", "/api/v1/policy/simulate") => {
             let Ok(sim) = serde_json::from_slice::<SimulateReq>(&req.body) else {
                 return (
@@ -2034,12 +2351,20 @@ fn check_endpoint_rbac(
     let required_perm = match (method_upper, path) {
         ("GET", "/api/v1/status") => Some(Permission::ReadStatus),
         ("GET", "/api/v1/metrics") => Some(Permission::ReadMetrics),
-        ("GET", "/api/v1/diag/bundle") => Some(Permission::ReadDiag),
-        ("POST", "/api/v1/policy/simulate") => Some(Permission::Simulate),
-        ("POST", "/api/v1/policy/stage") | ("POST", "/api/v1/policy/four-eyes/propose") => {
-            Some(Permission::StagePolicy)
+        ("GET", "/api/v1/diag/bundle") | ("GET", "/api/v1/diag/pcap/banner") => {
+            Some(Permission::ReadDiag)
         }
-        ("POST", "/api/v1/policy/four-eyes/approve") => Some(Permission::ApproveFourEyes),
+        ("POST", "/api/v1/diag/pcap/full-payload")
+        | ("DELETE", "/api/v1/diag/pcap/full-payload") => Some(Permission::ManageAuth),
+        ("GET", "/api/v1/drafts") | ("POST", "/api/v1/drafts/diff") => Some(Permission::ReadStatus),
+        ("POST", "/api/v1/policy/simulate") => Some(Permission::Simulate),
+        ("POST", "/api/v1/policy/stage")
+        | ("POST", "/api/v1/policy/four-eyes/propose")
+        | ("POST", "/api/v1/drafts")
+        | ("POST", "/api/v1/drafts/propose") => Some(Permission::StagePolicy),
+        ("POST", "/api/v1/policy/four-eyes/approve") | ("POST", "/api/v1/drafts/approve") => {
+            Some(Permission::ApproveFourEyes)
+        }
         ("POST", "/api/v1/policy/confirm") | ("POST", "/api/v1/policy/rollback") => {
             Some(Permission::ConfirmRollback)
         }

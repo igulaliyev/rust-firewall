@@ -36,7 +36,8 @@ pub const TOTP_PERIOD_SECS: u64 = 30;
 pub const SESSION_IDLE_TTL_SECS: u64 = 300;
 pub const SESSION_ABS_TTL_SECS: u64 = 3600;
 pub const CHALLENGE_TTL_SECS: u64 = 120;
-pub const FOUR_EYES_PROPOSAL_TTL_SECS: u64 = 900;
+/// P1: Асинхронный `Four-Eyes` (`2-of-N`) может быть заморожен до 24 часов без запуска `commit-confirm`.
+pub const FOUR_EYES_PROPOSAL_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MAX_AUTH_MAP_ENTRIES: usize = 16_384;
 
 /// Алгоритм открытого ключа WebAuthn/CTAP 2.1 (COSE alg -7 ES256 или -8 EdDSA).

@@ -34,7 +34,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let dp_state = Arc::new(Mutex::new(SharedDataplaneState::default()));
         let watchdog = Arc::new(Mutex::new(TraceWatchdog::new(Arc::clone(&dp_state))));
-        let resp = process_request(req, &dp_state, &watchdog, &proc_root).await;
+        let allowed = parse_allowed_uids();
+        let resp = process_request(req, &dp_state, &watchdog, &proc_root, &allowed).await;
         println!("{}", serde_json::to_string_pretty(&resp)?);
         if let PrivilegedResponse::Error { message } = resp {
             return Err(message.into());
@@ -78,5 +79,5 @@ fn parse_allowed_uids() -> Vec<u32> {
     {
         return vec![0, uid];
     }
-    resolve_allowed_uids(&["root", "_fwagent"], &[0, 940])
+    resolve_allowed_uids(&["root", "_fwagent", "_fwl7", "_fwha"], &[0, 940, 944, 946])
 }
