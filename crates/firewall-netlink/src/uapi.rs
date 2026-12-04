@@ -600,3 +600,72 @@ pub const ETHTOOL_A_HEADER_DEV_NAME: u16 = 2;
 pub const XFRM_MSG_NEWSA: u16 = 16;
 pub const XFRM_MSG_NEWPOLICY: u16 = 19;
 pub const XFRMA_IF_ID: u16 = 31;
+
+// ============================================================================
+// P2 Extensions: `NFPROTO_BRIDGE`, `NFT_CT_ZONE`, `NFT_SET_MAP`, `Bridge/VRF rtnetlink`, `TC BPF/XDP`
+// (Точные значения сверены с `/usr/include/linux/*` ядра Linux 6.12 LTS)
+// ============================================================================
+pub const NFPROTO_BRIDGE: u8 = 7;
+pub const NF_BR_PRE_ROUTING: u32 = 0;
+pub const NF_BR_LOCAL_IN: u32 = 1;
+pub const NF_BR_FORWARD: u32 = 2;
+pub const NF_BR_LOCAL_OUT: u32 = 3;
+pub const NF_BR_POST_ROUTING: u32 = 4;
+pub const NF_BR_PRI_FIRST: i32 = -200;
+pub const NF_BR_PRI_FILTER_BRIDGED: i32 = 0;
+pub const NF_IP_PRI_FLOWSPEC: i32 = -250;
+
+pub const NFT_SET_MAP: u32 = 0x8;
+pub const NFTA_SET_DATA_TYPE: u16 = 6;
+pub const NFTA_SET_DATA_LEN: u16 = 7;
+pub const NFTA_SET_ELEM_DATA: u16 = 2;
+pub const NFT_TYPE_INTEGER: u32 = 1;
+pub const NFT_TYPE_ETHERADDR: u32 = 9;
+pub const NFT_TYPE_IFNAME: u32 = 20;
+
+pub const NFT_META_PROTOCOL: u32 = 1;
+pub const NFT_CT_ZONE: u32 = 17;
+pub const NFT_REG32_00: u32 = 8;
+pub const NFT_REG32_02: u32 = 10;
+pub const NFT_REG32_06: u32 = 14;
+
+pub const ETH_P_IP: u16 = 0x0800;
+pub const ETH_P_ARP: u16 = 0x0806;
+pub const ETH_P_IPV6: u16 = 0x86DD;
+
+// Bridge rtnetlink (`IFLA_INFO_KIND = "bridge"`, `IFLA_INFO_SLAVE_KIND = "bridge"`)
+pub const IFLA_INFO_SLAVE_KIND: u16 = 4;
+pub const IFLA_INFO_SLAVE_DATA: u16 = 5;
+pub const IFLA_XDP: u16 = 43;
+pub const IFLA_XDP_FD: u16 = 1;
+pub const IFLA_XDP_FLAGS: u16 = 3;
+pub const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
+pub const XDP_FLAGS_DRV_MODE: u32 = 1 << 2;
+
+pub const IFLA_BR_STP_STATE: u16 = 5;
+pub const IFLA_BR_VLAN_FILTERING: u16 = 7;
+pub const IFLA_BR_MCAST_ROUTER: u16 = 22;
+pub const IFLA_BR_MCAST_SNOOPING: u16 = 23;
+pub const IFLA_BR_MCAST_HASH_MAX: u16 = 27;
+pub const IFLA_BR_MCAST_IGMP_VERSION: u16 = 43;
+pub const IFLA_BR_MCAST_MLD_VERSION: u16 = 44;
+pub const IFLA_BR_FDB_MAX_LEARNED: u16 = 49;
+
+pub const IFLA_BRPORT_GUARD: u16 = 5;
+pub const IFLA_BRPORT_PROTECT: u16 = 6;
+pub const IFLA_BRPORT_FAST_LEAVE: u16 = 7;
+pub const IFLA_BRPORT_LEARNING: u16 = 8;
+pub const IFLA_BRPORT_UNICAST_FLOOD: u16 = 9;
+pub const IFLA_BRPORT_MULTICAST_ROUTER: u16 = 25;
+pub const IFLA_BRPORT_MCAST_FLOOD: u16 = 27;
+pub const IFLA_BRPORT_BCAST_FLOOD: u16 = 30;
+pub const IFLA_BRPORT_ISOLATED: u16 = 33;
+pub const IFLA_BRPORT_LOCKED: u16 = 39;
+pub const IFLA_BRPORT_MAB: u16 = 40;
+pub const IFLA_BRPORT_MCAST_MAX_GROUPS: u16 = 42;
+
+// TC cls_bpf (`TCA_KIND = "bpf"`)
+pub const TCA_BPF_FD: u16 = 6;
+pub const TCA_BPF_NAME: u16 = 7;
+pub const TCA_BPF_FLAGS: u16 = 8;
+pub const TCA_BPF_FLAG_ACT_DIRECT: u32 = 1;

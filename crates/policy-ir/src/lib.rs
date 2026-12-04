@@ -6,16 +6,18 @@ pub mod iface_dag;
 pub mod ips_ti_ha_validation;
 pub mod nat_and_rules;
 pub mod object_dag;
+pub mod p2_validation;
 pub mod routing_and_qos;
 pub mod shadowing_diff;
 
 use std::collections::BTreeMap;
 
 use firewall_config::{
-    DnatRuleConfig, DynamicRoutingConfig, FirewallConfig, FlowtableConfig, HaClusterConfig,
-    HardwareProfile, IpsConfig, ManagementAuthConfig, MirroringConfig, MultiWanRoutingConfig,
-    QosConfig, SnatRuleConfig, StormControlConfig, SysctlClassCTuning, TelemetryAnalyticsConfig,
-    TiDnsConfig, XdrPostureConfig, ZoneConfig,
+    BridgeProfileConfig, DnatRuleConfig, DynamicRoutingConfig, EbpfAccelerationConfig,
+    FirewallConfig, FlowSpecRuleConfig, FlowtableConfig, HaClusterConfig, HardwareProfile,
+    InterVrfLeakRouteConfig, IpsConfig, ManagementAuthConfig, MirroringConfig,
+    MultiWanRoutingConfig, QosConfig, SnatRuleConfig, StormControlConfig, SysctlClassCTuning,
+    TelemetryAnalyticsConfig, TenantVrfConfig, TiDnsConfig, XdrPostureConfig, ZoneConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,9 +30,11 @@ pub use iface_dag::{
 };
 pub use nat_and_rules::{CompileContext, CompiledRule, validate_and_compile_policy_rules};
 pub use object_dag::{
-    CompiledAddressSet, CompiledObjects, CompiledService, MAX_OBJECT_GROUP_DEPTH,
-    compile_object_dag, short_stable_id8,
+    CompiledAddressSet, CompiledObjects, CompiledService, MAX_OBJECT_GROUP_DEPTH, TagSelectorExpr,
+    compile_object_dag, eval_tag_selector, parse_tag_selector, short_stable_id8,
+    validate_spiffe_id,
 };
+pub use p2_validation::{CompiledP2Validation, parse_mac_str, validate_p2_extensions};
 pub use shadowing_diff::{
     SemanticDiff, ShadowingWarning, compute_semantic_diff, detect_shadowed_rules,
 };
@@ -76,6 +80,20 @@ pub struct PolicyIr {
     pub xdr_posture: XdrPostureConfig,
     #[serde(default)]
     pub ha: HaClusterConfig,
+    // ---- Скомпилированные секции P2 ----
+    #[serde(default)]
+    pub bridge_profiles: Vec<BridgeProfileConfig>,
+    #[serde(default)]
+    pub tenant_vrfs: Vec<TenantVrfConfig>,
+    /// Карта `@vrf_iface_to_zone` (`ifname -> ct zone u16`), покрывающая и slave-порты (Pass 1), и VRF master (Pass 2).
+    #[serde(default)]
+    pub vrf_iface_to_zone: BTreeMap<String, u16>,
+    #[serde(default)]
+    pub inter_vrf_leaks: Vec<InterVrfLeakRouteConfig>,
+    #[serde(default)]
+    pub flowspec_rx_rules: Vec<FlowSpecRuleConfig>,
+    #[serde(default)]
+    pub ebpf: EbpfAccelerationConfig,
 }
 
 /// Валидирует и компилирует декларативную конфигурацию в согласованный `PolicyIr`.
@@ -84,7 +102,7 @@ pub fn compile_policy(
     ctx: &CompileContext,
 ) -> Result<PolicyIr, Vec<ValidationError>> {
     let mut errors = Vec::new();
-    let network = compile_interface_dag(cfg, &mut errors);
+    let mut network = compile_interface_dag(cfg, &mut errors);
     let mut objects = compile_object_dag(&cfg.cluster_shared, &mut errors);
     let (zones, dnat_rules, snat_rules, rules) =
         validate_and_compile_policy_rules(cfg, &network, &mut objects, ctx, &mut errors);
@@ -97,10 +115,14 @@ pub fn compile_policy(
         &mut errors,
     );
     ips_ti_ha_validation::validate_p1_ips_ti_telemetry_and_ha(cfg, &network, &mut errors);
+    let p2_compiled =
+        p2_validation::validate_p2_extensions(cfg, &network, &zones, &rules, &mut errors);
 
     if !errors.is_empty() {
         return Err(errors);
     }
+
+    network.routes.extend(p2_compiled.inter_vrf_routes);
 
     let shadowed_warnings = detect_shadowed_rules(&rules, &objects);
 
@@ -131,6 +153,12 @@ pub fn compile_policy(
         telemetry: cfg.cluster_shared.telemetry.clone(),
         xdr_posture: cfg.cluster_shared.xdr_posture.clone(),
         ha: cfg.cluster_shared.ha.clone(),
+        bridge_profiles: cfg.cluster_shared.bridge_profiles.clone(),
+        tenant_vrfs: cfg.cluster_shared.tenant_vrfs.clone(),
+        vrf_iface_to_zone: p2_compiled.vrf_iface_to_zone,
+        inter_vrf_leaks: cfg.cluster_shared.inter_vrf_leaks.clone(),
+        flowspec_rx_rules: cfg.cluster_shared.flowspec_rx_rules.clone(),
+        ebpf: cfg.cluster_shared.ebpf.clone(),
     })
 }
 
@@ -206,6 +234,8 @@ mod tests {
             id: "grp-mixed".to_owned(),
             kind: ObjectKind::Address,
             members: vec!["addr-1".to_owned(), "url-1".to_owned()], // НАРУШЕНИЕ смешения
+            tag_selector: None,
+            max_entries: 4096,
         });
         cfg.cluster_shared.nat.dnat.push(DnatRuleConfig {
             id: "dnat-1".to_owned(),
@@ -397,6 +427,8 @@ mod tests {
             id: "grp-web".to_owned(),
             kind: ObjectKind::Service,
             members: vec!["svc-http".to_owned(), "svc-https".to_owned()],
+            tag_selector: None,
+            max_entries: 4096,
         });
         cfg.cluster_shared.rules.push(RuleConfig {
             id: "allow-web".to_owned(),
@@ -472,6 +504,7 @@ mod tests {
             .push(firewall_config::IdentityObjectConfig {
                 id: "id-ops".to_owned(),
                 subjects: vec!["alice".to_owned()],
+                spiffe_ids: vec![],
             });
         cfg.cluster_shared.rules[0].schedule_ref = Some("sch-work".to_owned());
         cfg.cluster_shared.rules[0].source = EndpointMatch::ObjectRef("id-ops".to_owned());
@@ -746,5 +779,214 @@ mod tests {
         assert!(codes.contains(&ValidationCode::ErrQosBandwidthExceeded));
         assert!(codes.contains(&ValidationCode::ErrIpsConfigInvalid));
         assert!(codes.contains(&ValidationCode::ErrHaNodeAddressForbidden));
+    }
+
+    #[test]
+    fn validates_p2_bridge_vrf_lite_inter_vrf_leaks_tag_selector_and_spiffe() {
+        let mut cfg = empty_test_config("fw-p2-1", "cl-p2");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "tenant-a".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+            ZoneConfig {
+                name: "tenant-b".to_owned(),
+                role: ZoneRole::Dmz,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "br0".to_owned(),
+                kind: InterfaceKind::Bridge,
+                mtu: 1500,
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth1".to_owned(),
+                kind: InterfaceKind::Physical,
+                master_bridge: Some("br0".to_owned()),
+                mtu: 1500,
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "br0.100".to_owned(),
+                kind: InterfaceKind::BridgeSvi,
+                parent: Some("br0".to_owned()),
+                vlan_id: Some(100),
+                zone: Some("tenant-a".to_owned()),
+                master_vrf: Some("vrf-a".to_owned()),
+                node_addresses: vec![net("10.10.0.1/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "vrf-a".to_owned(),
+                kind: InterfaceKind::VrfTenant,
+                vrf_table_id: Some(1001),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "vrf-b".to_owned(),
+                kind: InterfaceKind::VrfTenant,
+                vrf_table_id: Some(1002),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth2".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("tenant-b".to_owned()),
+                master_vrf: Some("vrf-b".to_owned()),
+                node_addresses: vec![net("10.20.0.1/24")],
+                ..Default::default()
+            },
+        ];
+        cfg.cluster_shared
+            .bridge_profiles
+            .push(firewall_config::BridgeProfileConfig {
+                bridge: "br0".to_owned(),
+                ports: vec![firewall_config::BridgePortSecurityConfig {
+                    name: "eth1".to_owned(),
+                    port_isolation: true,
+                    dai: true,
+                    dhcp_snooping: true,
+                    ra_guard: true,
+                    ..Default::default()
+                }],
+                static_bindings: vec![firewall_config::StaticBridgeBindingConfig {
+                    port: "eth1".to_owned(),
+                    mac: "52:54:00:aa:bb:cc".to_owned(),
+                    ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 10, 0, 50)),
+                }],
+                ..Default::default()
+            });
+        cfg.cluster_shared.tenant_vrfs = vec![
+            firewall_config::TenantVrfConfig {
+                name: "vrf-a".to_owned(),
+                vrf_id: 1,
+                table_id: 1001,
+                interfaces: vec!["br0.100".to_owned()],
+                fail_closed_unreachable: true,
+            },
+            firewall_config::TenantVrfConfig {
+                name: "vrf-b".to_owned(),
+                vrf_id: 2,
+                table_id: 1002,
+                interfaces: vec!["eth2".to_owned()],
+                fail_closed_unreachable: true,
+            },
+        ];
+        cfg.cluster_shared.rules.push(RuleConfig {
+            id: "allow-a-to-b".to_owned(),
+            uid: None,
+            chain: RuleChain::Forward,
+            family: AddressFamily::Ipv4,
+            ingress_zone: "tenant-a".to_owned(),
+            ingress_interface: None,
+            egress_zone: "tenant-b".to_owned(),
+            egress_interface: None,
+            nat_mode: NatMode::Routed,
+            dnat_ref: None,
+            source: EndpointMatch::Any,
+            destination: EndpointMatch::Cidr(net("10.20.0.0/24")),
+            destination_ipv6_suffix: None,
+            prefix_from_interface: None,
+            service_ref: None,
+            protocol: Some(L4Proto::Tcp),
+            destination_ports: vec![PortRange::single(443)],
+            syn_protection: SynProtectionConfig::default(),
+            action: RuleAction::Allow,
+            ips_profile: None,
+            schedule_ref: None,
+            revoke_mode: RevokeMode::Immediate,
+            log_enabled: false,
+        });
+        cfg.cluster_shared
+            .inter_vrf_leaks
+            .push(firewall_config::InterVrfLeakRouteConfig {
+                from_vrf: "vrf-a".to_owned(),
+                to_vrf: "vrf-b".to_owned(),
+                destination_cidr: net("10.20.0.0/24"),
+                required_forward_rule_id: "allow-a-to-b".to_owned(),
+            });
+        cfg.cluster_shared
+            .objects
+            .addresses
+            .push(AddressObjectConfig {
+                id: "web-prod".to_owned(),
+                cidrs: vec![net("10.20.0.10/32")],
+                ranges: vec![],
+                dynamic_empty_ok: false,
+                tags: vec!["env:prod".to_owned(), "role:web".to_owned()],
+            });
+        cfg.cluster_shared
+            .objects
+            .addresses
+            .push(AddressObjectConfig {
+                id: "web-dev".to_owned(),
+                cidrs: vec![net("10.20.0.99/32")],
+                ranges: vec![],
+                dynamic_empty_ok: false,
+                tags: vec![
+                    "env:prod".to_owned(),
+                    "role:web".to_owned(),
+                    "tier:dev".to_owned(),
+                ],
+            });
+        cfg.cluster_shared.groups.push(ObjectGroupConfig {
+            id: "grp-prod-web".to_owned(),
+            kind: ObjectKind::Address,
+            members: vec![],
+            tag_selector: Some("env:prod AND role:web AND NOT tier:dev".to_owned()),
+            max_entries: 64,
+        });
+        cfg.cluster_shared
+            .objects
+            .identities
+            .push(firewall_config::IdentityObjectConfig {
+                id: "id-svc".to_owned(),
+                subjects: vec![],
+                spiffe_ids: vec!["spiffe://corp.internal/ns/prod/sa/api".to_owned()],
+            });
+
+        let ir = match compile_policy(&cfg, &CompileContext::default()) {
+            Ok(ir) => ir,
+            Err(e) => panic!("валидная P2 конфигурация отклонена: {e:?}"),
+        };
+        assert_eq!(ir.vrf_iface_to_zone.get("vrf-a"), Some(&1));
+        assert_eq!(ir.vrf_iface_to_zone.get("br0.100"), Some(&1));
+        assert_eq!(ir.vrf_iface_to_zone.get("vrf-b"), Some(&2));
+        assert_eq!(ir.vrf_iface_to_zone.get("eth2"), Some(&2));
+        let grp = ir.objects.address_sets.get("grp-prod-web");
+        assert_eq!(grp.map(|g| g.v4_cidrs.len()), Some(1));
+        assert!(
+            ir.objects
+                .identity_sets
+                .get("id-svc")
+                .is_some_and(|s| s.contains("spiffe://corp.internal/ns/prod/sa/api"))
+        );
+
+        // Отрицательная проверка P2: запрещён drop_ipv6_fragments_in_bridge=false, L3 на slave моста,
+        // невалидный SPIFFE ID и inter_vrf_leak без правила ACL!
+        let mut bad = cfg.clone();
+        bad.cluster_shared.bridge_profiles[0].drop_ipv6_fragments_in_bridge = false;
+        bad.node_local.interfaces[1]
+            .node_addresses
+            .push(net("192.0.2.1/24"));
+        bad.cluster_shared.objects.identities[0]
+            .spiffe_ids
+            .push("https://not-spiffe.example/bad".to_owned());
+        bad.cluster_shared.inter_vrf_leaks[0].required_forward_rule_id = "missing-rule".to_owned();
+        let errs = match compile_policy(&bad, &CompileContext::default()) {
+            Ok(_) => panic!("ожидались ошибки валидации P2"),
+            Err(e) => e,
+        };
+        let codes: Vec<_> = errs.iter().map(|e| e.code).collect();
+        assert!(codes.contains(&ValidationCode::ErrBridgeConfigInvalid));
+        assert!(codes.contains(&ValidationCode::ErrBridgeSlaveHasL3OrZone));
+        assert!(codes.contains(&ValidationCode::ErrInvalidSpiffeId));
+        assert!(codes.contains(&ValidationCode::ErrInterVrfLeakInvalid));
     }
 }

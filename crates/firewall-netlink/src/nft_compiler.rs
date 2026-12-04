@@ -24,10 +24,11 @@ use crate::uapi::{
     NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING, NF_IP_PRI_FILTER,
     NF_IP_PRI_NAT_DST, NF_IP_PRI_NAT_SRC, NF_IP_PRI_RAW, NFPROTO_ARP, NFPROTO_INET, NFPROTO_IPV4,
     NFPROTO_IPV6, NFT_CT_STATE_ESTABLISHED, NFT_CT_STATE_INVALID, NFT_CT_STATE_RELATED,
-    NFT_CT_STATE_UNTRACKED, NFT_REG_1, NFT_REJECT_ICMPX_ADMIN_PROHIBITED, NFT_REJECT_ICMPX_UNREACH,
-    NFT_REJECT_TCP_RST, NFT_SET_INTERVAL, NFT_TYPE_CT_LABEL, NFT_TYPE_INET_SERVICE,
-    NFT_TYPE_IP6ADDR, NFT_TYPE_IPADDR, NFTA_FIB_F_DADDR, NFTA_FIB_F_IIF, NFTA_FIB_F_PRESENT,
-    NFTA_FIB_F_SADDR, RTN_BROADCAST, RTN_LOCAL,
+    NFT_CT_STATE_UNTRACKED, NFT_REG_1, NFT_REG_2, NFT_REJECT_ICMPX_ADMIN_PROHIBITED,
+    NFT_REJECT_ICMPX_UNREACH, NFT_REJECT_TCP_RST, NFT_SET_INTERVAL, NFT_SET_MAP, NFT_TYPE_CT_LABEL,
+    NFT_TYPE_IFNAME, NFT_TYPE_INET_SERVICE, NFT_TYPE_INTEGER, NFT_TYPE_IP6ADDR, NFT_TYPE_IPADDR,
+    NFTA_FIB_F_DADDR, NFTA_FIB_F_IIF, NFTA_FIB_F_PRESENT, NFTA_FIB_F_SADDR, RTN_BROADCAST,
+    RTN_LOCAL,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +44,25 @@ pub struct NftSetSpec {
     pub key_type: u32,
     pub key_len: u32,
     pub elements: Vec<SetElemSpec>,
+}
+
+/// Элемент словаря `nf_tables` (`NFT_SET_MAP`: ключ -> значение).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapElemSpec {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// Именованный словарь `nf_tables` (`NFT_SET_MAP`, например `@vrf_iface_to_zone`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftMapSpec {
+    pub name: String,
+    pub flags: u32,
+    pub key_type: u32,
+    pub key_len: u32,
+    pub data_type: u32,
+    pub data_len: u32,
+    pub elements: Vec<MapElemSpec>,
 }
 
 /// Описание базового Netfilter-хука цепочки (`None` для регулярных подцепочек вроде `check_wan_bogons`).
@@ -82,13 +102,15 @@ pub struct NftFlowtableSpec {
     pub hw_offload: bool,
 }
 
-/// Полный компилированный план таблицы `inet` или `arp` для `NFNL_SUBSYS_NFTABLES`.
+/// Полный компилированный план таблицы `inet`, `arp` или `bridge` для `NFNL_SUBSYS_NFTABLES`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledNftTable {
     pub table_name: String,
     #[serde(default = "default_inet_family")]
     pub table_family: u8,
     pub sets: Vec<NftSetSpec>,
+    #[serde(default)]
+    pub maps: Vec<NftMapSpec>,
     #[serde(default)]
     pub flowtables: Vec<NftFlowtableSpec>,
     pub chains: Vec<NftChainSpec>,
@@ -200,6 +222,7 @@ pub fn build_bootstrap_lockdown_table(table_name: &str) -> CompiledNftTable {
         table_name: table_name.to_owned(),
         table_family: NFPROTO_INET,
         sets: Vec::new(),
+        maps: Vec::new(),
         flowtables: Vec::new(),
         chains,
         rules,
@@ -276,6 +299,7 @@ pub fn compile_arp_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable {
         table_name: table_name.to_owned(),
         table_family: NFPROTO_ARP,
         sets: Vec::new(),
+        maps: Vec::new(),
         flowtables: Vec::new(),
         chains,
         rules,
@@ -517,6 +541,43 @@ pub fn compile_policy_to_nft(
             exprs,
         });
     }
+    // P2 Multi-Tenant VRF-Lite: привязка ct zone по oif (slave + master VRF) в raw_output
+    let mut maps: Vec<NftMapSpec> = Vec::new();
+    if !ir.vrf_iface_to_zone.is_empty() {
+        let map_elems: Vec<MapElemSpec> = ir
+            .vrf_iface_to_zone
+            .iter()
+            .map(|(ifname, &zone)| MapElemSpec {
+                key: ifname_padded(ifname),
+                value: zone.to_ne_bytes().to_vec(),
+            })
+            .collect();
+        maps.push(NftMapSpec {
+            name: "vrf_iface_to_zone".to_owned(),
+            flags: NFT_SET_MAP,
+            key_type: NFT_TYPE_IFNAME,
+            key_len: 16,
+            data_type: NFT_TYPE_INTEGER,
+            data_len: 2,
+            elements: map_elems,
+        });
+        rules.push(NftRuleSpec {
+            chain: "raw_output".to_owned(),
+            comment: "p2-vrf-ct-zone-oif".to_owned(),
+            exprs: vec![
+                NftExpr::MetaLoad {
+                    key: MetaKey::OifName,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::LookupMap {
+                    set_name: "vrf_iface_to_zone".to_owned(),
+                    sreg: NFT_REG_1,
+                    dreg: NFT_REG_2,
+                },
+                NftExpr::CtSetZone { sreg: NFT_REG_2 },
+            ],
+        });
+    }
     // Аварийные блокировки EDL в raw_output СТРОГО после lo и ДО NDP/MLD/conntrack!
     emit_edl_drop_rules("raw_output", "raw-out-edl", &mut rules);
 
@@ -626,6 +687,26 @@ pub fn compile_policy_to_nft(
             chain: "raw_prerouting".to_owned(),
             comment: format!("raw-drop-v4mapped-{dir}"),
             exprs,
+        });
+    }
+
+    // Стадия 2 (P2 Multi-Tenant VRF-Lite): ct zone set iif map @vrf_iface_to_zone (slave Pass 1 + master Pass 2)
+    if !ir.vrf_iface_to_zone.is_empty() {
+        rules.push(NftRuleSpec {
+            chain: "raw_prerouting".to_owned(),
+            comment: "p2-vrf-ct-zone-iif".to_owned(),
+            exprs: vec![
+                NftExpr::MetaLoad {
+                    key: MetaKey::IifName,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::LookupMap {
+                    set_name: "vrf_iface_to_zone".to_owned(),
+                    sreg: NFT_REG_1,
+                    dreg: NFT_REG_2,
+                },
+                NftExpr::CtSetZone { sreg: NFT_REG_2 },
+            ],
         });
     }
 
@@ -1842,6 +1923,7 @@ pub fn compile_policy_to_nft(
         table_name: table_name.to_owned(),
         table_family: NFPROTO_INET,
         sets,
+        maps,
         flowtables,
         chains,
         rules,

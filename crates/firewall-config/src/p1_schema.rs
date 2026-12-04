@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
+use crate::p2_schema::{DnsRecursorEngine, RustRecursorConfig};
 use crate::schema::{AddressFamily, L4Proto, PortRange};
 
 const fn default_true() -> bool {
@@ -470,6 +471,9 @@ pub struct BgpNeighborConfig {
     pub rtbh_community: Option<String>,
     #[serde(default)]
     pub flowspec_tx: bool,
+    /// P2: приёмник `BGP FlowSpec RX` (RFC 8955/8956) строго под `Policy Guard`.
+    #[serde(default)]
+    pub flowspec_rx: bool,
 }
 
 const fn default_gtsm_hops() -> u8 {
@@ -553,6 +557,9 @@ pub struct DynamicRoutingConfig {
     pub bgp: BgpConfig,
     #[serde(default)]
     pub ospf: OspfConfig,
+    /// P2: явно разрешённые тенантные VRF, в таблицы которых `BIRD 2` может синхронизировать маршруты (без `protocol pipe`).
+    #[serde(default)]
+    pub allowed_tenant_vrfs: Vec<String>,
 }
 
 // ============================================================================
@@ -565,6 +572,8 @@ pub enum QosProfileKind {
     #[default]
     FairAqm,
     SlaHierarchical,
+    /// P2: lockless egress-only `eBPF EDT` (`BPF_SKB_TSTAMP_DELIVERY_MONO` + `mq` + `sch_fq`, `QOS-04`).
+    HighSpeedEdt,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,6 +904,12 @@ pub struct DnsProxyConfig {
     pub dot_port: u16,
     #[serde(default)]
     pub profiles: Vec<DnsProfileConfig>,
+    /// P2: выбор рекурсивного движка (`unbound_loopback` | `hickory_recursor`).
+    #[serde(default)]
+    pub recursor_engine: DnsRecursorEngine,
+    /// P2: параметры встроенного safe-Rust итеративного `DNSSEC`-рекурсора.
+    #[serde(default)]
+    pub rust_recursor: RustRecursorConfig,
 }
 
 fn default_unbound_upstream() -> String {
@@ -911,6 +926,8 @@ impl Default for DnsProxyConfig {
             unbound_upstream: default_unbound_upstream(),
             dot_port: default_dot_port(),
             profiles: Vec::new(),
+            recursor_engine: DnsRecursorEngine::UnboundLoopback,
+            rust_recursor: RustRecursorConfig::default(),
         }
     }
 }

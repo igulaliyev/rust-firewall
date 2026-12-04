@@ -7,6 +7,7 @@ pub mod genl_wireguard_ethtool;
 pub mod nflog_trace;
 pub mod nfqueue;
 pub mod nft_batch;
+pub mod nft_bridge;
 pub mod nft_compiler;
 pub mod nft_compiler_p1;
 pub mod nft_expr;
@@ -33,22 +34,27 @@ pub use nfqueue::{
     encode_nfq_config_bind_msg, encode_nfq_config_params_msg, encode_nfq_verdict_msg,
 };
 pub use nft_batch::NftNetlinkClient;
+pub use nft_bridge::{
+    BRIDGE_DHCP_SNOOP_NFLOG_GROUP, compile_bridge_table, encode_dai_v4_key, encode_ndp_v6_key,
+};
 pub use nft_compiler::{
-    CompiledNftTable, NftChainHook, NftChainSpec, NftCompileEnv, NftFlowtableSpec, NftRuleSpec,
-    NftSetSpec, NftraceFilter, SetElemSpec, build_bootstrap_lockdown_table, compile_arp_table,
-    compile_policy_to_nft,
+    CompiledNftTable, MapElemSpec, NftChainHook, NftChainSpec, NftCompileEnv, NftFlowtableSpec,
+    NftMapSpec, NftRuleSpec, NftSetSpec, NftraceFilter, SetElemSpec,
+    build_bootstrap_lockdown_table, compile_arp_table, compile_policy_to_nft,
 };
 pub use nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas, iter_nlmsgs};
 pub use rt_reconciler::{
-    ReconcilePlan, RpdbRuleSpec, RtNetlinkClient, TABLE_MULTI_WAN_BLACKHOLE, build_reconcile_plan,
-    build_seven_tier_rpdb, encode_rpdb_rule_msg,
+    MacFlapAlert, MacFlapTracker, ReconcilePlan, RpdbRuleSpec, RtNetlinkClient,
+    TABLE_MULTI_WAN_BLACKHOLE, build_p2_vrf_rpdb, build_reconcile_plan, build_seven_tier_rpdb,
+    encode_link_xdp_attach_msg, encode_rpdb_rule_msg,
 };
 pub use tc_netlink::{
-    TC_PREF_LOOP_SKIP_BASE, TC_PREF_PORT_MIRROR_BASE, TC_PREF_QOS_CTINFO_BASE,
-    TC_PREF_STORM_CONTROL_BASE, TcFilterPlanItem, TcNetlinkClient, TcReconcilePlan, build_tc_plan,
-    encode_cake_qdisc_msg, encode_clsact_qdisc_msg, encode_fq_codel_leaf_msg, encode_htb_class_msg,
+    TC_PREF_EBPF_TELEMETRY_BASE, TC_PREF_LOOP_SKIP_BASE, TC_PREF_PORT_MIRROR_BASE,
+    TC_PREF_QOS_CTINFO_BASE, TC_PREF_STORM_CONTROL_BASE, TcFilterPlanItem, TcNetlinkClient,
+    TcReconcilePlan, build_tc_plan, encode_cake_qdisc_msg, encode_clsact_qdisc_msg,
+    encode_fq_codel_leaf_msg, encode_fq_root_qdisc_msg, encode_htb_class_msg,
     encode_htb_root_qdisc_msg, encode_matchall_ctinfo_filter_msg, encode_matchall_gact_drop_msg,
-    encode_matchall_mirred_filter_msg,
+    encode_matchall_mirred_filter_msg, encode_tc_bpf_filter_msg,
 };
 pub use xfrm_netlink::{XfrmNetlinkClient, XfrmPolicySpec, encode_xfrm_newpolicy_msg};
 
@@ -672,5 +678,203 @@ mod tests {
             ))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn compiles_p2_bridge_table_vrf_lite_ct_zone_rpdb_pref160_and_tc_bpf_xdp() {
+        let mut cfg = empty_test_config("gw-p2", "cl-p2");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "ta".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: BogonsFilterMode::None,
+            },
+            ZoneConfig {
+                name: "tb".to_owned(),
+                role: ZoneRole::Dmz,
+                default_intra_zone_deny: true,
+                bogons_filter: BogonsFilterMode::None,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "br0".to_owned(),
+                kind: InterfaceKind::Bridge,
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth1".to_owned(),
+                kind: InterfaceKind::Physical,
+                master_bridge: Some("br0".to_owned()),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "vrf-a".to_owned(),
+                kind: InterfaceKind::VrfTenant,
+                vrf_table_id: Some(1001),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "vrf-b".to_owned(),
+                kind: InterfaceKind::VrfTenant,
+                vrf_table_id: Some(1002),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "br0.100".to_owned(),
+                kind: InterfaceKind::BridgeSvi,
+                parent: Some("br0".to_owned()),
+                vlan_id: Some(100),
+                zone: Some("ta".to_owned()),
+                master_vrf: Some("vrf-a".to_owned()),
+                node_addresses: vec![net("10.0.0.1/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth2".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("tb".to_owned()),
+                master_vrf: Some("vrf-b".to_owned()),
+                node_addresses: vec![net("10.0.0.1/24")],
+                ..Default::default()
+            },
+        ];
+        cfg.cluster_shared
+            .bridge_profiles
+            .push(firewall_config::BridgeProfileConfig {
+                bridge: "br0".to_owned(),
+                ports: vec![firewall_config::BridgePortSecurityConfig {
+                    name: "eth1".to_owned(),
+                    dai: true,
+                    dhcp_snooping: true,
+                    ra_guard: true,
+                    ndp_inspection: true,
+                    port_isolation: true,
+                    ..Default::default()
+                }],
+                static_bindings: vec![firewall_config::StaticBridgeBindingConfig {
+                    port: "eth1".to_owned(),
+                    mac: "52:54:00:11:22:33".to_owned(),
+                    ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 50)),
+                }],
+                ..Default::default()
+            });
+        cfg.cluster_shared.tenant_vrfs = vec![
+            firewall_config::TenantVrfConfig {
+                name: "vrf-a".to_owned(),
+                vrf_id: 1,
+                table_id: 1001,
+                interfaces: vec!["br0.100".to_owned()],
+                fail_closed_unreachable: true,
+            },
+            firewall_config::TenantVrfConfig {
+                name: "vrf-b".to_owned(),
+                vrf_id: 2,
+                table_id: 1002,
+                interfaces: vec!["eth2".to_owned()],
+                fail_closed_unreachable: true,
+            },
+        ];
+        cfg.cluster_shared
+            .flowspec_rx_rules
+            .push(firewall_config::FlowSpecRuleConfig {
+                id: "fs-ddos".to_owned(),
+                family: AddressFamily::Ipv4,
+                src_prefix: None,
+                dst_prefix: net("198.51.100.88/32"),
+                protocol: Some(L4Proto::Udp),
+                dst_port: Some(123),
+                action: firewall_config::FlowSpecAction::Drop,
+            });
+        cfg.cluster_shared.qos.interfaces = vec![firewall_config::QosInterfaceConfig {
+            interface: "eth2".to_owned(),
+            profile: firewall_config::QosProfileKind::HighSpeedEdt,
+            egress_kbps: 10_000_000,
+            ingress_kbps: None,
+            overhead_bytes: 0,
+            vrf_ct_zone: 2,
+            sla_classes: vec![],
+        }];
+
+        let ir = match compile_policy(&cfg, &CompileContext::default()) {
+            Ok(i) => i,
+            Err(e) => panic!("compile_policy P2 failed: {e:?}"),
+        };
+
+        // 1. table bridge firewall (`IFACE-05`): первым правилом ip6 nexthdr 44 drop
+        let br_tbl = compile_bridge_table(&ir, "firewall");
+        assert_eq!(br_tbl.table_family, crate::uapi::NFPROTO_BRIDGE);
+        assert_eq!(
+            br_tbl.rules.first().map(|r| r.comment.as_str()),
+            Some("p2-bridge-drop-ipv6-frag-rfc6980")
+        );
+        assert!(
+            br_tbl
+                .sets
+                .iter()
+                .any(|s| s.name == "dai_bindings_v4" && s.key_len == 28)
+        );
+        assert!(
+            br_tbl
+                .sets
+                .iter()
+                .any(|s| s.name == "ndp_bindings_v6" && s.key_len == 40)
+        );
+
+        // 2. table inet firewall: карта @vrf_iface_to_zone + flowspec_ingress
+        let inet_tbl = match compile_policy_to_nft(&ir, &NftCompileEnv::default(), "firewall") {
+            Ok(t) => t,
+            Err(e) => panic!("compile inet P2 failed: {e}"),
+        };
+        assert!(
+            inet_tbl
+                .maps
+                .iter()
+                .any(|m| m.name == "vrf_iface_to_zone" && m.elements.len() == 4)
+        );
+        assert!(
+            inet_tbl
+                .rules
+                .iter()
+                .any(|r| r.comment == "p2-vrf-ct-zone-iif")
+        );
+        assert!(inet_tbl.chains.iter().any(|c| c.name == "flowspec_ingress"));
+
+        // 3. P2 VRF-Lite RPDB: pref 160 lookup local (без pref 0!), pref 150 l3mdev
+        let rpdb = build_p2_vrf_rpdb(&ir.network, &ir.routing, &ir.tenant_vrfs);
+        assert!(!rpdb.iter().any(|r| r.priority == 0));
+        assert!(rpdb.iter().any(|r| r.priority == 150 && r.l3mdev));
+        assert!(
+            rpdb.iter()
+                .any(|r| r.priority == 160 && r.table_id == crate::uapi::RT_TABLE_LOCAL)
+        );
+        for rule in &rpdb {
+            assert!(iter_nlmsgs(&encode_rpdb_rule_msg(rule, 77)).is_ok());
+        }
+
+        // 4. MacFlapTracker, TC HighSpeedEdt, TC BPF filter, XDP attach
+        let mut flap = MacFlapTracker::new(2);
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        assert!(flap.observe(mac, "eth1", 100).is_none());
+        assert!(flap.observe(mac, "eth2", 100).is_none());
+        let alert = flap.observe(mac, "eth1", 100);
+        assert!(alert.is_some());
+
+        let tc_plan = build_tc_plan(&ir.qos, &ir.mirroring, &ir.l2_storm_control);
+        assert!(tc_plan.qdiscs.iter().any(|(_, k)| k == "fq"));
+        assert!(iter_nlmsgs(&encode_fq_root_qdisc_msg(2, 10)).is_ok());
+        assert!(
+            iter_nlmsgs(&encode_tc_bpf_filter_msg(
+                2,
+                false,
+                TC_PREF_EBPF_TELEMETRY_BASE,
+                5,
+                "rtt_mon",
+                11
+            ))
+            .is_ok()
+        );
+        assert!(iter_nlmsgs(&encode_link_xdp_attach_msg(2, 6, false, 12)).is_ok());
     }
 }

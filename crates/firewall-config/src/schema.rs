@@ -10,6 +10,10 @@ use crate::p1_schema::{
     MirroringConfig, MultiWanRoutingConfig, ProxyNeighborConfig, QosConfig, StormControlConfig,
     TelemetryAnalyticsConfig, TiDnsConfig, WireguardConfig, XdrPostureConfig,
 };
+use crate::p2_schema::{
+    BridgeProfileConfig, EbpfAccelerationConfig, FlowSpecRuleConfig, InterVrfLeakRouteConfig,
+    P2EnforcementMode, TenantVrfConfig,
+};
 
 /// Эталонный аппаратный профиль из раздела 12.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +127,17 @@ pub struct ClusterSharedConfig {
     pub xdr_posture: XdrPostureConfig,
     #[serde(default)]
     pub ha: HaClusterConfig,
+    // ---- Расширения P2 ----
+    #[serde(default)]
+    pub bridge_profiles: Vec<BridgeProfileConfig>,
+    #[serde(default)]
+    pub tenant_vrfs: Vec<TenantVrfConfig>,
+    #[serde(default)]
+    pub inter_vrf_leaks: Vec<InterVrfLeakRouteConfig>,
+    #[serde(default)]
+    pub flowspec_rx_rules: Vec<FlowSpecRuleConfig>,
+    #[serde(default)]
+    pub ebpf: EbpfAccelerationConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +147,7 @@ pub enum DefaultAction {
     Deny,
 }
 
-/// Тип сетевого интерфейса (`P0` + `P1 Enterprise` `Interface DAG`).
+/// Тип сетевого интерфейса (`P0` + `P1 Enterprise` + `P2` `Interface DAG`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceKind {
@@ -148,6 +163,12 @@ pub enum InterfaceKind {
     VrfMgmt,
     VrfTelemetry,
     Erspan,
+    /// P2: программный `VLAN-aware Bridge` или `Transparent Bridge`.
+    Bridge,
+    /// P2: L3-интерфейс `SVI` (`br0.<vid>`) поверх `Bridge`.
+    BridgeSvi,
+    /// P2: тенантный `VRF-Lite` (`table_id: 1000..=1999`, `vrf_id: 1..=4095`).
+    VrfTenant,
 }
 
 /// Политика входящего L4-трафика к `floating_vip` на самом шлюзе.
@@ -206,9 +227,12 @@ pub struct InterfaceConfig {
     pub wan_slaac: bool,
     #[serde(default)]
     pub ipv6_ra_server: bool,
-    /// Для `VrfMgmt`/`VrfTelemetry` slave-интерфейсов: привязка к master `"vrf-mgmt"` / `"vrf-telemetry"`.
+    /// Для `VrfMgmt`/`VrfTelemetry`/`VrfTenant` slave-интерфейсов: привязка к master VRF.
     #[serde(default)]
     pub master_vrf: Option<String>,
+    /// P2: имя master-моста (`InterfaceKind::Bridge`), если интерфейс является slave-портом моста.
+    #[serde(default)]
+    pub master_bridge: Option<String>,
     /// Параметры агрегации портов (`InterfaceKind::Bond`).
     #[serde(default)]
     pub bond: Option<BondConfig>,
@@ -244,6 +268,7 @@ impl Default for InterfaceConfig {
             wan_slaac: false,
             ipv6_ra_server: false,
             master_vrf: None,
+            master_bridge: None,
             bond: None,
             wireguard: None,
             xfrm_if_id: None,
@@ -414,12 +439,15 @@ pub struct UrlObjectConfig {
     pub patterns: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityObjectConfig {
     pub id: String,
     #[serde(default)]
     pub subjects: Vec<String>,
+    /// P2: машинные идентичности `SPIFFE ID` (`spiffe://<trust-domain>/<path>`).
+    #[serde(default)]
+    pub spiffe_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,7 +463,7 @@ const fn default_revoke_mode_immediate() -> RevokeMode {
     RevokeMode::Immediate
 }
 
-/// Однородная группа объектов (`Object DAG`, глубина `<= 4`).
+/// Однородная группа объектов (`Object DAG`, глубина `<= 4`) + P2 динамическая выборка `tag_selector`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectGroupConfig {
@@ -443,6 +471,16 @@ pub struct ObjectGroupConfig {
     pub kind: ObjectKind,
     #[serde(default)]
     pub members: Vec<String>,
+    /// P2: динамический предикат тегов (`env:prod AND role:web AND NOT tier:dev`) для `ObjectKind::Address`.
+    #[serde(default)]
+    pub tag_selector: Option<String>,
+    /// Максимальное число элементов при разрешении `tag_selector`.
+    #[serde(default = "default_group_max_entries")]
+    pub max_entries: usize,
+}
+
+const fn default_group_max_entries() -> usize {
+    4096
 }
 
 /// Маршрутизируемый NAT-пул на WAN (`routed_nat_pools` — не входит в `local`/`INPUT`).
@@ -786,6 +824,15 @@ pub struct ManagementAuthConfig {
     pub ssh: SshPortalConfig,
     #[serde(default)]
     pub users: Vec<AdminUserConfig>,
+    /// P2: прогрессивная привязка браузерной сессии `W3C DBSC` поверх `RFC 8705 x5t#S256`.
+    #[serde(default)]
+    pub dbsc_p2_mode: P2EnforcementMode,
+    /// P2: `RFC 9449 DPoP` для API/CLI токенов поверх `RFC 8705 x5t#S256`.
+    #[serde(default)]
+    pub dpop_p2_mode: P2EnforcementMode,
+    /// P2: поддержка постквантовых аппаратных ключей `CTAP 2.3 ML-DSA-65` (COSE alg `-49`).
+    #[serde(default)]
+    pub ctap23_mldsa65_enabled: bool,
 }
 
 fn default_vrf_mgmt() -> String {
@@ -801,6 +848,9 @@ impl Default for ManagementAuthConfig {
             web_portal: WebPortalConfig::default(),
             ssh: SshPortalConfig::default(),
             users: Vec::new(),
+            dbsc_p2_mode: P2EnforcementMode::Disabled,
+            dpop_p2_mode: P2EnforcementMode::Disabled,
+            ctap23_mldsa65_enabled: false,
         }
     }
 }
@@ -936,6 +986,11 @@ pub fn empty_test_config(node_id: &str, cluster_id: &str) -> FirewallConfig {
             telemetry: TelemetryAnalyticsConfig::default(),
             xdr_posture: XdrPostureConfig::default(),
             ha: HaClusterConfig::default(),
+            bridge_profiles: Vec::new(),
+            tenant_vrfs: Vec::new(),
+            inter_vrf_leaks: Vec::new(),
+            flowspec_rx_rules: Vec::new(),
+            ebpf: EbpfAccelerationConfig::default(),
         },
     }
 }

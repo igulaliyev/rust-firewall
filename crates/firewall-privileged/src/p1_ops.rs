@@ -249,6 +249,7 @@ pub fn exec_apply_tc_and_rpdb(
                 firewall_config::QosProfileKind::SlaHierarchical => {
                     tc.apply_htb_sla_qdisc(ifidx, q)?
                 }
+                firewall_config::QosProfileKind::HighSpeedEdt => tc.apply_fq_root_qdisc(ifidx)?,
             }
             if q.ingress_kbps.is_some() {
                 tc.add_qos_ctinfo_filter(

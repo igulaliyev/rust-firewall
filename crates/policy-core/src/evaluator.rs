@@ -120,12 +120,219 @@ pub struct EvaluationTrace {
     /// Назначенный класс QoS (`qos_class_id`).
     #[serde(default)]
     pub assigned_qos_class: Option<u8>,
+    /// P2 Multi-Tenant VRF-Lite: назначенная зона conntrack (`@vrf_iface_to_zone`, `0` = default VRF).
+    #[serde(default)]
+    pub assigned_ct_zone: u16,
     pub reason: String,
+}
+
+/// Входной L2-кадр для эталонной проверки `P2 table bridge firewall` (`IFACE-05`, `L2-01..05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulatedBridgeFrame {
+    pub bridge: String,
+    pub ingress_port: String,
+    pub egress_port: Option<String>,
+    pub src_mac: [u8; 6],
+    pub ethertype: u16,
+    pub vlan_id: Option<u16>,
+    pub is_ipv6_fragment: bool,
+    pub icmpv6_type: Option<u8>,
+    pub udp_ports: Option<(u16, u16)>,
+    pub arp_sender_mac: Option<[u8; 6]>,
+    pub arp_sender_ip: Option<Ipv4Addr>,
+    pub src_ipv6: Option<Ipv6Addr>,
+}
+
+/// Решение эталонного L2-симулятора `table bridge firewall`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeDecision {
+    pub verdict: Verdict,
+    pub reason: String,
+    pub snoop_to_nflog: bool,
+}
+
+/// Эталонно проверяет L2-кадр против `PolicyIr::bridge_profiles` (строго без `br_netfilter`).
+#[must_use]
+pub fn evaluate_bridge_frame(
+    ir: &PolicyIr,
+    frame: &SimulatedBridgeFrame,
+    dynamic_dai_bindings: &BTreeSet<(String, [u8; 6], IpAddr)>,
+) -> BridgeDecision {
+    let Some(bp) = ir.bridge_profiles.iter().find(|b| b.bridge == frame.bridge) else {
+        return BridgeDecision {
+            verdict: Verdict::Drop,
+            reason: format!("профиль моста '{}' не найден", frame.bridge),
+            snoop_to_nflog: false,
+        };
+    };
+
+    // Правило №1 (`IFACE-05`, RFC 6980 / RFC 7113): безусловный отброс IPv6-фрагментов на L2!
+    if bp.drop_ipv6_fragments_in_bridge && frame.ethertype == 0x86DD && frame.is_ipv6_fragment {
+        return BridgeDecision {
+            verdict: Verdict::Drop,
+            reason: "table bridge: безусловный сброс IPv6-фрагмента (RFC 6980/7113)".to_owned(),
+            snoop_to_nflog: false,
+        };
+    }
+
+    let in_port = bp.ports.iter().find(|p| p.name == frame.ingress_port);
+    let out_port = frame
+        .egress_port
+        .as_deref()
+        .and_then(|ep| bp.ports.iter().find(|p| p.name == ep));
+
+    // Ядерная изоляция портов (`port_isolation` / PVLAN)
+    if let (Some(ip), Some(op)) = (in_port, out_port)
+        && ip.port_isolation
+        && op.port_isolation
+        && ip.name != op.name
+    {
+        return BridgeDecision {
+            verdict: Verdict::Drop,
+            reason: "port_isolation: запрещён трафик между изолированными access-портами"
+                .to_owned(),
+            snoop_to_nflog: false,
+        };
+    }
+
+    let Some(port) = in_port else {
+        return BridgeDecision {
+            verdict: Verdict::Allow,
+            reason: "порт не ограничен политикой моста".to_owned(),
+            snoop_to_nflog: false,
+        };
+    };
+
+    // IPv6 RA Guard (`mitm6`): nd-router-advert (134) / nd-redirect (137)
+    if port.ra_guard
+        && !port.trusted_ra
+        && frame.ethertype == 0x86DD
+        && matches!(frame.icmpv6_type, Some(134 | 137))
+    {
+        return BridgeDecision {
+            verdict: Verdict::Drop,
+            reason: "IPv6 RA Guard: сброс Rogue RA/Redirect с untrusted-порта".to_owned(),
+            snoop_to_nflog: false,
+        };
+    }
+
+    // DHCPv4 (UDP 67->68) / DHCPv6 (UDP 547->546) Snooping & Guard
+    let is_dhcp_server_reply = matches!(frame.udp_ports, Some((67, 68) | (547, 546)));
+    if is_dhcp_server_reply {
+        if port.trusted_dhcp {
+            return BridgeDecision {
+                verdict: Verdict::Allow,
+                reason: "DHCP Snooping: ответ с trusted_dhcp отправлен в nflog и пропущен"
+                    .to_owned(),
+                snoop_to_nflog: true,
+            };
+        }
+        if port.dhcp_snooping {
+            return BridgeDecision {
+                verdict: Verdict::Drop,
+                reason: "L2_ROGUE_DHCP: сброс ответа DHCP/DHCPv6 сервера с untrusted-порта"
+                    .to_owned(),
+                snoop_to_nflog: false,
+            };
+        }
+    }
+
+    // DAI (Dynamic ARP Inspection) + проверка sha == ether saddr (`L2-01`)
+    if port.dai && !port.trusted_dhcp && frame.ethertype == 0x0806 {
+        let Some(sha) = frame.arp_sender_mac else {
+            return BridgeDecision {
+                verdict: Verdict::Drop,
+                reason: "DAI: отсутствует ARP sender MAC".to_owned(),
+                snoop_to_nflog: false,
+            };
+        };
+        if sha != frame.src_mac {
+            return BridgeDecision {
+                verdict: Verdict::Drop,
+                reason: "DAI: arp saddr ether != ether saddr".to_owned(),
+                snoop_to_nflog: false,
+            };
+        }
+        let Some(spa) = frame.arp_sender_ip else {
+            return BridgeDecision {
+                verdict: Verdict::Drop,
+                reason: "DAI: отсутствует ARP sender IP".to_owned(),
+                snoop_to_nflog: false,
+            };
+        };
+        let ip_addr = IpAddr::V4(spa);
+        let static_match = bp.static_bindings.iter().any(|b| {
+            b.port == frame.ingress_port
+                && b.ip == ip_addr
+                && policy_ir::parse_mac_str(&b.mac) == Some(frame.src_mac)
+        });
+        let dyn_match =
+            dynamic_dai_bindings.contains(&(frame.ingress_port.clone(), frame.src_mac, ip_addr));
+        if !static_match && !dyn_match {
+            return BridgeDecision {
+                verdict: Verdict::Drop,
+                reason: format!(
+                    "DAI: ARP от ({}, {spa}) не найден в таблице привязок",
+                    frame.ingress_port
+                ),
+                snoop_to_nflog: false,
+            };
+        }
+    }
+
+    // NDP Inspection (nd-neighbor-advert = 136)
+    if port.ndp_inspection
+        && !port.trusted_ra
+        && frame.ethertype == 0x86DD
+        && frame.icmpv6_type == Some(136)
+        && let Some(src6) = frame.src_ipv6
+    {
+        let ip_addr = IpAddr::V6(src6);
+        let static_match = bp.static_bindings.iter().any(|b| {
+            b.port == frame.ingress_port
+                && b.ip == ip_addr
+                && policy_ir::parse_mac_str(&b.mac) == Some(frame.src_mac)
+        });
+        let dyn_match =
+            dynamic_dai_bindings.contains(&(frame.ingress_port.clone(), frame.src_mac, ip_addr));
+        if !static_match && !dyn_match {
+            return BridgeDecision {
+                verdict: Verdict::Drop,
+                reason: format!(
+                    "NDP Inspection: NA от ({}, {src6}) не найден в таблице привязок",
+                    frame.ingress_port
+                ),
+                snoop_to_nflog: false,
+            };
+        }
+    }
+
+    BridgeDecision {
+        verdict: Verdict::Allow,
+        reason: "table bridge: кадр прошёл L2 First-Hop Security".to_owned(),
+        snoop_to_nflog: false,
+    }
 }
 
 /// Эталонно прогоняет пакет `pkt` через скомпилированный `PolicyIr` и среду `env`.
 #[must_use]
 pub fn evaluate_packet(
+    ir: &PolicyIr,
+    env: &RuntimeEvaluationEnv,
+    pkt: &SimulatedPacket,
+) -> EvaluationTrace {
+    let mut trace = evaluate_packet_inner(ir, env, pkt);
+    if let Some(&ct_zone) = ir.vrf_iface_to_zone.get(&pkt.ingress_iface) {
+        trace.assigned_ct_zone = ct_zone;
+    } else if let Some(ref vrf) = pkt.vrf_name
+        && let Some(&ct_zone) = ir.vrf_iface_to_zone.get(vrf)
+    {
+        trace.assigned_ct_zone = ct_zone;
+    }
+    trace
+}
+
+fn evaluate_packet_inner(
     ir: &PolicyIr,
     env: &RuntimeEvaluationEnv,
     pkt: &SimulatedPacket,
@@ -182,7 +389,14 @@ pub fn evaluate_packet(
         );
     }
 
-    let is_vrf_master = in_iface.is_some_and(|i| i.kind == firewall_config::InterfaceKind::VrfMgmt);
+    let is_vrf_master = in_iface.is_some_and(|i| {
+        matches!(
+            i.kind,
+            firewall_config::InterfaceKind::VrfMgmt
+                | firewall_config::InterfaceKind::VrfTelemetry
+                | firewall_config::InterfaceKind::VrfTenant
+        )
+    });
     let is_vrf_member = is_vrf_master || in_iface.is_some_and(|i| i.master_vrf.is_some());
     if !is_vrf_master && pkt.src_ip == pkt.dst_ip {
         return drop_trace(
@@ -1839,6 +2053,7 @@ fn make_trace(
         assigned_wan_mark: None,
         assigned_ips_mark: 0,
         assigned_qos_class: None,
+        assigned_ct_zone: 0,
         reason: reason.into(),
     }
 }

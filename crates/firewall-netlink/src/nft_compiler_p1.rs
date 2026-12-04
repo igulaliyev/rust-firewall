@@ -25,9 +25,9 @@ use crate::uapi::{
     MARK_FLOW_ORIGIN_WAN, MARK_IPS_BYPASS, MARK_IPS_DEEP_DPI_REQ, MARK_IPS_L7_GUARD_REQ,
     MARK_IPS_MASK, MARK_IPS_NO_FASTPATH, MARK_STRICT_OVERRIDE, MARK_WAN_BLACKHOLE,
     META_IPS_VERDICT_PENDING, NF_ACCEPT, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_PRE_ROUTING,
-    NF_IP_PRI_IPS_FORWARD, NF_IP_PRI_IPS_MARK_COMMIT, NF_IP_PRI_MANGLE, NFPROTO_IPV4, NFPROTO_IPV6,
-    NFT_CT_STATE_ESTABLISHED, NFT_CT_STATE_RELATED, NFT_REG_1, NFT_REG_2, NFT_SET_INTERVAL,
-    NFT_TYPE_IP6ADDR, NFT_TYPE_IPADDR,
+    NF_IP_PRI_FLOWSPEC, NF_IP_PRI_IPS_FORWARD, NF_IP_PRI_IPS_MARK_COMMIT, NF_IP_PRI_MANGLE,
+    NFPROTO_IPV4, NFPROTO_IPV6, NFT_CT_STATE_ESTABLISHED, NFT_CT_STATE_RELATED, NFT_REG_1,
+    NFT_REG_2, NFT_SET_INTERVAL, NFT_TYPE_IP6ADDR, NFT_TYPE_IPADDR,
 };
 
 pub const SPLIT_PATH_NFLOG_GROUP: u16 = 20;
@@ -72,6 +72,20 @@ pub fn append_p1_chains_and_rules(
 
         emit_mangle_prerouting(ir, env, ifaces_by_zone, rules);
         emit_mangle_output(ir, rules);
+    }
+
+    // 1б. P2 BGP FlowSpec RX (`flowspec_ingress`, `NF_IP_PRI_FLOWSPEC = -250`, строго при наличии правил)
+    if !ir.flowspec_rx_rules.is_empty() {
+        chains.push(NftChainSpec {
+            name: "flowspec_ingress".to_owned(),
+            hook: Some(NftChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_PRE_ROUTING,
+                priority: NF_IP_PRI_FLOWSPEC,
+                policy: NF_ACCEPT,
+            }),
+        });
+        emit_flowspec_rx_rules(ir, rules);
     }
 
     // 2. Двухконтурный IPS: `ips_forward` (prio 5) + `ips_mark_commit` (prio 10, сентинел 0x80000000)
@@ -1092,5 +1106,169 @@ const fn l4_iana(p: L4Proto) -> u8 {
         L4Proto::Gre => 47,
         L4Proto::Esp => 50,
         L4Proto::Ah => 51,
+    }
+}
+
+/// Компилирует проверенные правила `BGP FlowSpec RX` (`ROUTE-03`) в цепочку `flowspec_ingress`.
+fn emit_flowspec_rx_rules(ir: &PolicyIr, rules: &mut Vec<NftRuleSpec>) {
+    for fs in &ir.flowspec_rx_rules {
+        let nfproto = match fs.family {
+            AddressFamily::Ipv4 => NFPROTO_IPV4,
+            AddressFamily::Ipv6 => NFPROTO_IPV6,
+        };
+        let mut exprs = vec![
+            NftExpr::MetaLoad {
+                key: MetaKey::NfProto,
+                dreg: NFT_REG_1,
+            },
+            NftExpr::Cmp {
+                sreg: NFT_REG_1,
+                op: CmpOp::Eq,
+                data: vec![nfproto],
+            },
+        ];
+
+        // Dst prefix match
+        match fs.dst_prefix {
+            IpNet::V4(v4) => {
+                let mask = v4.netmask().octets();
+                let net_addr = v4.network().octets();
+                exprs.push(NftExpr::PayloadLoad {
+                    base: PayloadBase::Network,
+                    offset: 16,
+                    len: 4,
+                    dreg: NFT_REG_1,
+                });
+                exprs.push(NftExpr::BitwiseMaskXor {
+                    sreg: NFT_REG_1,
+                    dreg: NFT_REG_1,
+                    len: 4,
+                    mask: mask.to_vec(),
+                    xor: vec![0; 4],
+                });
+                exprs.push(NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Eq,
+                    data: net_addr.to_vec(),
+                });
+            }
+            IpNet::V6(v6) => {
+                let mask = v6.netmask().octets();
+                let net_addr = v6.network().octets();
+                exprs.push(NftExpr::PayloadLoad {
+                    base: PayloadBase::Network,
+                    offset: 24,
+                    len: 16,
+                    dreg: NFT_REG_1,
+                });
+                exprs.push(NftExpr::BitwiseMaskXor {
+                    sreg: NFT_REG_1,
+                    dreg: NFT_REG_1,
+                    len: 16,
+                    mask: mask.to_vec(),
+                    xor: vec![0; 16],
+                });
+                exprs.push(NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Eq,
+                    data: net_addr.to_vec(),
+                });
+            }
+        }
+
+        if let Some(src_prefix) = fs.src_prefix {
+            match src_prefix {
+                IpNet::V4(v4) => {
+                    exprs.push(NftExpr::PayloadLoad {
+                        base: PayloadBase::Network,
+                        offset: 12,
+                        len: 4,
+                        dreg: NFT_REG_1,
+                    });
+                    exprs.push(NftExpr::BitwiseMaskXor {
+                        sreg: NFT_REG_1,
+                        dreg: NFT_REG_1,
+                        len: 4,
+                        mask: v4.netmask().octets().to_vec(),
+                        xor: vec![0; 4],
+                    });
+                    exprs.push(NftExpr::Cmp {
+                        sreg: NFT_REG_1,
+                        op: CmpOp::Eq,
+                        data: v4.network().octets().to_vec(),
+                    });
+                }
+                IpNet::V6(v6) => {
+                    exprs.push(NftExpr::PayloadLoad {
+                        base: PayloadBase::Network,
+                        offset: 8,
+                        len: 16,
+                        dreg: NFT_REG_1,
+                    });
+                    exprs.push(NftExpr::BitwiseMaskXor {
+                        sreg: NFT_REG_1,
+                        dreg: NFT_REG_1,
+                        len: 16,
+                        mask: v6.netmask().octets().to_vec(),
+                        xor: vec![0; 16],
+                    });
+                    exprs.push(NftExpr::Cmp {
+                        sreg: NFT_REG_1,
+                        op: CmpOp::Eq,
+                        data: v6.network().octets().to_vec(),
+                    });
+                }
+            }
+        }
+
+        if let Some(proto) = fs.protocol {
+            exprs.push(NftExpr::MetaLoad {
+                key: MetaKey::L4Proto,
+                dreg: NFT_REG_1,
+            });
+            exprs.push(NftExpr::Cmp {
+                sreg: NFT_REG_1,
+                op: CmpOp::Eq,
+                data: vec![l4_iana(proto)],
+            });
+        }
+        if let Some(dport) = fs.dst_port {
+            exprs.push(NftExpr::PayloadLoad {
+                base: PayloadBase::Transport,
+                offset: 2,
+                len: 2,
+                dreg: NFT_REG_1,
+            });
+            exprs.push(NftExpr::Cmp {
+                sreg: NFT_REG_1,
+                op: CmpOp::Eq,
+                data: dport.to_be_bytes().to_vec(),
+            });
+        }
+
+        match fs.action {
+            firewall_config::FlowSpecAction::Drop => {
+                exprs.push(NftExpr::Counter);
+                exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+            }
+            firewall_config::FlowSpecAction::RateLimitBps(bps) => {
+                // Грубая оценка пакетов/с (1500 Б/пакет), инвертированный limit сбрасывает превышение
+                let pps = (bps / 12_000).max(1);
+                exprs.push(NftExpr::Limit {
+                    rate: pps,
+                    unit_secs: 1,
+                    burst: u32::try_from(pps.min(100_000)).unwrap_or(100_000),
+                    invert: true,
+                });
+                exprs.push(NftExpr::Counter);
+                exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Drop));
+            }
+        }
+
+        rules.push(NftRuleSpec {
+            chain: "flowspec_ingress".to_owned(),
+            comment: format!("p2-flowspec-rx-{}", fs.id),
+            exprs,
+        });
     }
 }

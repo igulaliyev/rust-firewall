@@ -8,15 +8,23 @@
 use core::fmt;
 
 pub mod bird2;
+pub mod dhcp_snooper;
 pub mod kea_ctrl;
+pub mod mstpd;
 pub mod strongswan_vici;
 pub mod wan_prober;
 pub mod wireguard_rosenpass;
 
 pub use bird2::{
-    Bird2ControlClient, Bird2Reply, filter_rtbh_with_policy_guard, render_bird2_config,
+    Bird2ControlClient, Bird2Reply, filter_flowspec_rx_with_policy_guard,
+    filter_rtbh_with_policy_guard, render_bird2_config,
+};
+pub use dhcp_snooper::{
+    BindingSource, BindingSyncDiff, BridgeBindingTable, BridgeDaiBinding, MAX_BRIDGE_DAI_BINDINGS,
+    parse_dhcpv4_ack_frame, parse_dhcpv6_reply_frame,
 };
 pub use kea_ctrl::{DhcpLeaseRecord, KeaControlClient, build_kea4_hardening_limits};
+pub use mstpd::{MstpdCommand, MstpdControlClient, build_mstpd_commands};
 pub use strongswan_vici::{
     IpsecXfrmConnSpec, StrongSwanViciClient, ViciSectionItem, build_xfrm_load_conn_items,
     decode_vici_flat_kv, encode_vici_items,
@@ -165,10 +173,12 @@ mod tests {
                     export_policy: Some("pl-out".to_owned()),
                     rtbh_community: Some("64501:666".to_owned()),
                     flowspec_tx: true,
+                    flowspec_rx: true,
                 }],
                 rtbh_prefixes: vec![net("192.0.2.77/32")],
             },
             ospf: Default::default(),
+            allowed_tenant_vrfs: vec![],
         });
 
         let ir = match compile_policy(&cfg, &CompileContext::default()) {
@@ -397,5 +407,149 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn p2_mstpd_uds_dhcp_snooper_dual_source_and_flowspec_rx_guard() {
+        // 1. mstpd Zero-Shell UDS клиент
+        let profile = firewall_config::BridgeProfileConfig {
+            bridge: "br0".to_owned(),
+            ports: vec![firewall_config::BridgePortSecurityConfig {
+                name: "eth1".to_owned(),
+                bpdu_guard: true,
+                root_guard: true,
+                loop_guard: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let cmds = match build_mstpd_commands(&profile) {
+            Ok(c) => c,
+            Err(e) => panic!("build_mstpd_commands failed: {e}"),
+        };
+        assert!(cmds.iter().any(|c| c.verb == "setforcevers"));
+        assert!(cmds.iter().any(|c| c.verb == "setportbpduguard"));
+        assert!(cmds.iter().any(|c| c.verb == "setportrestrrole"));
+
+        let dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(e) => panic!("tempdir: {e}"),
+        };
+        let sock_path = dir.path().join("mstpd.sock");
+        let listener = match UnixListener::bind(&sock_path) {
+            Ok(l) => l,
+            Err(e) => panic!("bind mstpd mock: {e}"),
+        };
+        let expected_cmds = cmds.len();
+        let handle = thread::spawn(move || {
+            for _ in 0..expected_cmds {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut r = BufReader::new(match s.try_clone() {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    });
+                    let mut line = String::new();
+                    let _ = r.read_line(&mut line);
+                    let _ = s.write_all(b"OK\n");
+                }
+            }
+        });
+        let mclient = MstpdControlClient::new(&sock_path);
+        assert_eq!(
+            mclient.apply_bridge_profile(&profile).ok(),
+            Some(expected_cmds)
+        );
+        let _ = handle.join();
+
+        // 2. Двойной источник DAI: Kea UDS + пассивный разбор DHCPv4 ACK с trusted_dhcp
+        let mut table = BridgeBindingTable::new();
+        let kea_diff = table.ingest_kea_leases(
+            "eth1",
+            &[DhcpLeaseRecord {
+                ip_address: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 20)),
+                hw_address: "52:54:00:01:02:03".to_owned(),
+                hostname: String::new(),
+                subnet_id: 1,
+                valid_lft_sec: 1000,
+                option55_fingerprint: None,
+            }],
+            1000,
+        );
+        assert_eq!(kea_diff.added_v4.len(), 1);
+
+        // Собираем эталонный Ethernet + IPv4 + UDP (67->68) + DHCPv4 ACK кадр
+        let mut bootp = vec![0u8; 252];
+        bootp[0] = 2; // BOOTREPLY
+        bootp[1] = 1; // Ethernet
+        bootp[2] = 6; // hlen
+        bootp[16..20].copy_from_slice(&[10, 10, 0, 44]); // yiaddr
+        bootp[28..34].copy_from_slice(&[0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]); // chaddr
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]); // magic cookie
+        bootp[240..243].copy_from_slice(&[53, 1, 5]); // DHCPACK
+        bootp[243..249].copy_from_slice(&[51, 4, 0, 0, 0x0e, 0x10]); // lease 3600s
+        bootp[249] = 255; // end
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]); // dst mac
+        frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x01]); // src mac
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        let ip_len = u16::try_from(20 + 8 + bootp.len()).unwrap_or(280);
+        let mut ip_hdr = [
+            0x45, 0, 0, 0, 0, 1, 0, 0, 64, 17, 0, 0, 10, 10, 0, 1, 10, 10, 0, 44,
+        ];
+        ip_hdr[2..4].copy_from_slice(&ip_len.to_be_bytes());
+        frame.extend_from_slice(&ip_hdr);
+        frame.extend_from_slice(&67u16.to_be_bytes());
+        frame.extend_from_slice(&68u16.to_be_bytes());
+        frame.extend_from_slice(&u16::try_from(8 + bootp.len()).unwrap_or(260).to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(&bootp);
+
+        let snoop_diff = table.ingest_trusted_dhcp_frame("eth1", &frame, 1000);
+        assert!(snoop_diff.is_some());
+        assert!(table.contains(
+            "eth1",
+            [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc],
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 44)),
+        ));
+        let pruned = table.prune_expired(5000);
+        assert_eq!(pruned.removed_v4.len(), 2);
+
+        // 3. Policy Guard для BGP FlowSpec RX (`ROUTE-03`)
+        let (ok_fs, blk_fs) = filter_flowspec_rx_with_policy_guard(
+            &[
+                firewall_config::FlowSpecRuleConfig {
+                    id: "fs-good".to_owned(),
+                    family: AddressFamily::Ipv4,
+                    src_prefix: None,
+                    dst_prefix: net("198.51.100.77/32"),
+                    protocol: Some(firewall_config::L4Proto::Udp),
+                    dst_port: Some(53),
+                    action: firewall_config::FlowSpecAction::Drop,
+                },
+                firewall_config::FlowSpecRuleConfig {
+                    id: "fs-never-block".to_owned(),
+                    family: AddressFamily::Ipv4,
+                    src_prefix: None,
+                    dst_prefix: net("203.0.113.10/32"),
+                    protocol: None,
+                    dst_port: None,
+                    action: firewall_config::FlowSpecAction::Drop,
+                },
+                firewall_config::FlowSpecRuleConfig {
+                    id: "fs-too-broad".to_owned(),
+                    family: AddressFamily::Ipv4,
+                    src_prefix: None,
+                    dst_prefix: net("198.51.0.0/16"),
+                    protocol: None,
+                    dst_port: None,
+                    action: firewall_config::FlowSpecAction::Drop,
+                },
+            ],
+            &[net("203.0.113.10/32")],
+            &[net("192.168.250.0/24")],
+        );
+        assert_eq!(ok_fs.len(), 1);
+        assert_eq!(blk_fs.len(), 2);
     }
 }

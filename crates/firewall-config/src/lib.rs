@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod p1_schema;
+pub mod p2_schema;
 pub mod revision_ring;
 pub mod revocation_overlay;
 pub mod schema;
@@ -26,6 +27,12 @@ pub use p1_schema::{
     RpkiConfig, RpkiValidatorConfig, StickyMode, StormControlConfig, StormControlInterfaceConfig,
     TelemetryAnalyticsConfig, TelemetryPushConfig, TiDnsConfig, TiFeedConfig, TiFeedKind,
     WanGatewayConfig, WireguardConfig, WireguardPeerConfig, XdrPostureConfig,
+};
+pub use p2_schema::{
+    BridgeMcastRouterMode, BridgePortRole, BridgePortSecurityConfig, BridgeProfileConfig,
+    BridgeStpConfig, DnsRecursorEngine, DnssecTrustAnchorConfig, EbpfAccelerationConfig,
+    FlowSpecAction, FlowSpecRuleConfig, InterVrfLeakRouteConfig, P2EnforcementMode,
+    RustRecursorConfig, StaticBridgeBindingConfig, TenantVrfConfig,
 };
 pub use revision_ring::{
     BootRecoveryOutcome, MAX_LKG_CANDIDATES, MAX_RECOVERY_ATTEMPTS, MAX_RING_REVISIONS,

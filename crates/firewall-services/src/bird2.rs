@@ -11,7 +11,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use firewall_config::{
-    AddressFamily, BgpAuthMode, BgpHaStandbyMode, BgpRole, MaxPrefixAction, PrefixListConfig,
+    AddressFamily, BgpAuthMode, BgpHaStandbyMode, BgpRole, FlowSpecRuleConfig, MaxPrefixAction,
+    PrefixListConfig,
 };
 use ipnet::IpNet;
 use policy_ir::PolicyIr;
@@ -264,6 +265,43 @@ pub fn render_bird2_config(
                 let _ = writeln!(out, "        import limit {} action {act};", mp.limit);
             }
             let _ = writeln!(out, "    }};");
+            if n.flowspec_rx {
+                let fs_chan = match n.peer_ip {
+                    std::net::IpAddr::V4(_) => "flow4",
+                    std::net::IpAddr::V6(_) => "flow6",
+                };
+                let _ = writeln!(
+                    out,
+                    "    {fs_chan} {{ import limit 256 action disable; export none; }};"
+                );
+            }
+            let _ = writeln!(out, "}}");
+        }
+    }
+
+    // P2 Multi-Tenant VRF-Lite: пер-VRF таблицы `BIRD 2` строго БЕЗ `protocol pipe`
+    // (меж-VRF маршрутизация контролируется исключительно через Netfilter `filter_forward` ACL!).
+    for vrf_name in &dyn_cfg.allowed_tenant_vrfs {
+        if let Some(tv) = ir.tenant_vrfs.iter().find(|t| &t.name == vrf_name) {
+            validate_bird_ident(&tv.name)?;
+            let safe_vrf = sanitize_bird_ident(&tv.name);
+            let _ = writeln!(out, "ipv4 table t_vrf_{safe_vrf}_v4;");
+            let _ = writeln!(out, "ipv6 table t_vrf_{safe_vrf}_v6;");
+            let _ = writeln!(out, "protocol kernel kernel_vrf_{safe_vrf}_v4 {{");
+            let _ = writeln!(out, "    vrf \"{}\";", tv.name);
+            let _ = writeln!(out, "    kernel table {};", tv.table_id);
+            let _ = writeln!(
+                out,
+                "    ipv4 {{ table t_vrf_{safe_vrf}_v4; export all; import none; }};"
+            );
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "protocol kernel kernel_vrf_{safe_vrf}_v6 {{");
+            let _ = writeln!(out, "    vrf \"{}\";", tv.name);
+            let _ = writeln!(out, "    kernel table {};", tv.table_id);
+            let _ = writeln!(
+                out,
+                "    ipv6 {{ table t_vrf_{safe_vrf}_v6; export all; import none; }};"
+            );
             let _ = writeln!(out, "}}");
         }
     }
@@ -436,6 +474,44 @@ impl Bird2ControlClient {
     /// Read-only Looking Glass (`show protocols all`).
     pub fn show_protocols_all(&self) -> Result<Bird2Reply, ServiceError> {
         self.execute_command("show protocols all")
+    }
+}
+
+/// `Policy Guard` для приёмника `P2 BGP FlowSpec RX` (`ROUTE-03`):
+/// отсекает правила, задевающие `Never-Block Allowlist`, `vrf-mgmt`/`vrf-telemetry`/`ha-sync`,
+/// собственные адреса/VIP, IP BGP-пиров или слишком широкие префиксы (`< /24` IPv4, `< /48` IPv6).
+#[must_use]
+pub fn filter_flowspec_rx_with_policy_guard(
+    candidates: &[FlowSpecRuleConfig],
+    never_block_allowlist: &[IpNet],
+    protected_nets: &[IpNet],
+) -> (Vec<FlowSpecRuleConfig>, Vec<FlowSpecRuleConfig>) {
+    let mut allowed = Vec::new();
+    let mut blocked = Vec::new();
+    for rule in candidates {
+        let too_broad = match rule.dst_prefix {
+            IpNet::V4(v4) => v4.prefix_len() < 24,
+            IpNet::V6(v6) => v6.prefix_len() < 48,
+        };
+        let hits_guard = too_broad
+            || never_block_allowlist
+                .iter()
+                .chain(protected_nets.iter())
+                .any(|g| nets_overlap_local(*g, rule.dst_prefix));
+        if hits_guard {
+            blocked.push(rule.clone());
+        } else {
+            allowed.push(rule.clone());
+        }
+    }
+    (allowed, blocked)
+}
+
+fn nets_overlap_local(a: IpNet, b: IpNet) -> bool {
+    match (a, b) {
+        (IpNet::V4(x), IpNet::V4(y)) => x.contains(&y.network()) || y.contains(&x.network()),
+        (IpNet::V6(x), IpNet::V6(y)) => x.contains(&y.network()) || y.contains(&x.network()),
+        _ => false,
     }
 }
 

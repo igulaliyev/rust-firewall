@@ -242,8 +242,19 @@ pub fn compile_object_dag(
     for i in &shared.objects.identities {
         let p = format!("objects.identities.{}", i.id);
         register_global_object_id(&mut out.kind_by_id, &i.id, ObjectKind::Identity, &p, errors);
-        out.identity_sets
-            .insert(i.id.clone(), i.subjects.iter().cloned().collect());
+        let mut combined: BTreeSet<String> = i.subjects.iter().cloned().collect();
+        for spiffe in &i.spiffe_ids {
+            if let Err(msg) = validate_spiffe_id(spiffe) {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrInvalidSpiffeId,
+                    &p,
+                    msg,
+                ));
+            } else {
+                combined.insert(spiffe.clone());
+            }
+        }
+        out.identity_sets.insert(i.id.clone(), combined);
         ident_raw.insert(i.id.as_str(), i);
     }
     for sch in &shared.objects.schedules {
@@ -301,7 +312,7 @@ pub fn compile_object_dag(
     }
     for g in &shared.groups {
         if g.kind == ObjectKind::Address {
-            let expanded = expand_address_group(g, &addr_raw, &group_raw);
+            let expanded = expand_address_group(g, &addr_raw, &group_raw, errors);
             let id8 = short_stable_id8(&g.id);
             if let Some(prev) = seen_addr_id8.insert(id8.clone(), g.id.clone())
                 && prev != g.id
@@ -464,6 +475,7 @@ fn expand_address_group(
     group: &ObjectGroupConfig,
     addr_raw: &BTreeMap<&str, &AddressObjectConfig>,
     group_raw: &BTreeMap<&str, &ObjectGroupConfig>,
+    errors: &mut Vec<ValidationError>,
 ) -> CompiledAddressSet {
     let id8 = short_stable_id8(&group.id);
     let mut acc = CompiledAddressSet {
@@ -478,7 +490,174 @@ fn expand_address_group(
     };
     let mut seen_groups = BTreeSet::new();
     collect_addr_members(group, addr_raw, group_raw, &mut seen_groups, &mut acc, 1);
+
+    if let Some(selector) = &group.tag_selector {
+        let p = format!("groups.{}.tag_selector", group.id);
+        if group.max_entries == 0 || group.max_entries > 65_536 {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidTagSelector,
+                &p,
+                format!(
+                    "max_entries ({}) для tag_selector обязан быть в диапазоне 1..=65536",
+                    group.max_entries
+                ),
+            ));
+        } else {
+            match parse_tag_selector(selector) {
+                Ok(ast) => {
+                    for a in addr_raw.values() {
+                        if eval_tag_selector(&ast, &a.tags) {
+                            let sub = build_addr_set_from_object(a);
+                            acc.v4_cidrs.extend(sub.v4_cidrs);
+                            acc.v6_cidrs.extend(sub.v6_cidrs);
+                            acc.v4_ranges.extend(sub.v4_ranges);
+                            acc.v6_ranges.extend(sub.v6_ranges);
+                        }
+                    }
+                    let total = acc.v4_cidrs.len()
+                        + acc.v6_cidrs.len()
+                        + acc.v4_ranges.len()
+                        + acc.v6_ranges.len();
+                    if total > group.max_entries {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrInvalidTagSelector,
+                            &p,
+                            format!(
+                                "tag_selector '{}' вернул {total} элементов, что превышает лимит max_entries={}",
+                                selector, group.max_entries
+                            ),
+                        ));
+                    }
+                }
+                Err(msg) => {
+                    errors.push(ValidationError::new(
+                        ValidationCode::ErrInvalidTagSelector,
+                        &p,
+                        msg,
+                    ));
+                }
+            }
+        }
+    }
+
     acc
+}
+
+/// Проверяет корректность URI машинной идентичности `SPIFFE ID` (`spiffe://<trust-domain>/<path>`).
+pub fn validate_spiffe_id(uri: &str) -> Result<(), String> {
+    if uri.len() > 255 || !uri.is_ascii() || uri.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(format!(
+            "некорректный SPIFFE ID '{uri}': недопустимая длина или символы"
+        ));
+    }
+    let Some(rest) = uri.strip_prefix("spiffe://") else {
+        return Err(format!(
+            "SPIFFE ID '{uri}' обязан начинаться со схемы spiffe://"
+        ));
+    };
+    let Some((domain, path)) = rest.split_once('/') else {
+        return Err(format!(
+            "SPIFFE ID '{uri}' обязан содержать непустой trust-domain и путь /<workload>"
+        ));
+    };
+    if domain.is_empty()
+        || !domain.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+    {
+        return Err(format!("некорректный trust-domain '{domain}' в SPIFFE ID"));
+    }
+    if path.is_empty()
+        || path.split('/').any(|seg| {
+            seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+    {
+        return Err(format!("некорректный путь '/{path}' в SPIFFE ID '{uri}'"));
+    }
+    Ok(())
+}
+
+/// Детерминированный булев AST для `tag_selector` (`OR` < `AND` < `NOT`, без скобочного взрыва).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TagSelectorExpr {
+    /// Дизъюнкция конъюнктов (DNF-подобная структура): `c1 OR c2 OR ...`
+    Or(Vec<Vec<(bool, String)>>),
+}
+
+/// Разбирает предикат `tag_selector` (`env:prod AND role:web AND NOT tier:dev`).
+pub fn parse_tag_selector(input: &str) -> Result<TagSelectorExpr, String> {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 64 {
+        return Err(format!(
+            "tag_selector обязан содержать 1..=64 токена (получено {})",
+            tokens.len()
+        ));
+    }
+    let mut or_terms: Vec<Vec<(bool, String)>> = Vec::new();
+    let mut cur_and: Vec<(bool, String)> = Vec::new();
+    let mut expect_atom = true;
+    let mut negated = false;
+
+    for tok in tokens {
+        if expect_atom {
+            if tok == "NOT" {
+                if negated {
+                    return Err("двойное отрицание NOT NOT запрещено в tag_selector".to_owned());
+                }
+                negated = true;
+                continue;
+            }
+            if matches!(tok, "AND" | "OR") {
+                return Err(format!(
+                    "неожиданный оператор '{tok}' в позиции терма tag_selector"
+                ));
+            }
+            if !tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+            {
+                return Err(format!("недопустимый тег '{tok}' в tag_selector"));
+            }
+            cur_and.push((negated, tok.to_owned()));
+            negated = false;
+            expect_atom = false;
+        } else if tok == "AND" {
+            expect_atom = true;
+        } else if tok == "OR" {
+            if cur_and.is_empty() {
+                return Err("пустая ветвь перед OR в tag_selector".to_owned());
+            }
+            or_terms.push(core::mem::take(&mut cur_and));
+            expect_atom = true;
+        } else {
+            return Err(format!(
+                "ожидался оператор AND/OR после терма, получено '{tok}'"
+            ));
+        }
+    }
+
+    if expect_atom || cur_and.is_empty() {
+        return Err("незавершённое выражение tag_selector".to_owned());
+    }
+    or_terms.push(cur_and);
+    Ok(TagSelectorExpr::Or(or_terms))
+}
+
+/// Вычисляет `TagSelectorExpr` на списке тегов объекта.
+#[must_use]
+pub fn eval_tag_selector(expr: &TagSelectorExpr, tags: &[String]) -> bool {
+    let TagSelectorExpr::Or(or_terms) = expr;
+    or_terms.iter().any(|and_terms| {
+        and_terms.iter().all(|(neg, tag)| {
+            let has = tags.iter().any(|t| t == tag);
+            if *neg { !has } else { has }
+        })
+    })
 }
 
 fn collect_addr_members(
@@ -520,6 +699,7 @@ fn collect_identity_members(
     for m in &group.members {
         if let Some(ident) = ident_raw.get(m.as_str()) {
             acc.extend(ident.subjects.iter().cloned());
+            acc.extend(ident.spiffe_ids.iter().cloned());
         } else if let Some(sub_g) = group_raw.get(m.as_str()) {
             collect_identity_members(sub_g, ident_raw, group_raw, seen, acc, depth + 1);
         }

@@ -19,14 +19,17 @@ use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf};
 use crate::uapi::{
     AF_UNSPEC, MARK_QOS_CLASS_MASK, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE, NLM_F_REPLACE,
     NLM_F_REQUEST, RTM_NEWQDISC, RTM_NEWTCLASS, RTM_NEWTFILTER, TC_H_CLSACT, TC_H_MIN_EGRESS,
-    TC_H_MIN_INGRESS, TC_H_ROOT, TCA_CAKE_BASE_RATE64, TCA_CAKE_DIFFSERV_MODE, TCA_CAKE_FWMARK,
-    TCA_CAKE_NAT, TCA_CAKE_OVERHEAD, TCA_CTINFO_ACT, TCA_CTINFO_PARMS_CPMARK_MASK, TCA_CTINFO_ZONE,
-    TCA_EGRESS_MIRROR, TCA_EGRESS_REDIR, TCA_KIND, TCA_MIRRED_PARMS, TCA_OPTIONS,
+    TC_H_MIN_INGRESS, TC_H_ROOT, TCA_BPF_FD, TCA_BPF_FLAG_ACT_DIRECT, TCA_BPF_FLAGS, TCA_BPF_NAME,
+    TCA_CAKE_BASE_RATE64, TCA_CAKE_DIFFSERV_MODE, TCA_CAKE_FWMARK, TCA_CAKE_NAT, TCA_CAKE_OVERHEAD,
+    TCA_CTINFO_ACT, TCA_CTINFO_PARMS_CPMARK_MASK, TCA_CTINFO_ZONE, TCA_EGRESS_MIRROR,
+    TCA_EGRESS_REDIR, TCA_KIND, TCA_MIRRED_PARMS, TCA_OPTIONS,
 };
 
 pub const TC_PREF_LOOP_SKIP_BASE: u16 = 100;
 pub const TC_PREF_STORM_CONTROL_BASE: u16 = 150;
 pub const TC_PREF_PORT_MIRROR_BASE: u16 = 200;
+/// P2 (`OBS-04`): пассивная read-only `eBPF L7/RTT Telemetry` (`TC_ACT_UNSPEC`) строго между Mirroring и QoS.
+pub const TC_PREF_EBPF_TELEMETRY_BASE: u16 = 250;
 pub const TC_PREF_QOS_CTINFO_BASE: u16 = 300;
 
 /// Инвариантная спецификация TC-фильтра с явным приоритетом для детерминированного планирования.
@@ -60,8 +63,21 @@ pub fn build_tc_plan(
         let kind = match q.profile {
             QosProfileKind::FairAqm => "cake",
             QosProfileKind::SlaHierarchical => "htb",
+            QosProfileKind::HighSpeedEdt => "fq",
         };
         plan.qdiscs.push((q.interface.clone(), kind.to_owned()));
+        if q.profile == QosProfileKind::HighSpeedEdt {
+            plan.filters.push(TcFilterPlanItem {
+                interface: q.interface.clone(),
+                is_egress: true,
+                priority: TC_PREF_QOS_CTINFO_BASE,
+                stage: "qos_ebpf_edt".to_owned(),
+                detail: format!(
+                    "tc-bpf EDT BPF_SKB_TSTAMP_DELIVERY_MONO + sch_fq ({} kbps)",
+                    q.egress_kbps
+                ),
+            });
+        }
         if let Some(ingress_kbps) = q.ingress_kbps {
             plan.filters.push(TcFilterPlanItem {
                 interface: q.interface.clone(),
@@ -271,6 +287,27 @@ impl TcNetlinkClient {
     ) -> Result<(), NetlinkError> {
         let seq = self.sock.next_seq();
         let msg = encode_matchall_ctinfo_filter_msg(ifindex, vrf_ct_zone, priority, seq);
+        self.sock.transact_ack(&msg, &[seq])
+    }
+
+    /// Устанавливает root `sch_fq` qdisc на интерфейсе (`P2 HighSpeedEdt`, `QOS-04`).
+    pub fn apply_fq_root_qdisc(&mut self, ifindex: i32) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_fq_root_qdisc_msg(ifindex, seq);
+        self.sock.transact_ack(&msg, &[seq])
+    }
+
+    /// Вешает `cls_bpf` фильтр (`direct-action`) на `TC clsact` (`pref 250` RTT / `pref 300` EDT).
+    pub fn attach_tc_bpf_filter(
+        &mut self,
+        ifindex: i32,
+        is_egress: bool,
+        priority: u16,
+        prog_fd: i32,
+        name: &str,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_tc_bpf_filter_msg(ifindex, is_egress, priority, prog_fd, name, seq);
         self.sock.transact_ack(&msg, &[seq])
     }
 }
@@ -503,6 +540,55 @@ pub fn encode_matchall_ctinfo_filter_msg(
                 });
             });
         });
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+/// Сериализует root `sch_fq` qdisc (`P2 HighSpeedEdt`, `QOS-04`: lockless EDT pacing поверх `BPF_SKB_TSTAMP_DELIVERY_MONO`).
+#[must_use]
+pub fn encode_fq_root_qdisc_msg(ifindex: i32, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 0x0001_0000, TC_H_ROOT, 0);
+    buf.attr_str(TCA_KIND, "fq");
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+/// Сериализует `RTM_NEWTFILTER` с `TCA_KIND = "bpf"` (`direct-action`) для `TC clsact` (`pref 250` RTT / `pref 300` EDT).
+#[must_use]
+pub fn encode_tc_bpf_filter_msg(
+    ifindex: i32,
+    is_egress: bool,
+    priority: u16,
+    prog_fd: i32,
+    name: &str,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    let parent = 0xFFFF_0000
+        | if is_egress {
+            TC_H_MIN_EGRESS
+        } else {
+            TC_H_MIN_INGRESS
+        };
+    let info = (u32::from(priority) << 16) | u32::from(0x0003u16.to_be());
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 1, parent, info);
+    buf.attr_str(TCA_KIND, "bpf");
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.attr_ne32(TCA_BPF_FD, u32::from_ne_bytes(prog_fd.to_ne_bytes()));
+        opt.attr_str(TCA_BPF_NAME, name);
+        opt.attr_ne32(TCA_BPF_FLAGS, TCA_BPF_FLAG_ACT_DIRECT);
     });
     buf.end_nlmsg(m);
     buf.into_vec()

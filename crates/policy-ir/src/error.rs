@@ -44,6 +44,15 @@ pub enum ValidationCode {
     ErrQosBandwidthExceeded,
     ErrIpsConfigInvalid,
     ErrHaOrPostureConfigInvalid,
+    // ---- Коды валидации P2 ----
+    ErrBridgeConfigInvalid,
+    ErrBridgeSlaveHasL3OrZone,
+    ErrTenantVrfInvalid,
+    ErrInterVrfLeakInvalid,
+    ErrInvalidSpiffeId,
+    ErrInvalidTagSelector,
+    ErrEbpfConfigInvalid,
+    ErrFlowSpecPolicyViolation,
 }
 
 impl ValidationCode {
@@ -88,6 +97,14 @@ impl ValidationCode {
             Self::ErrQosBandwidthExceeded => "ERR_QOS_BANDWIDTH_EXCEEDED",
             Self::ErrIpsConfigInvalid => "ERR_IPS_CONFIG_INVALID",
             Self::ErrHaOrPostureConfigInvalid => "ERR_HA_OR_POSTURE_CONFIG_INVALID",
+            Self::ErrBridgeConfigInvalid => "ERR_BRIDGE_CONFIG_INVALID",
+            Self::ErrBridgeSlaveHasL3OrZone => "ERR_BRIDGE_SLAVE_L3_OR_ZONE",
+            Self::ErrTenantVrfInvalid => "ERR_TENANT_VRF_INVALID",
+            Self::ErrInterVrfLeakInvalid => "ERR_INTER_VRF_LEAK_INVALID",
+            Self::ErrInvalidSpiffeId => "ERR_INVALID_SPIFFE_ID",
+            Self::ErrInvalidTagSelector => "ERR_INVALID_TAG_SELECTOR",
+            Self::ErrEbpfConfigInvalid => "ERR_EBPF_CONFIG_INVALID",
+            Self::ErrFlowSpecPolicyViolation => "ERR_FLOWSPEC_POLICY_VIOLATION",
         }
     }
 }

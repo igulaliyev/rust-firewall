@@ -31,6 +31,8 @@ pub struct CompiledInterface {
     pub vlan_id: Option<u16>,
     pub vrf_table_id: Option<u32>,
     pub master_vrf: Option<String>,
+    #[serde(default)]
+    pub master_bridge: Option<String>,
     pub zone: Option<String>,
     pub untagged_trunk: bool,
     pub mtu: u16,
@@ -52,6 +54,8 @@ pub struct CompiledInterface {
     pub proxy_neighbors: Vec<ProxyNeighborConfig>,
     #[serde(default)]
     pub is_bond_slave: bool,
+    #[serde(default)]
+    pub is_bridge_slave: bool,
 }
 
 /// Нормализованный маршрут (пользовательский, `blackhole` для `routed_nat_pools` или `unreachable` для VRF).
@@ -212,6 +216,19 @@ pub fn compile_interface_dag(
         .map(|z| z.name.as_str())
         .collect();
 
+    // Собираем множество slave-портов мостов P2 (из master_bridge и bridge_profiles.ports)
+    let mut bridge_slaves: BTreeSet<&str> = BTreeSet::new();
+    for iface in &cfg.node_local.interfaces {
+        if iface.master_bridge.is_some() {
+            bridge_slaves.insert(iface.name.as_str());
+        }
+    }
+    for bp in &cfg.cluster_shared.bridge_profiles {
+        for port in &bp.ports {
+            bridge_slaves.insert(port.name.as_str());
+        }
+    }
+
     // 1. Проверка базовых и P1 ограничений на каждый интерфейс
     for iface in &cfg.node_local.interfaces {
         let p = format!("interfaces.{}", iface.name);
@@ -286,6 +303,97 @@ pub fn compile_interface_dag(
             ));
         }
 
+        if iface.kind == InterfaceKind::VrfTenant {
+            match iface.vrf_table_id {
+                Some(1000..=1999) => {}
+                other => errors.push(ValidationError::new(
+                    ValidationCode::ErrTenantVrfInvalid,
+                    &p,
+                    format!(
+                        "для VrfTenant обязателен vrf_table_id в диапазоне 1000..=1999, получено {other:?}"
+                    ),
+                )),
+            }
+        }
+
+        if iface.kind == InterfaceKind::BridgeSvi {
+            match iface.vlan_id {
+                Some(1..=4094) => {}
+                other => errors.push(ValidationError::new(
+                    ValidationCode::ErrBridgeConfigInvalid,
+                    &p,
+                    format!("для BridgeSvi обязателен vlan_id 1..=4094, получено {other:?}"),
+                )),
+            }
+            match iface.parent.as_deref().and_then(|pn| raw_map.get(pn)) {
+                Some(parent) if parent.kind == InterfaceKind::Bridge => {
+                    if iface.mtu > parent.mtu {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrMtuCascadeViolation,
+                            &p,
+                            format!(
+                                "MTU BridgeSvi ({}) превышает MTU моста '{}' ({})",
+                                iface.mtu, parent.name, parent.mtu
+                            ),
+                        ));
+                    }
+                }
+                Some(parent) => errors.push(ValidationError::new(
+                    ValidationCode::ErrBridgeConfigInvalid,
+                    &p,
+                    format!(
+                        "parent '{}' для BridgeSvi обязан иметь kind=bridge (получено {:?})",
+                        parent.name, parent.kind
+                    ),
+                )),
+                None => errors.push(ValidationError::new(
+                    ValidationCode::ErrInterfaceNotFound,
+                    &p,
+                    "для BridgeSvi обязателен существующий parent kind=bridge",
+                )),
+            }
+        }
+
+        if let Some(br_name) = &iface.master_bridge {
+            match raw_map.get(br_name.as_str()) {
+                Some(br) if br.kind == InterfaceKind::Bridge => {
+                    if iface.mtu < br.mtu {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrMtuCascadeViolation,
+                            &p,
+                            format!(
+                                "MTU slave-порта моста ({}) меньше MTU моста '{}' ({})",
+                                iface.mtu, br.name, br.mtu
+                            ),
+                        ));
+                    }
+                }
+                Some(_) => errors.push(ValidationError::new(
+                    ValidationCode::ErrBridgeConfigInvalid,
+                    &p,
+                    format!("master_bridge '{br_name}' не имеет kind=bridge"),
+                )),
+                None => errors.push(ValidationError::new(
+                    ValidationCode::ErrInterfaceNotFound,
+                    &p,
+                    format!("master_bridge '{br_name}' не найден"),
+                )),
+            }
+        }
+
+        if bridge_slaves.contains(iface.name.as_str())
+            && (iface.zone.is_some()
+                || !iface.node_addresses.is_empty()
+                || !iface.floating_vips.is_empty()
+                || iface.master_vrf.is_some())
+        {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrBridgeSlaveHasL3OrZone,
+                &p,
+                "на slave-порту моста запрещены L3-адреса, floating_vips, зоны и VRF (используйте BridgeSvi)",
+            ));
+        }
+
         if iface.kind == InterfaceKind::Wireguard {
             if iface.wireguard.is_none() {
                 errors.push(ValidationError::new(
@@ -344,12 +452,14 @@ pub fn compile_interface_dag(
             if let Some(master) = raw_map.get(master_name.as_str()) {
                 if !matches!(
                     master.kind,
-                    InterfaceKind::VrfMgmt | InterfaceKind::VrfTelemetry
+                    InterfaceKind::VrfMgmt | InterfaceKind::VrfTelemetry | InterfaceKind::VrfTenant
                 ) {
                     errors.push(ValidationError::new(
                         ValidationCode::ErrVrfMgmtInvalidTable,
                         &p,
-                        format!("master_vrf '{master_name}' не является VrfMgmt или VrfTelemetry"),
+                        format!(
+                            "master_vrf '{master_name}' не является VrfMgmt, VrfTelemetry или VrfTenant"
+                        ),
                     ));
                 }
             } else {
@@ -369,14 +479,16 @@ pub fn compile_interface_dag(
     for name in ordered_names {
         if let Some(iface) = raw_map.get(name.as_str()) {
             let is_slave = bond_slaves.contains(iface.name.as_str());
+            let is_br_slave = bridge_slaves.contains(iface.name.as_str());
             let force_no_ll = iface.untagged_trunk
                 || is_slave
+                || is_br_slave
                 || matches!(
                     iface.kind,
                     InterfaceKind::Vlan8021ad | InterfaceKind::Erspan
                 );
             let addr_gen = if force_no_ll {
-                // Обязательный инвариант PATH-05 / QinQ / Bond / Mirror: IN6_ADDR_GEN_MODE_NONE!
+                // Обязательный инвариант PATH-05 / QinQ / Bond / Bridge-slave / Mirror: IN6_ADDR_GEN_MODE_NONE!
                 Ipv6AddrGenMode::None
             } else {
                 Ipv6AddrGenMode::StablePrivacy
@@ -396,13 +508,14 @@ pub fn compile_interface_dag(
                 compiled.vrf_slave_ifaces.push(iface.name.clone());
             }
 
-            // Системные VRF обязаны иметь замыкающий `unreachable default metric 4278198272`
+            // Системные и тенантные VRF обязаны иметь замыкающий `unreachable default metric 4278198272`
             if matches!(
                 iface.kind,
-                InterfaceKind::VrfMgmt | InterfaceKind::VrfTelemetry
+                InterfaceKind::VrfMgmt | InterfaceKind::VrfTelemetry | InterfaceKind::VrfTenant
             ) {
                 let tbl = iface.vrf_table_id.unwrap_or(match iface.kind {
                     InterfaceKind::VrfTelemetry => 251,
+                    InterfaceKind::VrfTenant => 1000,
                     _ => 250,
                 });
                 for default_net in ["0.0.0.0/0", "::/0"] {
@@ -427,6 +540,7 @@ pub fn compile_interface_dag(
                 vlan_id: iface.vlan_id,
                 vrf_table_id: iface.vrf_table_id,
                 master_vrf: iface.master_vrf.clone(),
+                master_bridge: iface.master_bridge.clone(),
                 zone: iface.zone.clone(),
                 untagged_trunk: iface.untagged_trunk,
                 mtu: iface.mtu,
@@ -442,6 +556,7 @@ pub fn compile_interface_dag(
                 erspan: iface.erspan.clone(),
                 proxy_neighbors: iface.proxy_neighbors.clone(),
                 is_bond_slave: is_slave,
+                is_bridge_slave: is_br_slave,
             };
             compiled.by_name.insert(ci.name.clone(), ci.clone());
             compiled.ordered_interfaces.push(ci);
@@ -684,7 +799,11 @@ fn compile_static_route(
     let default_table = match iface.master_vrf.as_deref() {
         Some("vrf-mgmt") => 250,
         Some("vrf-telemetry") => 251,
-        _ => 254,
+        Some(vrf_name) => ifaces
+            .get(vrf_name)
+            .and_then(|v| v.vrf_table_id)
+            .unwrap_or(254),
+        None => 254,
     };
 
     out_routes.push(CompiledRoute {
@@ -737,6 +856,11 @@ fn topo_sort_interfaces(
                 && raw_map.contains_key(master.as_str())
             {
                 dfs(master, raw_map, state, order, errors);
+            }
+            if let Some(master_br) = &cfg.master_bridge
+                && raw_map.contains_key(master_br.as_str())
+            {
+                dfs(master_br, raw_map, state, order, errors);
             }
             if let Some(bond) = &cfg.bond {
                 for slave in &bond.slaves {

@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use firewall_config::{
-    BondConfig, BondMode, BondXmitHashPolicy, InterfaceKind, LacpRate, MultiWanRoutingConfig,
+    BondConfig, BondMode, BondXmitHashPolicy, BridgeMcastRouterMode, BridgePortSecurityConfig,
+    BridgeProfileConfig, InterfaceKind, LacpRate, MultiWanRoutingConfig, TenantVrfConfig,
 };
 use ipnet::IpNet;
 use policy_ir::{CompiledInterface, CompiledNetwork, CompiledRoute, Ipv6AddrGenMode};
@@ -17,19 +18,26 @@ use crate::error::NetlinkError;
 use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas};
 use crate::uapi::{
     AF_INET, AF_INET6, AF_UNSPEC, ETH_P_8021AD, ETH_P_8021Q, FR_ACT_TO_TBL, FRA_FWMARK, FRA_FWMASK,
-    FRA_IIFNAME, FRA_OIFNAME, FRA_PRIORITY, FRA_SUPPRESS_PREFIXLEN, FRA_TABLE, IFA_ADDRESS,
-    IFA_F_NODAD, IFA_F_PERMANENT, IFA_FLAGS, IFA_LOCAL, IFF_UP, IFLA_AF_SPEC,
+    FRA_IIFNAME, FRA_L3MDEV, FRA_OIFNAME, FRA_PRIORITY, FRA_SUPPRESS_PREFIXLEN, FRA_TABLE,
+    IFA_ADDRESS, IFA_F_NODAD, IFA_F_PERMANENT, IFA_FLAGS, IFA_LOCAL, IFF_UP, IFLA_AF_SPEC,
     IFLA_BOND_AD_LACP_RATE, IFLA_BOND_MIIMON, IFLA_BOND_MIN_LINKS, IFLA_BOND_MODE,
-    IFLA_BOND_XMIT_HASH_POLICY, IFLA_IFNAME, IFLA_INET6_ADDR_GEN_MODE, IFLA_INFO_DATA,
-    IFLA_INFO_KIND, IFLA_LINK, IFLA_LINKINFO, IFLA_MASTER, IFLA_MTU, IFLA_VLAN_ID,
-    IFLA_VLAN_PROTOCOL, IFLA_VRF_TABLE, IFLA_XFRM_IF_ID, IFLA_XFRM_LINK, IN6_ADDR_GEN_MODE_EUI64,
+    IFLA_BOND_XMIT_HASH_POLICY, IFLA_BR_FDB_MAX_LEARNED, IFLA_BR_MCAST_HASH_MAX,
+    IFLA_BR_MCAST_IGMP_VERSION, IFLA_BR_MCAST_MLD_VERSION, IFLA_BR_MCAST_SNOOPING,
+    IFLA_BR_STP_STATE, IFLA_BR_VLAN_FILTERING, IFLA_BRPORT_BCAST_FLOOD, IFLA_BRPORT_FAST_LEAVE,
+    IFLA_BRPORT_GUARD, IFLA_BRPORT_ISOLATED, IFLA_BRPORT_LEARNING, IFLA_BRPORT_LOCKED,
+    IFLA_BRPORT_MCAST_FLOOD, IFLA_BRPORT_MULTICAST_ROUTER, IFLA_BRPORT_PROTECT,
+    IFLA_BRPORT_UNICAST_FLOOD, IFLA_IFNAME, IFLA_INET6_ADDR_GEN_MODE, IFLA_INFO_DATA,
+    IFLA_INFO_KIND, IFLA_INFO_SLAVE_DATA, IFLA_INFO_SLAVE_KIND, IFLA_LINK, IFLA_LINKINFO,
+    IFLA_MASTER, IFLA_MTU, IFLA_VLAN_ID, IFLA_VLAN_PROTOCOL, IFLA_VRF_TABLE, IFLA_XDP, IFLA_XDP_FD,
+    IFLA_XDP_FLAGS, IFLA_XFRM_IF_ID, IFLA_XFRM_LINK, IN6_ADDR_GEN_MODE_EUI64,
     IN6_ADDR_GEN_MODE_NONE, IN6_ADDR_GEN_MODE_STABLE_PRIVACY, MARK_STRICT_OVERRIDE,
     MARK_WAN_BLACKHOLE, MARK_WAN_ID_MASK, NDA_DST, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE,
     NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NTF_PROXY, NUD_PERMANENT, RT_SCOPE_LINK,
     RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY,
     RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTM_DELADDR, RTM_DELROUTE, RTM_DELRULE, RTM_GETLINK,
     RTM_GETROUTE, RTM_GETRULE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH, RTM_NEWROUTE, RTM_NEWRULE,
-    RTM_SETLINK, RTN_BLACKHOLE, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_FIREWALL,
+    RTM_SETLINK, RTN_BLACKHOLE, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_FIREWALL, XDP_FLAGS_DRV_MODE,
+    XDP_FLAGS_SKB_MODE,
 };
 
 pub const TABLE_MULTI_WAN_BLACKHOLE: u32 = 249;
@@ -40,7 +48,7 @@ pub struct ReconcilePlan {
     pub routes: Vec<CompiledRoute>,
 }
 
-/// Декларативная запись 7-уровневой таблицы `ip rule` (RPDB через `rtnetlink`).
+/// Декларативная запись таблицы `ip rule` (RPDB через `rtnetlink`: P1 7-уровневая и P2 VRF-Lite).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpdbRuleSpec {
     pub family: u8,
@@ -50,6 +58,9 @@ pub struct RpdbRuleSpec {
     pub iifname: Option<String>,
     pub oifname: Option<String>,
     pub suppress_prefixlen: Option<u32>,
+    /// P2 Multi-Tenant VRF-Lite: правило `from all l3mdev` (`FRA_L3MDEV = 1`, `pref 150`).
+    #[serde(default)]
+    pub l3mdev: bool,
 }
 
 #[must_use]
@@ -89,6 +100,7 @@ pub fn build_seven_tier_rpdb(
             iifname: None,
             oifname: None,
             suppress_prefixlen: None,
+            l3mdev: false,
         });
 
         // Уровень 2 (pref 100): vrf-mgmt (table 250)
@@ -101,6 +113,7 @@ pub fn build_seven_tier_rpdb(
                 iifname: Some("vrf-mgmt".to_owned()),
                 oifname: None,
                 suppress_prefixlen: None,
+                l3mdev: false,
             });
             rules.push(RpdbRuleSpec {
                 family,
@@ -110,6 +123,7 @@ pub fn build_seven_tier_rpdb(
                 iifname: None,
                 oifname: Some("vrf-mgmt".to_owned()),
                 suppress_prefixlen: None,
+                l3mdev: false,
             });
         }
 
@@ -123,6 +137,7 @@ pub fn build_seven_tier_rpdb(
                 iifname: Some("vrf-telemetry".to_owned()),
                 oifname: None,
                 suppress_prefixlen: None,
+                l3mdev: false,
             });
             rules.push(RpdbRuleSpec {
                 family,
@@ -132,6 +147,7 @@ pub fn build_seven_tier_rpdb(
                 iifname: None,
                 oifname: Some("vrf-telemetry".to_owned()),
                 suppress_prefixlen: None,
+                l3mdev: false,
             });
         }
 
@@ -155,6 +171,7 @@ pub fn build_seven_tier_rpdb(
                 iifname: None,
                 oifname: None,
                 suppress_prefixlen: None,
+                l3mdev: false,
             });
         }
 
@@ -168,6 +185,7 @@ pub fn build_seven_tier_rpdb(
                 iifname: None,
                 oifname: None,
                 suppress_prefixlen: Some(0),
+                l3mdev: false,
             });
         }
 
@@ -188,6 +206,7 @@ pub fn build_seven_tier_rpdb(
                 iifname: None,
                 oifname: None,
                 suppress_prefixlen: None,
+                l3mdev: false,
             });
         }
         if !routing.gateways.is_empty() {
@@ -199,6 +218,7 @@ pub fn build_seven_tier_rpdb(
                 iifname: None,
                 oifname: None,
                 suppress_prefixlen: None,
+                l3mdev: false,
             });
         }
 
@@ -212,13 +232,136 @@ pub fn build_seven_tier_rpdb(
                 iifname: None,
                 oifname: None,
                 suppress_prefixlen: None,
+                l3mdev: false,
             });
         }
     }
     rules
 }
 
-/// Pure-Rust `NETLINK_ROUTE` клиент для сверки интерфейсов, VRF, VLAN/QinQ, Bond, WireGuard, XFRM, RPDB, pneigh и маршрутов.
+/// Строит план RPDB с учётом `P2 Multi-Tenant VRF-Lite` (`ROUTE-05`):
+/// при наличии тенантных VRF переносит `lookup local` на `pref 160` (после `pref 110..149`
+/// per-VRF local/connected и `pref 150 l3mdev`, но строго ДО `pref 200..500` Multi-WAN PBR!).
+#[must_use]
+pub fn build_p2_vrf_rpdb(
+    net: &CompiledNetwork,
+    routing: &MultiWanRoutingConfig,
+    tenant_vrfs: &[TenantVrfConfig],
+) -> Vec<RpdbRuleSpec> {
+    if tenant_vrfs.is_empty() {
+        return build_seven_tier_rpdb(net, routing);
+    }
+
+    let mut base = build_seven_tier_rpdb(net, routing);
+    // В P2 VRF-Lite стандартное `pref 0 lookup local` заменяется на `pref 160 lookup local`!
+    base.retain(|r| !(r.priority == 0 && r.table_id == RT_TABLE_LOCAL));
+
+    for family in [AF_INET, AF_INET6] {
+        // pref 110..149: per-VRF local/connected (`suppress_prefixlength 0`) до per-VRF PBR
+        for (idx, vrf) in tenant_vrfs.iter().enumerate() {
+            let prio = 110u32.saturating_add(u32::try_from(idx).unwrap_or(39).min(39));
+            base.push(RpdbRuleSpec {
+                family,
+                priority: prio,
+                table_id: vrf.table_id,
+                fwmark: None,
+                iifname: Some(vrf.name.clone()),
+                oifname: None,
+                suppress_prefixlen: Some(0),
+                l3mdev: false,
+            });
+        }
+        // pref 150: `from all l3mdev`
+        base.push(RpdbRuleSpec {
+            family,
+            priority: 150,
+            table_id: 0,
+            fwmark: None,
+            iifname: None,
+            oifname: None,
+            suppress_prefixlen: None,
+            l3mdev: true,
+        });
+        // pref 160: `from all lookup local` — строго ПОСЛЕ `l3mdev` (150) и ДО Multi-WAN PBR (200..500)!
+        base.push(RpdbRuleSpec {
+            family,
+            priority: 160,
+            table_id: RT_TABLE_LOCAL,
+            fwmark: None,
+            iifname: None,
+            oifname: None,
+            suppress_prefixlen: None,
+            l3mdev: false,
+        });
+    }
+
+    base.sort_by_key(|r| (r.family, r.priority, r.table_id));
+    base
+}
+
+/// Событие детектирования MAC Flapping (`L2_MAC_FLAP`, `L2-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacFlapAlert {
+    pub mac: [u8; 6],
+    pub from_port: String,
+    pub to_port: String,
+    pub moves_in_window: u32,
+}
+
+/// Детектор быстрого переноса MAC-адресов между портами моста (`mac_move_alert_threshold_per_sec`).
+#[derive(Clone, Debug)]
+pub struct MacFlapTracker {
+    threshold_per_sec: u32,
+    state: BTreeMap<[u8; 6], (String, u64, u32)>,
+}
+
+impl MacFlapTracker {
+    #[must_use]
+    pub const fn new(threshold_per_sec: u32) -> Self {
+        Self {
+            threshold_per_sec,
+            state: BTreeMap::new(),
+        }
+    }
+
+    /// Регистрирует наблюдение `(mac, port)` в секунду `now_unix` и возвращает `MacFlapAlert` при превышении порога.
+    pub fn observe(&mut self, mac: [u8; 6], port: &str, now_unix: u64) -> Option<MacFlapAlert> {
+        if self.state.len() >= 16_384 && !self.state.contains_key(&mac) {
+            self.state
+                .retain(|_, (_, ts, _)| now_unix.saturating_sub(*ts) <= 5);
+        }
+        match self.state.get_mut(&mac) {
+            Some((last_port, window_sec, count)) => {
+                if *last_port == port {
+                    return None;
+                }
+                let prev_port = last_port.clone();
+                *last_port = port.to_owned();
+                if *window_sec == now_unix {
+                    *count = count.saturating_add(1);
+                } else {
+                    *window_sec = now_unix;
+                    *count = 1;
+                }
+                if *count >= self.threshold_per_sec.max(1) {
+                    return Some(MacFlapAlert {
+                        mac,
+                        from_port: prev_port,
+                        to_port: port.to_owned(),
+                        moves_in_window: *count,
+                    });
+                }
+                None
+            }
+            None => {
+                self.state.insert(mac, (port.to_owned(), now_unix, 0));
+                None
+            }
+        }
+    }
+}
+
+/// Pure-Rust `NETLINK_ROUTE` клиент для сверки интерфейсов, VRF, VLAN/QinQ, Bond, Bridge, WireGuard, XFRM, RPDB, pneigh и маршрутов.
 pub struct RtNetlinkClient {
     sock: NetlinkSocket,
 }
@@ -268,15 +411,45 @@ impl RtNetlinkClient {
         // 1. Создание / обновление интерфейсов в топологическом порядке Interface DAG
         for iface in &net.ordered_interfaces {
             match iface.kind {
-                InterfaceKind::VrfMgmt | InterfaceKind::VrfTelemetry => {
+                InterfaceKind::VrfMgmt | InterfaceKind::VrfTelemetry | InterfaceKind::VrfTenant => {
                     if !ifindexes.contains_key(&iface.name) {
-                        let default_tbl = if iface.kind == InterfaceKind::VrfTelemetry {
-                            251
-                        } else {
-                            250
+                        let default_tbl = match iface.kind {
+                            InterfaceKind::VrfTelemetry => 251,
+                            InterfaceKind::VrfTenant => 1000,
+                            _ => 250,
                         };
                         let table_id = iface.vrf_table_id.unwrap_or(default_tbl);
                         self.create_vrf(&iface.name, table_id)?;
+                        ifindexes = self.list_ifindexes()?;
+                    }
+                }
+                InterfaceKind::Bridge => {
+                    if !ifindexes.contains_key(&iface.name) {
+                        self.create_bridge(&iface.name, None)?;
+                        ifindexes = self.list_ifindexes()?;
+                    }
+                }
+                InterfaceKind::BridgeSvi => {
+                    if !ifindexes.contains_key(&iface.name) {
+                        let parent_name = iface.parent.as_deref().ok_or_else(|| {
+                            NetlinkError::CompileError(format!(
+                                "у BridgeSvi '{}' отсутствует parent",
+                                iface.name
+                            ))
+                        })?;
+                        let parent_idx = *ifindexes.get(parent_name).ok_or_else(|| {
+                            NetlinkError::CompileError(format!(
+                                "мост '{parent_name}' для BridgeSvi '{}' не найден",
+                                iface.name
+                            ))
+                        })?;
+                        let vlan_id = iface.vlan_id.ok_or_else(|| {
+                            NetlinkError::CompileError(format!(
+                                "у BridgeSvi '{}' отсутствует vlan_id",
+                                iface.name
+                            ))
+                        })?;
+                        self.create_vlan(&iface.name, parent_idx, vlan_id, ETH_P_8021Q)?;
                         ifindexes = self.list_ifindexes()?;
                     }
                 }
@@ -355,6 +528,7 @@ impl RtNetlinkClient {
                 let master_idx = iface
                     .master_vrf
                     .as_deref()
+                    .or(iface.master_bridge.as_deref())
                     .and_then(|m| ifindexes.get(m).copied());
                 self.configure_link(ifindex, iface, master_idx)?;
                 for addr in iface
@@ -376,6 +550,9 @@ impl RtNetlinkClient {
                     | InterfaceKind::Vlan8021ad
                     | InterfaceKind::VrfMgmt
                     | InterfaceKind::VrfTelemetry
+                    | InterfaceKind::VrfTenant
+                    | InterfaceKind::Bridge
+                    | InterfaceKind::BridgeSvi
                     | InterfaceKind::Bond
             ) {
                 return Err(NetlinkError::CompileError(format!(
@@ -460,7 +637,222 @@ impl RtNetlinkClient {
         Ok(())
     }
 
-    /// Атомарно заменяет `default` в персональной таблице упавшего WAN-шлюза на `blackhole default`
+    /// Применяет параметры `P2 Bridge / SVI` (`vlan_filtering=1`, `fdb_max_learned`, `multicast_snooping=1`,
+    /// атрибуты `IFLA_BRPORT_*` и принудительный `ADMIN DOWN` slave-портов на `HA Standby`, `IFACE-05`).
+    pub fn reconcile_bridge_profiles(
+        &mut self,
+        profiles: &[BridgeProfileConfig],
+        ha_standby: bool,
+    ) -> Result<(), NetlinkError> {
+        let mut ifindexes = self.list_ifindexes()?;
+        for bp in profiles {
+            if !ifindexes.contains_key(&bp.bridge) {
+                self.create_bridge(&bp.bridge, Some(bp))?;
+                ifindexes = self.list_ifindexes()?;
+            } else if let Some(&br_idx) = ifindexes.get(&bp.bridge) {
+                self.configure_bridge_attrs(br_idx, bp)?;
+            }
+            let Some(&br_idx) = ifindexes.get(&bp.bridge) else {
+                continue;
+            };
+            for port in &bp.ports {
+                if let Some(&port_idx) = ifindexes.get(&port.name) {
+                    self.configure_bridge_slave_port(port_idx, br_idx, port, ha_standby)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Бесшовная миграция RPDB для `P2 Multi-Tenant VRF-Lite` (`ROUTE-05`):
+    /// при наличии `tenant_vrfs` сначала добавляет `pref 160 lookup local` + `pref 150 l3mdev` + `pref 110..149`,
+    /// и только после `ACK` ядра удаляет `pref 0 lookup local` (при отключении `tenant_vrfs` — обратный порядок).
+    pub fn reconcile_p2_vrf_rpdb(
+        &mut self,
+        net: &CompiledNetwork,
+        routing: &MultiWanRoutingConfig,
+        tenant_vrfs: &[TenantVrfConfig],
+    ) -> Result<(), NetlinkError> {
+        if tenant_vrfs.is_empty() {
+            // Обратная миграция: сначала гарантируем `pref 0 lookup local`, затем чистим `pref 160`
+            for family in [AF_INET, AF_INET6] {
+                let local0 = RpdbRuleSpec {
+                    family,
+                    priority: 0,
+                    table_id: RT_TABLE_LOCAL,
+                    fwmark: None,
+                    iifname: None,
+                    oifname: None,
+                    suppress_prefixlen: None,
+                    l3mdev: false,
+                };
+                let _ = self.ensure_rpdb_rule(&local0);
+                let _ = self.delete_rpdb_local_rule(family, 160);
+            }
+            return self.reconcile_multi_wan_rpdb(net, routing);
+        }
+
+        let rpdb = build_p2_vrf_rpdb(net, routing, tenant_vrfs);
+        // 1. Вставляем все правила, включая `pref 160 lookup local` и `pref 150 l3mdev`
+        for rule in &rpdb {
+            self.ensure_rpdb_rule(rule)?;
+        }
+        // 2. Только после подтверждённой установки `pref 160 lookup local` удаляем `pref 0 lookup local`!
+        for family in [AF_INET, AF_INET6] {
+            let _ = self.delete_rpdb_local_rule(family, 0);
+        }
+        self.prune_stale_rpdb_rules(&rpdb)?;
+        Ok(())
+    }
+
+    /// Прикрепляет загруженный `XDP` файловый дескриптор к интерфейсу `ifindex` через `RTM_SETLINK IFLA_XDP`.
+    /// Передача `prog_fd = -1` отсоединяет XDP-программу.
+    pub fn attach_xdp_fd(
+        &mut self,
+        ifindex: i32,
+        prog_fd: i32,
+        driver_mode: bool,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let bytes = encode_link_xdp_attach_msg(ifindex, prog_fd, driver_mode, seq);
+        self.sock.transact_ack(&bytes, &[seq])
+    }
+
+    fn delete_rpdb_local_rule(&mut self, family: u8, priority: u32) -> Result<(), NetlinkError> {
+        let mut del = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = del.begin_nlmsg(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS, seq);
+        del.push_fib_rule_hdr(
+            family,
+            u8::try_from(RT_TABLE_LOCAL).unwrap_or(255),
+            FR_ACT_TO_TBL,
+            0,
+        );
+        del.attr_ne32(FRA_PRIORITY, priority);
+        del.end_nlmsg(m);
+        self.sock.transact_ack(del.as_slice(), &[seq])
+    }
+
+    fn create_bridge(
+        &mut self,
+        name: &str,
+        profile: Option<&BridgeProfileConfig>,
+    ) -> Result<(), NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(
+            RTM_NEWLINK,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
+            seq,
+        );
+        buf.push_ifinfomsg(AF_UNSPEC, 0, 0, 0);
+        buf.attr_str(IFLA_IFNAME, name);
+        buf.nested(IFLA_LINKINFO, |li| {
+            li.attr_str(IFLA_INFO_KIND, "bridge");
+            li.nested(IFLA_INFO_DATA, |d| {
+                d.attr_u8(IFLA_BR_VLAN_FILTERING, 1);
+                d.attr_u8(
+                    IFLA_BR_MCAST_SNOOPING,
+                    u8::from(profile.is_none_or(|p| p.multicast_snooping)),
+                );
+                d.attr_ne32(
+                    IFLA_BR_STP_STATE,
+                    u32::from(profile.is_some_and(|p| p.stp.enabled)),
+                );
+                if let Some(bp) = profile {
+                    d.attr_u8(IFLA_BR_MCAST_IGMP_VERSION, bp.igmp_version);
+                    d.attr_u8(IFLA_BR_MCAST_MLD_VERSION, bp.mld_version);
+                    d.attr_ne32(
+                        IFLA_BR_MCAST_HASH_MAX,
+                        bp.mcast_max_groups.next_power_of_two().max(64),
+                    );
+                    d.attr_ne32(IFLA_BR_FDB_MAX_LEARNED, bp.fdb_max_learned);
+                }
+            });
+        });
+        buf.end_nlmsg(m);
+        self.sock.transact_ack(buf.as_slice(), &[seq])
+    }
+
+    fn configure_bridge_attrs(
+        &mut self,
+        br_ifindex: i32,
+        bp: &BridgeProfileConfig,
+    ) -> Result<(), NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS, seq);
+        buf.push_ifinfomsg(AF_UNSPEC, br_ifindex, IFF_UP, IFF_UP);
+        buf.nested(IFLA_LINKINFO, |li| {
+            li.attr_str(IFLA_INFO_KIND, "bridge");
+            li.nested(IFLA_INFO_DATA, |d| {
+                d.attr_u8(IFLA_BR_VLAN_FILTERING, 1);
+                d.attr_u8(IFLA_BR_MCAST_SNOOPING, u8::from(bp.multicast_snooping));
+                d.attr_u8(IFLA_BR_MCAST_IGMP_VERSION, bp.igmp_version);
+                d.attr_u8(IFLA_BR_MCAST_MLD_VERSION, bp.mld_version);
+                d.attr_ne32(IFLA_BR_FDB_MAX_LEARNED, bp.fdb_max_learned);
+            });
+        });
+        buf.end_nlmsg(m);
+        self.sock.transact_ack(buf.as_slice(), &[seq])
+    }
+
+    fn configure_bridge_slave_port(
+        &mut self,
+        port_ifindex: i32,
+        bridge_ifindex: i32,
+        port: &BridgePortSecurityConfig,
+        ha_standby: bool,
+    ) -> Result<(), NetlinkError> {
+        // 1. Привязываем порт к мастеру-мосту и выставляем UP (Active) или ADMIN DOWN (HA Standby!)
+        let (flags, change) = if ha_standby {
+            (0u32, IFF_UP)
+        } else {
+            (IFF_UP, IFF_UP)
+        };
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS, seq);
+        buf.push_ifinfomsg(AF_UNSPEC, port_ifindex, flags, change);
+        buf.attr_ne32(IFLA_MASTER, u32::try_from(bridge_ifindex).unwrap_or(0));
+        buf.end_nlmsg(m);
+        self.sock.transact_ack(buf.as_slice(), &[seq])?;
+
+        // 2. Применяем ядерные атрибуты Port Security (`IFLA_INFO_SLAVE_KIND = "bridge"`)
+        let mcast_rtr: u8 = match port.mcast_router {
+            BridgeMcastRouterMode::Never => 0,
+            BridgeMcastRouterMode::Auto => 1,
+            BridgeMcastRouterMode::Permanent => 2,
+        };
+        let mut sbuf = NlBuf::new();
+        let sseq = self.sock.next_seq();
+        let sm = sbuf.begin_nlmsg(
+            RTM_SETLINK,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
+            sseq,
+        );
+        sbuf.push_ifinfomsg(AF_UNSPEC, port_ifindex, 0, 0);
+        sbuf.nested(IFLA_LINKINFO, |li| {
+            li.attr_str(IFLA_INFO_SLAVE_KIND, "bridge");
+            li.nested(IFLA_INFO_SLAVE_DATA, |d| {
+                d.attr_u8(IFLA_BRPORT_GUARD, u8::from(port.bpdu_guard));
+                d.attr_u8(IFLA_BRPORT_PROTECT, u8::from(port.root_guard));
+                d.attr_u8(IFLA_BRPORT_FAST_LEAVE, u8::from(port.fast_leave));
+                d.attr_u8(IFLA_BRPORT_LEARNING, u8::from(!port.learning_locked));
+                d.attr_u8(
+                    IFLA_BRPORT_UNICAST_FLOOD,
+                    u8::from(port.unknown_unicast_flood),
+                );
+                d.attr_u8(IFLA_BRPORT_MCAST_FLOOD, u8::from(port.mcast_flood));
+                d.attr_u8(IFLA_BRPORT_BCAST_FLOOD, u8::from(port.bcast_flood));
+                d.attr_u8(IFLA_BRPORT_MULTICAST_ROUTER, mcast_rtr);
+                d.attr_u8(IFLA_BRPORT_ISOLATED, u8::from(port.port_isolation));
+                d.attr_u8(IFLA_BRPORT_LOCKED, u8::from(port.learning_locked));
+            });
+        });
+        sbuf.end_nlmsg(sm);
+        self.sock.transact_ack(sbuf.as_slice(), &[sseq])
+    }
     /// (защита от утечки выделенного канала Voice/MPLS в таблицу `main`).
     pub fn set_gateway_table_blackhole(
         &mut self,
@@ -1082,6 +1474,7 @@ impl RtNetlinkClient {
                         iifname,
                         oifname,
                         suppress_prefixlen: None,
+                        l3mdev: false,
                     };
                     let mut del = NlBuf::new();
                     let dseq = self.sock.next_seq();
@@ -1115,7 +1508,7 @@ impl RtNetlinkClient {
     }
 }
 
-/// Сериализует `RTM_NEWRULE` для 7-уровневой RPDB (применяется в ядре и проверяется в unit-тестах).
+/// Сериализует `RTM_NEWRULE` для 7-уровневой RPDB (`P1`) и `Multi-Tenant VRF-Lite` (`P2`).
 #[must_use]
 pub fn encode_rpdb_rule_msg(rule: &RpdbRuleSpec, seq: u32) -> Vec<u8> {
     let mut buf = NlBuf::new();
@@ -1124,9 +1517,15 @@ pub fn encode_rpdb_rule_msg(rule: &RpdbRuleSpec, seq: u32) -> Vec<u8> {
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_EXCL,
         seq,
     );
-    let table_u8 = u8::try_from(rule.table_id).unwrap_or(0);
+    let table_u8 = if rule.l3mdev {
+        0
+    } else {
+        u8::try_from(rule.table_id).unwrap_or(0)
+    };
     buf.push_fib_rule_hdr(rule.family, table_u8, FR_ACT_TO_TBL, 0);
-    if rule.table_id >= 256 {
+    if rule.l3mdev {
+        buf.attr_u8(FRA_L3MDEV, 1);
+    } else if rule.table_id >= 256 {
         buf.attr_ne32(FRA_TABLE, rule.table_id);
     }
     buf.attr_ne32(FRA_PRIORITY, rule.priority);
@@ -1143,6 +1542,30 @@ pub fn encode_rpdb_rule_msg(rule: &RpdbRuleSpec, seq: u32) -> Vec<u8> {
     if let Some(sp) = rule.suppress_prefixlen {
         buf.attr_ne32(FRA_SUPPRESS_PREFIXLEN, sp);
     }
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+/// Сериализует `RTM_SETLINK` с `IFLA_XDP` для прикрепления (`prog_fd >= 0`) или отсоединения (`prog_fd = -1`) XDP.
+#[must_use]
+pub fn encode_link_xdp_attach_msg(
+    ifindex: i32,
+    prog_fd: i32,
+    driver_mode: bool,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS, seq);
+    buf.push_ifinfomsg(AF_UNSPEC, ifindex, 0, 0);
+    buf.nested(IFLA_XDP, |xdp| {
+        xdp.attr_ne32(IFLA_XDP_FD, u32::from_ne_bytes(prog_fd.to_ne_bytes()));
+        let flags = if driver_mode {
+            XDP_FLAGS_DRV_MODE
+        } else {
+            XDP_FLAGS_SKB_MODE
+        };
+        xdp.attr_ne32(IFLA_XDP_FLAGS, flags);
+    });
     buf.end_nlmsg(m);
     buf.into_vec()
 }

@@ -9,17 +9,19 @@ use crate::nl_wire::{
     NetlinkProto, NetlinkSocket, NlBuf, ack_flags, push_batch_begin, push_batch_end,
 };
 use crate::uapi::{
-    NFNETLINK_V0, NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NFT_FLOWTABLE_HW_OFFLOAD, NFT_MSG_DELTABLE,
-    NFT_MSG_DESTROYTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWFLOWTABLE, NFT_MSG_NEWRULE, NFT_MSG_NEWSET,
-    NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE, NFT_TABLE_F_DORMANT, NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME,
-    NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE, NFTA_CHAIN_TYPE, NFTA_DATA_VALUE, NFTA_DEVICE_NAME,
-    NFTA_FLOWTABLE_FLAGS, NFTA_FLOWTABLE_HOOK, NFTA_FLOWTABLE_HOOK_DEVS, NFTA_FLOWTABLE_HOOK_NUM,
-    NFTA_FLOWTABLE_HOOK_PRIORITY, NFTA_FLOWTABLE_NAME, NFTA_FLOWTABLE_TABLE, NFTA_HOOK_HOOKNUM,
-    NFTA_HOOK_PRIORITY, NFTA_LIST_ELEM, NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS, NFTA_RULE_TABLE,
-    NFTA_RULE_USERDATA, NFTA_SET_ELEM_FLAGS, NFTA_SET_ELEM_KEY, NFTA_SET_ELEM_LIST_ELEMENTS,
-    NFTA_SET_ELEM_LIST_SET, NFTA_SET_ELEM_LIST_TABLE, NFTA_SET_FLAGS, NFTA_SET_ID,
-    NFTA_SET_KEY_LEN, NFTA_SET_KEY_TYPE, NFTA_SET_NAME, NFTA_SET_TABLE, NFTA_TABLE_FLAGS,
-    NFTA_TABLE_NAME, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, nfnl_msg_type,
+    NFNETLINK_V0, NFNL_SUBSYS_NFTABLES, NFPROTO_BRIDGE, NFPROTO_INET, NFT_FLOWTABLE_HW_OFFLOAD,
+    NFT_MSG_DELTABLE, NFT_MSG_DESTROYTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWFLOWTABLE,
+    NFT_MSG_NEWRULE, NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE, NFT_TABLE_F_DORMANT,
+    NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME, NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE, NFTA_CHAIN_TYPE,
+    NFTA_DATA_VALUE, NFTA_DEVICE_NAME, NFTA_FLOWTABLE_FLAGS, NFTA_FLOWTABLE_HOOK,
+    NFTA_FLOWTABLE_HOOK_DEVS, NFTA_FLOWTABLE_HOOK_NUM, NFTA_FLOWTABLE_HOOK_PRIORITY,
+    NFTA_FLOWTABLE_NAME, NFTA_FLOWTABLE_TABLE, NFTA_HOOK_HOOKNUM, NFTA_HOOK_PRIORITY,
+    NFTA_LIST_ELEM, NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS, NFTA_RULE_TABLE, NFTA_RULE_USERDATA,
+    NFTA_SET_DATA_LEN, NFTA_SET_DATA_TYPE, NFTA_SET_ELEM_DATA, NFTA_SET_ELEM_FLAGS,
+    NFTA_SET_ELEM_KEY, NFTA_SET_ELEM_LIST_ELEMENTS, NFTA_SET_ELEM_LIST_SET,
+    NFTA_SET_ELEM_LIST_TABLE, NFTA_SET_FLAGS, NFTA_SET_ID, NFTA_SET_KEY_LEN, NFTA_SET_KEY_TYPE,
+    NFTA_SET_NAME, NFTA_SET_TABLE, NFTA_TABLE_FLAGS, NFTA_TABLE_NAME, NLM_F_APPEND, NLM_F_CREATE,
+    NLM_F_EXCL, nfnl_msg_type,
 };
 
 /// Чисто Rust клиент управления `nf_tables` напрямую через `AF_NETLINK` (`NETLINK_NETFILTER`).
@@ -141,6 +143,56 @@ impl NftNetlinkClient {
         let s_end = self.sock.next_seq();
         push_batch_end(&mut buf, s_end);
 
+        self.sock.transact_ack(buf.as_slice(), &seqs)
+    }
+
+    /// Инкрементально обновляет элементы в наборе таблицы `bridge` (`@dai_bindings_v4` / `@ndp_bindings_v6`).
+    pub fn update_bridge_set_elements(
+        &mut self,
+        table_name: &str,
+        set_name: &str,
+        keys: &[Vec<u8>],
+        delete: bool,
+    ) -> Result<(), NetlinkError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut buf = NlBuf::new();
+        let mut seqs = Vec::new();
+        let s_begin = self.sock.next_seq();
+        push_batch_begin(&mut buf, s_begin);
+
+        let msg_type = if delete {
+            crate::uapi::NFT_MSG_DELSETELEM
+        } else {
+            NFT_MSG_NEWSETELEM
+        };
+        let extra_flags = if delete { 0 } else { NLM_F_CREATE };
+        for chunk in keys.chunks(128) {
+            let se = self.sock.next_seq();
+            seqs.push(se);
+            let me = buf.begin_nlmsg(
+                nfnl_msg_type(NFNL_SUBSYS_NFTABLES, msg_type),
+                ack_flags(extra_flags),
+                se,
+            );
+            buf.push_nfgenmsg(NFPROTO_BRIDGE, NFNETLINK_V0, 0);
+            buf.attr_str(NFTA_SET_ELEM_LIST_TABLE, table_name);
+            buf.attr_str(NFTA_SET_ELEM_LIST_SET, set_name);
+            buf.nested(NFTA_SET_ELEM_LIST_ELEMENTS, |el| {
+                for key in chunk {
+                    el.nested(NFTA_LIST_ELEM, |e| {
+                        e.nested(NFTA_SET_ELEM_KEY, |k| {
+                            k.attr(NFTA_DATA_VALUE, key);
+                        });
+                    });
+                }
+            });
+            buf.end_nlmsg(me);
+        }
+
+        let s_end = self.sock.next_seq();
+        push_batch_end(&mut buf, s_end);
         self.sock.transact_ack(buf.as_slice(), &seqs)
     }
 
@@ -305,6 +357,58 @@ impl NftNetlinkClient {
                                         crate::uapi::NFTA_SET_ELEM_F_INTERVAL_END,
                                     );
                                 }
+                            });
+                        }
+                    });
+                    buf.end_nlmsg(me);
+                }
+            }
+        }
+
+        // 2а. NEWSET + NEWSETELEM для словарей (`NFT_SET_MAP`, например `@vrf_iface_to_zone`)
+        for (midx, map) in plan.maps.iter().enumerate() {
+            let set_id = u32::try_from(plan.sets.len() + midx + 1).unwrap_or(1);
+            let s = self.sock.next_seq();
+            ack_seqs.push(s);
+            labels.push((s, format!("NEWMAP {}", map.name)));
+            let m = buf.begin_nlmsg(
+                nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWSET),
+                ack_flags(NLM_F_CREATE | NLM_F_EXCL),
+                s,
+            );
+            buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
+            buf.attr_str(NFTA_SET_TABLE, &plan.table_name);
+            buf.attr_str(NFTA_SET_NAME, &map.name);
+            buf.attr_be32(NFTA_SET_FLAGS, map.flags);
+            buf.attr_be32(NFTA_SET_KEY_TYPE, map.key_type);
+            buf.attr_be32(NFTA_SET_KEY_LEN, map.key_len);
+            buf.attr_be32(NFTA_SET_DATA_TYPE, map.data_type);
+            buf.attr_be32(NFTA_SET_DATA_LEN, map.data_len);
+            buf.attr_be32(NFTA_SET_ID, set_id);
+            buf.end_nlmsg(m);
+
+            if !map.elements.is_empty() {
+                for chunk in map.elements.chunks(128) {
+                    let se = self.sock.next_seq();
+                    ack_seqs.push(se);
+                    labels.push((se, format!("NEWMAPELEM {}", map.name)));
+                    let me = buf.begin_nlmsg(
+                        nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWSETELEM),
+                        ack_flags(NLM_F_CREATE),
+                        se,
+                    );
+                    buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
+                    buf.attr_str(NFTA_SET_ELEM_LIST_TABLE, &plan.table_name);
+                    buf.attr_str(NFTA_SET_ELEM_LIST_SET, &map.name);
+                    buf.nested(NFTA_SET_ELEM_LIST_ELEMENTS, |elems| {
+                        for elem in chunk {
+                            elems.nested(NFTA_LIST_ELEM, |e| {
+                                e.nested(NFTA_SET_ELEM_KEY, |k| {
+                                    k.attr(NFTA_DATA_VALUE, &elem.key);
+                                });
+                                e.nested(NFTA_SET_ELEM_DATA, |d| {
+                                    d.attr(NFTA_DATA_VALUE, &elem.value);
+                                });
                             });
                         }
                     });

@@ -7,8 +7,9 @@ pub use canary::{
     BeforeAfterComparison, CanaryFlow, CanaryResult, compare_before_after, run_canary_suite,
 };
 pub use evaluator::{
-    DecisionStage, EvaluationTrace, RuntimeEvaluationEnv, Verdict, evaluate_output_packet,
-    evaluate_output_packet_with_env, evaluate_packet,
+    BridgeDecision, DecisionStage, EvaluationTrace, RuntimeEvaluationEnv, SimulatedBridgeFrame,
+    Verdict, evaluate_bridge_frame, evaluate_output_packet, evaluate_output_packet_with_env,
+    evaluate_packet,
 };
 
 #[cfg(test)]
@@ -670,6 +671,145 @@ mod tests {
             evaluate_packet(&ir_v6, &env_v6, &pkt_v6_host).verdict,
             Verdict::Allow
         );
+    }
+
+    #[test]
+    fn p2_bridge_evaluator_and_tenant_vrf_ct_zone_isolation() {
+        let mut cfg = empty_test_config("fw-p2", "cl-p2");
+        cfg.cluster_shared.zones = vec![ZoneConfig {
+            name: "tenant-a".to_owned(),
+            role: ZoneRole::Internal,
+            default_intra_zone_deny: true,
+            bogons_filter: BogonsFilterMode::None,
+        }];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "br0".to_owned(),
+                kind: InterfaceKind::Bridge,
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth1".to_owned(),
+                kind: InterfaceKind::Physical,
+                master_bridge: Some("br0".to_owned()),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth2".to_owned(),
+                kind: InterfaceKind::Physical,
+                master_bridge: Some("br0".to_owned()),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "vrf-a".to_owned(),
+                kind: InterfaceKind::VrfTenant,
+                vrf_table_id: Some(1001),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "br0.100".to_owned(),
+                kind: InterfaceKind::BridgeSvi,
+                parent: Some("br0".to_owned()),
+                vlan_id: Some(100),
+                zone: Some("tenant-a".to_owned()),
+                master_vrf: Some("vrf-a".to_owned()),
+                node_addresses: vec![net("10.0.0.1/24")],
+                ..Default::default()
+            },
+        ];
+        cfg.cluster_shared
+            .bridge_profiles
+            .push(firewall_config::BridgeProfileConfig {
+                bridge: "br0".to_owned(),
+                ports: vec![
+                    firewall_config::BridgePortSecurityConfig {
+                        name: "eth1".to_owned(),
+                        port_isolation: true,
+                        dai: true,
+                        dhcp_snooping: true,
+                        ra_guard: true,
+                        ..Default::default()
+                    },
+                    firewall_config::BridgePortSecurityConfig {
+                        name: "eth2".to_owned(),
+                        port_isolation: true,
+                        trusted_dhcp: true,
+                        trusted_ra: true,
+                        ..Default::default()
+                    },
+                ],
+                static_bindings: vec![firewall_config::StaticBridgeBindingConfig {
+                    port: "eth1".to_owned(),
+                    mac: "52:54:00:11:22:33".to_owned(),
+                    ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 50)),
+                }],
+                ..Default::default()
+            });
+        cfg.cluster_shared
+            .tenant_vrfs
+            .push(firewall_config::TenantVrfConfig {
+                name: "vrf-a".to_owned(),
+                vrf_id: 7,
+                table_id: 1001,
+                interfaces: vec!["br0.100".to_owned()],
+                fail_closed_unreachable: true,
+            });
+        let ir = match compile_policy(&cfg, &CompileContext::default()) {
+            Ok(i) => i,
+            Err(e) => panic!("compile_policy P2 failed: {e:?}"),
+        };
+
+        let dyn_bindings = std::collections::BTreeSet::new();
+        // 1. IPv6-фрагмент на L2 безусловно отбрасывается (RFC 6980/7113)
+        let frag_frame = SimulatedBridgeFrame {
+            bridge: "br0".to_owned(),
+            ingress_port: "eth1".to_owned(),
+            egress_port: None,
+            src_mac: [0x52, 0x54, 0x00, 0x11, 0x22, 0x33],
+            ethertype: 0x86DD,
+            vlan_id: Some(100),
+            is_ipv6_fragment: true,
+            icmpv6_type: Some(134),
+            udp_ports: None,
+            arp_sender_mac: None,
+            arp_sender_ip: None,
+            src_ipv6: None,
+        };
+        assert_eq!(
+            evaluate_bridge_frame(&ir, &frag_frame, &dyn_bindings).verdict,
+            Verdict::Drop
+        );
+
+        // 2. Trusted DHCP ответ на eth2 отправляется в nflog и пропускается
+        let dhcp_trusted = SimulatedBridgeFrame {
+            bridge: "br0".to_owned(),
+            ingress_port: "eth2".to_owned(),
+            egress_port: None,
+            src_mac: [0x52, 0x54, 0x00, 0x00, 0x00, 0x01],
+            ethertype: 0x0800,
+            vlan_id: Some(100),
+            is_ipv6_fragment: false,
+            icmpv6_type: None,
+            udp_ports: Some((67, 68)),
+            arp_sender_mac: None,
+            arp_sender_ip: None,
+            src_ipv6: None,
+        };
+        let dec = evaluate_bridge_frame(&ir, &dhcp_trusted, &dyn_bindings);
+        assert_eq!(dec.verdict, Verdict::Allow);
+        assert!(dec.snoop_to_nflog);
+
+        // 3. ct_zone назначается из @vrf_iface_to_zone (`br0.100 -> 7`)
+        let pkt = pkt_tcp(
+            "br0.100",
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 50)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            44444,
+            443,
+            SimulatedConnState::New,
+        );
+        let trace = evaluate_packet(&ir, &RuntimeEvaluationEnv::default(), &pkt);
+        assert_eq!(trace.assigned_ct_zone, 7);
     }
 
     proptest! {
