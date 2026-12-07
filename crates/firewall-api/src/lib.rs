@@ -7328,4 +7328,244 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn dynamic_dhcp_interface_ips_and_hostname_trusted_without_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            http_server::format_ip_origin_host(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 70))),
+            Some("192.168.1.70".to_owned())
+        );
+        assert_eq!(
+            http_server::format_ip_origin_host(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            None
+        );
+        assert_eq!(
+            http_server::format_ip_origin_host(IpAddr::V4(Ipv4Addr::BROADCAST)),
+            None
+        );
+        assert_eq!(
+            http_server::format_ip_origin_host(IpAddr::V6("fd00::70".parse()?)),
+            Some("[fd00::70]".to_owned())
+        );
+        assert_eq!(
+            http_server::format_ip_origin_host(IpAddr::V6("fe80::1".parse()?)),
+            None
+        );
+        assert_eq!(
+            http_server::format_ip_origin_host(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            None
+        );
+
+        let dir = tempfile::tempdir()?;
+        let signer = HybridKeyPair::generate()?;
+        let now = 1_796_580_000u64;
+        let admin_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let password = "Correct-Horse-Battery-Staple-2026!";
+
+        let make_state = |sub: &str,
+                          expected_origins: Vec<String>|
+         -> Result<
+            (ApiServerState<InProcessBackend>, Vec<u8>),
+            Box<dyn std::error::Error>,
+        > {
+            let (auth, boot_tok) = AuthManager::initialize_with_bootstrap(None)?;
+            let mut hsm = InMemoryHsm::new();
+            let mut orchestrator = PolicyOrchestrator::new(dir.path().join(sub), SystemSlot::SlotA);
+            let mut cfg = empty_test_config("gw-dhcp-test", "cl-dhcp-test");
+            cfg.cluster_shared.management_auth.web_portal.auth_profile =
+                firewall_config::WebAuthProfile::StandardMfaRestrictedIp;
+            cfg.cluster_shared
+                .management_auth
+                .web_portal
+                .expected_origins = expected_origins;
+            let mut orch_exec = DummyExec;
+            let _ = orchestrator.stage_commit_confirm(
+                &cfg,
+                None,
+                None,
+                120,
+                &[],
+                &signer,
+                &mut orch_exec,
+            )?;
+            let _ = orchestrator.confirm_pending(&signer, &mut hsm, &mut orch_exec, false)?;
+            let (sse_tx, _) = broadcast::channel(16);
+            let mut st = ApiServerState {
+                backend: InProcessBackend::new(
+                    Box::new(orchestrator),
+                    DummyExec,
+                    hsm,
+                    Box::new(signer.clone()),
+                    None,
+                ),
+                auth,
+                auth_store_path: None,
+                rate_limiter: SubnetRateLimiter::new(60, 10),
+                challenge_limiter: SubnetRateLimiter::new(60, 16),
+                audit: AuditRing::new(64, 1, Zeroizing::new([0x55u8; 32]), None),
+                pcap_ring: HeadersOnlyPcapRing::new(4096, 60),
+                crypto_pan: None,
+                slot_manager: SlotManager::new(dir.path()),
+                ui_dist_dir: dir.path().to_path_buf(),
+                bootstrap_token_file: None,
+                dropped_events_total: 0,
+                stream_registry: StreamRevocationRegistry::default(),
+                sse_tx,
+                dual_bind: DualBindListenerManager::default(),
+                iface_rates: InterfaceRateTracker::new(),
+            };
+            let boot_resp = handle_http_request(
+                &mut st,
+                &HttpRequest {
+                    method: "POST".to_owned(),
+                    path: "/api/v1/auth/bootstrap".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "token": boot_tok.as_str(),
+                        "new_password": password,
+                    }))?,
+                },
+                admin_ip,
+                now,
+            );
+            assert_eq!(boot_resp.status, 200);
+            let boot_val: serde_json::Value = serde_json::from_slice(&boot_resp.body)?;
+            let totp_raw = base32_decode(boot_val["totp_secret_base32"].as_str().unwrap_or(""))
+                .unwrap_or_default();
+            Ok((st, totp_raw))
+        };
+
+        let (mut st, totp_raw) = make_state("orch-auto", Vec::new())?;
+
+        // 1. Внешний/непривязанный IP всегда отклоняется с 403 cross-site auth denied
+        let unassigned_ip = "203.0.113.254";
+        assert!(
+            !http_server::collect_dynamic_local_hosts()
+                .iter()
+                .any(|h| h == unassigned_ip)
+        );
+        let mut h_unassigned = BTreeMap::new();
+        h_unassigned.insert("host".to_owned(), format!("{unassigned_ip}:8443"));
+        h_unassigned.insert("origin".to_owned(), format!("https://{unassigned_ip}:8443"));
+        h_unassigned.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+        let resp_unassigned = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/auth/login".to_owned(),
+                headers: h_unassigned,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "username": "admin",
+                    "password": password,
+                    "totp_code": compute_totp_code(&totp_raw, now),
+                }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(resp_unassigned.status, 403);
+        assert!(
+            String::from_utf8_lossy(&resp_unassigned.body).contains("cross-site auth denied"),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&resp_unassigned.body)
+        );
+
+        // 2. Актуальный не-loopback IPv4-адрес интерфейса ядра (DHCP/LAN) автоматически принимается без FW_DEV_EXTRA_ORIGINS
+        let local_lan_v4 = firewall_netlink::RtNetlinkClient::open()
+            .ok()
+            .and_then(|mut rt| rt.list_addresses().ok())
+            .and_then(|addrs| {
+                addrs.into_iter().find_map(|a| {
+                    if a.scope != firewall_netlink::uapi::RT_SCOPE_UNIVERSE {
+                        return None;
+                    }
+                    match a.address.addr() {
+                        IpAddr::V4(v4)
+                            if !v4.is_loopback()
+                                && !v4.is_unspecified()
+                                && !v4.is_multicast()
+                                && !v4.is_broadcast() =>
+                        {
+                            Some(v4.to_string())
+                        }
+                        _ => None,
+                    }
+                })
+            });
+
+        if let Some(lan_ip) = local_lan_v4 {
+            let mut h_lan = BTreeMap::new();
+            h_lan.insert("host".to_owned(), format!("{lan_ip}:8443"));
+            h_lan.insert("origin".to_owned(), format!("https://{lan_ip}:8443"));
+            h_lan.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+            let resp_lan = handle_http_request(
+                &mut st,
+                &HttpRequest {
+                    method: "POST".to_owned(),
+                    path: "/api/v1/auth/login".to_owned(),
+                    headers: h_lan.clone(),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "username": "admin",
+                        "password": password,
+                        "totp_code": compute_totp_code(&totp_raw, now + 30),
+                    }))?,
+                },
+                admin_ip,
+                now + 30,
+            );
+            assert_eq!(
+                resp_lan.status,
+                200,
+                "active interface IP {lan_ip} should be trusted automatically: {}",
+                String::from_utf8_lossy(&resp_lan.body)
+            );
+
+            // 3. При явно заданном web_portal.expected_origins динамические IP интерфейса строго исключаются
+            let (mut st_pinned, totp_pinned) = make_state(
+                "orch-pinned",
+                vec!["https://gw.corp.example:8443".to_owned()],
+            )?;
+            let resp_pinned_login = handle_http_request(
+                &mut st_pinned,
+                &HttpRequest {
+                    method: "POST".to_owned(),
+                    path: "/api/v1/auth/login".to_owned(),
+                    headers: h_lan,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "username": "admin",
+                        "password": password,
+                        "totp_code": compute_totp_code(&totp_pinned, now + 60),
+                    }))?,
+                },
+                admin_ip,
+                now + 60,
+            );
+            assert_eq!(
+                resp_pinned_login.status, 403,
+                "explicit expected_origins must exclude dynamic local interface IP"
+            );
+
+            let mut h_pinned_host_only = BTreeMap::new();
+            h_pinned_host_only.insert("host".to_owned(), format!("{lan_ip}:8443"));
+            h_pinned_host_only.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
+            let resp_pinned_ch = handle_http_request(
+                &mut st_pinned,
+                &HttpRequest {
+                    method: "POST".to_owned(),
+                    path: "/api/v1/auth/webauthn/challenge".to_owned(),
+                    headers: h_pinned_host_only,
+                    body: serde_json::to_vec(&serde_json::json!({ "username": "admin" }))?,
+                },
+                admin_ip,
+                now + 60,
+            );
+            assert_eq!(
+                resp_pinned_ch.status, 400,
+                "explicit expected_origins must reject dynamic local interface Host header"
+            );
+        }
+
+        Ok(())
+    }
 }

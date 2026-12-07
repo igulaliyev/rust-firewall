@@ -82,22 +82,6 @@ detect_lan_ips() {
   fi
 }
 
-build_dev_extra_origins() {
-  local origins=()
-  local ip4
-  while IFS= read -r ip4; do
-    [ -z "${ip4}" ] && continue
-    origins+=("https://${ip4}:${LISTEN_PORT}" "https://${ip4}")
-  done < <(detect_lan_ips)
-  local host_name
-  host_name="$(hostname 2>/dev/null || true)"
-  if [ -n "${host_name}" ]; then
-    origins+=("https://${host_name}:${LISTEN_PORT}" "https://${host_name}")
-  fi
-  local IFS=,
-  echo "${origins[*]}"
-}
-
 ensure_state_and_env() {
   mkdir -p \
     "${BASE_DIR}/state" \
@@ -121,8 +105,10 @@ ensure_state_and_env() {
     fi
   fi
 
-  local extra_origins
-  extra_origins="$(build_dev_extra_origins)"
+  # Актуальные DHCP/LAN IPv4/IPv6-адреса и hostname ядра firewall-api определяет динамически
+  # на лету через NETLINK_ROUTE (RTM_GETADDR) и /proc/sys/kernel/hostname — не замораживаем
+  # временные DHCP-адреса в dev.env, сохраняем лишь явно переданный FW_DEV_EXTRA_ORIGINS.
+  local extra_origins="${FW_DEV_EXTRA_ORIGINS:-}"
 
   local tmp_env="${ENV_FILE}.tmp.$$"
   umask 077

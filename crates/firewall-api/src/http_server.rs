@@ -3997,6 +3997,72 @@ fn has_explicit_expected_origins(
     }
 }
 
+fn is_valid_dns_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+pub(crate) fn format_ip_origin_host(ip: IpAddr) -> Option<String> {
+    match ip {
+        IpAddr::V4(v4) => (!v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast())
+            .then(|| v4.to_string()),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return format_ip_origin_host(IpAddr::V4(v4));
+            }
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            (!v6.is_unspecified() && !v6.is_multicast() && !is_link_local)
+                .then(|| format!("[{v6}]"))
+        }
+    }
+}
+
+pub(crate) fn collect_dynamic_local_hosts() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |val: String| {
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&val))
+        {
+            out.push(val);
+        }
+    };
+    if let Ok(mut rt) = RtNetlinkClient::open()
+        && let Ok(addrs) = rt.list_addresses()
+    {
+        for a in addrs {
+            if a.scope != RT_SCOPE_UNIVERSE {
+                continue;
+            }
+            if let Some(host) = format_ip_origin_host(a.address.addr()) {
+                push_unique(host);
+            }
+        }
+    }
+    if let Ok(raw_hostname) = fs::read_to_string("/proc/sys/kernel/hostname") {
+        let host = raw_hostname.trim();
+        if is_valid_dns_hostname(host) {
+            push_unique(host.to_owned());
+            if !host.contains('.') && host.len() + 6 <= 253 {
+                push_unique(format!("{host}.local"));
+            }
+        }
+    }
+    out
+}
+
+fn push_host_origins(authority: &str, ports: &[u16], push_origin: &mut impl FnMut(String)) {
+    push_origin(format!("https://{authority}"));
+    for &port in ports {
+        if port != 443 {
+            push_origin(format!("https://{authority}:{port}"));
+        }
+    }
+}
+
 fn build_trusted_origins_and_rp_ids(
     active_cfg: Option<&FirewallConfig>,
     policy: &WebAuthnPolicy,
@@ -4044,12 +4110,10 @@ fn build_trusted_origins_and_rp_ids(
         }
     }
     for builtin in ["firewall.local", "localhost", "127.0.0.1", "[::1]"] {
-        push_origin(format!("https://{builtin}"));
-        for &port in &ports {
-            if port != 443 {
-                push_origin(format!("https://{builtin}:{port}"));
-            }
-        }
+        push_host_origins(builtin, &ports, &mut push_origin);
+    }
+    for local_host in collect_dynamic_local_hosts() {
+        push_host_origins(&local_host, &ports, &mut push_origin);
     }
     #[cfg(not(feature = "appliance-release"))]
     if let Ok(raw_extra) = std::env::var("FW_DEV_EXTRA_ORIGINS") {
@@ -4062,18 +4126,8 @@ fn build_trusted_origins_and_rp_ids(
     }
     if let Some(cfg) = active_cfg {
         let host = cfg.node_local.hostname.trim();
-        if !host.is_empty()
-            && host.len() <= 253
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-        {
-            push_origin(format!("https://{host}"));
-            for &port in &ports {
-                if port != 443 {
-                    push_origin(format!("https://{host}:{port}"));
-                }
-            }
+        if is_valid_dns_hostname(host) {
+            push_host_origins(host, &ports, &mut push_origin);
         }
     }
     out
@@ -5063,11 +5117,20 @@ async fn route_http_request<B: ControlPlaneBackend>(
                 Err(err) => return (err.into_http_response(), None),
             }
         } else {
-            (None, None)
+            (
+                backend
+                    .fetch_policy_view()
+                    .await
+                    .ok()
+                    .and_then(|v| v.active_config),
+                None,
+            )
         };
         let preauth_extra_ports = match state
             .with_mut(|st| {
-                if let Some(cfg) = preauth_cfg.as_ref() {
+                if req.path != "/api/v1/auth/bootstrap"
+                    && let Some(cfg) = preauth_cfg.as_ref()
+                {
                     st.auth.sync_from_firewall_config(cfg);
                 }
                 let ports = collect_trusted_ports(&st.dual_bind, None);
@@ -8639,7 +8702,14 @@ fn authenticate_and_check_csrf<B: ControlPlaneBackend>(
     let origin = header_ci(&req.headers, "origin");
     let host = header_ci(&req.headers, "host");
     let csrf_hdr = header_ci(&req.headers, "x-firewall-csrf");
-    let allowed_origins = trusted_origin_strings(active_cfg, &st.auth.webauthn_policy, extra_ports);
+    let is_read_only_method = req.method.eq_ignore_ascii_case("GET")
+        || req.method.eq_ignore_ascii_case("HEAD")
+        || req.method.eq_ignore_ascii_case("OPTIONS");
+    let allowed_origins = if is_read_only_method {
+        Vec::new()
+    } else {
+        trusted_origin_strings(active_cfg, &st.auth.webauthn_policy, extra_ports)
+    };
     if !validate_double_csrf_with_origins(
         &req.method,
         sec_fetch,
