@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Типизированные Zero-Shell адаптеры BIRD 2 (bird.ctl), WireGuard/Rosenpass, strongSwan (VICI), Kea DHCP, Suricata EVE и Multi-WAN SLA Prober"
+description = "Typed Zero-Shell adapters for BIRD 2 (bird.ctl), WireGuard/Rosenpass, strongSwan (VICI), Kea DHCP, Suricata EVE, and Multi-WAN SLA Prober"
 
 [dependencies]
 firewall-config.workspace = true

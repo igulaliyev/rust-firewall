@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "P1 Protective DNS Front-End (UDP/53, TCP/53, DoT TCP/853 на rustls) перед loopback Unbound: Raw L1 + Singleflight, Per-VLAN/ZTNA, ECH strip, NXDOMAIN + RFC 8914 EDE 15/17 и dns_snoop_ip"
+description = "P1 Protective DNS front-end (UDP/53, TCP/53, DoT TCP/853 over rustls) fronting loopback Unbound: Raw L1 + Singleflight, Per-VLAN/ZTNA, ECH strip, NXDOMAIN + RFC 8914 EDE 15/17, and dns_snoop_ip"
 
 [features]
 default = []

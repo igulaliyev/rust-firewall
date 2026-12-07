@@ -6,7 +6,7 @@ authors.workspace = true
 repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Консольный интерфейс администратора и безопасный SSH ForceCommand диспетчер без /bin/sh"
+description = "Administrator CLI and safe SSH ForceCommand dispatcher without /bin/sh"
 
 [features]
 default = []

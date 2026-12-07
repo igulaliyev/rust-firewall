@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Lock-free SPSC очереди телеметрии, Audit/Security Event кольца с CRC32C + HMAC-SHA256 ratchet, Crypto-PAn, Prometheus /metrics и sd_notify"
+description = "Lock-free SPSC telemetry queues, Audit/Security Event rings with CRC32C + HMAC-SHA256 ratchet, Crypto-PAn, Prometheus /metrics, and sd_notify"
 
 [dependencies]
 aws-lc-rs.workspace = true

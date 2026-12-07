@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Типизированное промежуточное представление политики, Interface/Object DAG, кросс-валидация и 128-бит ct label"
+description = "Typed policy intermediate representation, Interface/Object DAG, cross-validation, and 128-bit ct label"
 
 [dependencies]
 aws-lc-rs.workspace = true

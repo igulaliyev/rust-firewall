@@ -43,22 +43,22 @@ const MAX_CLI_FILE_BYTES: u64 = 16 * 1024 * 1024;
 #[command(
     name = "firewall-cli",
     version,
-    about = "Консольное управление Rust NGFW (NFT / L7 IPS)"
+    about = "Rust NGFW Administrator CLI (nftables / L7 IPS)"
 )]
 pub struct Cli {
-    /// Диспетчер принудительного выполнения для OpenSSH (`_fwcli`), без /bin/sh.
+    /// OpenSSH ForceCommand dispatcher (`_fwcli`), without /bin/sh.
     #[arg(long = "ssh-dispatch")]
     pub ssh_dispatch: bool,
 
-    /// Идентификатор администратора, передаваемый через `authorized_keys` (`command="... --admin-id <id>"`).
+    /// Administrator ID passed via `authorized_keys` (`command="... --admin-id <id>"`).
     #[arg(long = "admin-id")]
     pub admin_id: Option<String>,
 
-    /// Обёртка `-c "<forced-command>"`, передаваемая OpenSSH при login shell `_fwcli` (`/usr/bin/firewall-cli`).
+    /// Login-shell `-c "<forced-command>"` wrapper passed by OpenSSH when `_fwcli` login shell is `/usr/bin/firewall-cli`.
     #[arg(short = 'c', hide = true)]
     pub login_shell_cmd: Option<String>,
 
-    /// Явный break-glass/lab режим прямого обращения к `firewall-privileged` (запрещён в `--ssh-dispatch`!).
+    /// Explicit break-glass/lab mode calling `firewall-privileged` directly (forbidden under `--ssh-dispatch`!).
     #[arg(long = "direct-broker", default_value_t = false)]
     pub direct_broker: bool,
 
@@ -74,14 +74,14 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Строгая проверка YAML/JSON и кросс-валидация PolicyIr без применения.
+    /// Strictly parse YAML/JSON and run PolicyIr cross-validation without applying.
     Validate { file: PathBuf },
-    /// Семантический diff двух конфигураций.
+    /// Compute a semantic diff between two configurations.
     Diff {
         old_file: PathBuf,
         new_file: PathBuf,
     },
-    /// Packet Flow Simulator (dry-run трассировка через эталонный `policy-core`).
+    /// Packet Flow Simulator (dry-run trace via reference `policy-core` evaluator).
     Simulate {
         file: PathBuf,
         #[arg(long)]
@@ -97,7 +97,7 @@ pub enum Commands {
         #[arg(long = "iif", default_value = "lan0")]
         ingress_iface: String,
     },
-    /// Применение конфигурации через `firewall-agent` (commit-confirm) или напрямую через брокер при `--direct-broker`.
+    /// Apply configuration via `firewall-agent` (commit-confirm) or directly via broker with `--direct-broker`.
     Apply {
         file: PathBuf,
         #[arg(long = "table", default_value = "firewall")]
@@ -107,23 +107,23 @@ pub enum Commands {
         #[arg(long = "base-rev")]
         expected_base_rev_id: Option<u64>,
     },
-    /// Подтверждение ожидающего commit-confirm коммита.
+    /// Confirm a pending commit-confirm revision.
     Confirm {
         #[arg(long = "golden", default_value_t = false)]
         golden: bool,
     },
-    /// Немедленный откат ожидающего commit-confirm коммита.
+    /// Immediately roll back a pending commit-confirm revision.
     Rollback,
-    /// Проверка здоровья после A/B обновления (`firewall-update-health.service`) и фиксация слота.
+    /// Post-upgrade A/B health check (`firewall-update-health.service`) and boot slot confirmation.
     UpdateHealthCheck {
         #[arg(long = "state-dir", default_value = "/var/lib/firewall")]
         state_dir: PathBuf,
         #[arg(long = "esp-loader-dir")]
         esp_loader_dir: Option<PathBuf>,
     },
-    /// Статус оркестратора (или брокера при `--direct-broker`).
+    /// Show orchestrator status (or broker status with `--direct-broker`).
     Status,
-    /// Отзыв активного правила по 128-бит CtRuleLabel (с сохранением в RevocationOverlayV1 через agent).
+    /// Revoke an active rule by 128-bit CtRuleLabel (persisted in RevocationOverlayV1 via agent).
     Revoke {
         #[arg(long = "rule-uid")]
         rule_uid: u32,
@@ -132,27 +132,27 @@ pub enum Commands {
         #[arg(long = "table", default_value = "firewall")]
         table_name: String,
     },
-    /// Необратимое аппаратное криптографическое уничтожение (`TPM Crypto-Shred` + затирание LUKS2 header).
+    /// Irreversible hardware cryptographic erasure (`TPM Crypto-Shred` + LUKS2 header wipe).
     CryptoShred {
         #[arg(long = "luks2-header")]
         luks2_header_path: Option<PathBuf>,
     },
-    /// Офлайн зашифрованный DR-бэкап (`age1pq1...`).
+    /// Offline post-quantum encrypted DR backup (`age1pq1...`).
     Backup {
         #[command(subcommand)]
         action: BackupCommands,
     },
-    /// P1: Серверные черновики (`Multi-Draft`) и асинхронный `Four-Eyes` (24ч).
+    /// P1: Server-side drafts (`Multi-Draft`) and asynchronous `Four-Eyes` (24h).
     Draft {
         #[command(subcommand)]
         action: DraftCommands,
     },
-    /// P1: Управление Active/Passive кластером HA (`status`, `force-promote`).
+    /// P1: Active/Passive HA cluster management (`status`, `force-promote`).
     Ha {
         #[command(subcommand)]
         action: HaCommands,
     },
-    /// P1: Безопасная диагностика (`Filter AST`, `pcap-banner`, `looking-glass`).
+    /// P1: Safe diagnostics (`Filter AST`, `pcap-banner`, `looking-glass`).
     Diag {
         #[command(subcommand)]
         action: DiagCommands,
@@ -162,29 +162,29 @@ pub enum Commands {
         #[arg(long = "action", default_value = "status")]
         action: String,
     },
-    /// P1: Телеметрия (`status`, `diode-check`).
+    /// P1: Telemetry (`status`, `diode-check`).
     Telemetry {
         #[arg(long = "action", default_value = "status")]
         action: String,
     },
-    /// P2: Диагностика VLAN-aware Bridge/SVI, DAI и `mstpd` UDS.
+    /// P2: VLAN-aware Bridge/SVI, DAI, and `mstpd` UDS diagnostics.
     Bridge {
         #[arg(long = "action", default_value = "status")]
         action: String,
         #[arg(long = "mstpd-sock", default_value = "/var/run/mstpd.sock")]
         mstpd_sock: PathBuf,
     },
-    /// P2: Инспекция Multi-Tenant VRF-Lite (`1001..2000`) и BGP FlowSpec RX.
+    /// P2: Multi-Tenant VRF-Lite (`1001..2000`) and BGP FlowSpec RX inspection.
     Vrf {
         #[arg(long = "action", default_value = "status")]
         action: String,
     },
-    /// P2: Статус eBPF-ускорения (`XDP`, `TC EDT`, `TC RTT`, `pwru`).
+    /// P2: eBPF acceleration status (`XDP`, `TC EDT`, `TC RTT`, `pwru`).
     Ebpf {
         #[arg(long = "action", default_value = "status")]
         action: String,
     },
-    /// P2: Генерация нативного `RFC 9449 DPoP` proof (`Ed25519`, `Zeroizing`) для CLI/API.
+    /// P2: Generate a native `RFC 9449 DPoP` proof (`Ed25519`, `Zeroizing`) for CLI/API requests.
     DpopProof {
         #[arg(long = "htm", default_value = "GET")]
         htm: String,
@@ -197,9 +197,9 @@ pub enum Commands {
 
 #[derive(Subcommand, Debug)]
 pub enum DraftCommands {
-    /// Показать список активных черновиков (макс. 16).
+    /// List active server-side drafts (max 16).
     List,
-    /// Проверить `Semantic Diff + Canary` файла конфигурации против базового.
+    /// Run `Semantic Diff + Canary` on a config file against a base revision.
     Check {
         file: PathBuf,
         #[arg(long = "base-rev", default_value_t = 0)]
@@ -209,9 +209,9 @@ pub enum DraftCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum HaCommands {
-    /// Показать состояние узла HA и `preempt: false`.
+    /// Show HA node state and `preempt: false` status.
     Status,
-    /// Аварийный `ha force-promote` (требует `Superadmin`/`BreakGlass` + `Step-Up FIDO2`).
+    /// Emergency `ha force-promote` (requires `Superadmin`/`BreakGlass` + `Step-Up FIDO2`).
     ForcePromote {
         #[arg(long = "reason")]
         reason: String,
@@ -222,7 +222,7 @@ pub enum HaCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum DiagCommands {
-    /// Статус баннера захвата PCAP (`HeadersOnly` vs `FullPayload`).
+    /// Show PCAP capture banner status (`HeadersOnly` vs `FullPayload`).
     PcapBanner,
     /// Read-only BIRD 2 Looking Glass (`show protocols all`).
     LookingGlass {
@@ -233,7 +233,7 @@ pub enum DiagCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum BackupCommands {
-    /// Создаёт PQ age1pq1 DR-архив провалидированной конфигурации.
+    /// Create a PQ `age1pq1` DR archive from a validated configuration.
     Encrypt {
         #[arg(long = "in")]
         input: PathBuf,
@@ -243,14 +243,14 @@ pub enum BackupCommands {
         recipient_age1pq: String,
         #[arg(long = "epoch", default_value_t = 1)]
         epoch: u64,
-        /// Путь к JSON-файлу гибридного ключа подписи (`HybridKeyMaterial`).
+        /// Path to the hybrid signing key JSON file (`HybridKeyMaterial`).
         #[arg(long = "signing-key-file")]
         signing_key_file: Option<PathBuf>,
-        /// Если `--signing-key-file` не задан, сгенерировать ключ и сохранить публичную часть (`HybridPublicKey`) сюда.
+        /// If `--signing-key-file` is omitted, generate a key and save its public part (`HybridPublicKey`) here.
         #[arg(long = "keygen-out")]
         keygen_out: Option<PathBuf>,
     },
-    /// Расшифровывает и проверяет подпись DR-архива (offline break-glass), сохраняя результат с правами `0o600`.
+    /// Decrypt and verify a DR archive signature (offline break-glass), writing output with mode `0o600`.
     Decrypt {
         #[arg(long = "in")]
         input: PathBuf,

@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Gulaliyev Ilkin Ilyar oglu <igulaliyev@outlook.com>"]
-# Изолированный ядерный eBPF-крейт использует двойную лицензию MIT OR GPL-2.0-only ("Dual MIT/GPL"),
-# чтобы проходить верификатор Linux eBPF для GPL-only хелперов (BPF_MAP_TYPE_RINGBUF, kfree_skb_reason),
-# не затрагивая лицензию userspace-компонентов (AGPL-3.0-only + коммерческая лицензия).
+# The isolated kernel eBPF crate uses a dual MIT OR GPL-2.0-only ("Dual MIT/GPL") license
+# so it passes the Linux eBPF verifier for GPL-only helpers (BPF_MAP_TYPE_RINGBUF, kfree_skb_reason),
+# without affecting the userspace licensing model (AGPL-3.0-only + Commercial / OEM License).
 license = "MIT OR GPL-2.0-only"
-description = "P2 no_std типизированный генератор eBPF ISA / ELF64 (XDP Early Filter, TC EDT, TC RTT, pwru kfree_skb)"
+description = "P2 no_std typed eBPF ISA / ELF64 generator (XDP Early Filter, TC EDT, TC RTT, pwru kfree_skb)"
 
 [lib]
 path = "src/lib.rs"

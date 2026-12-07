@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Декларативная схема (cluster_shared/node_local), строгий YAML/JSON парсер, кольца ревизий и Revocation Overlay v1"
+description = "Declarative configuration schema (cluster_shared/node_local), strict YAML/JSON parser, atomic revision rings, and Revocation Overlay v1"
 
 [features]
 default = []

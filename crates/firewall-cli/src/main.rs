@@ -1,4 +1,4 @@
-//! Бинарь `firewall-cli`.
+//! `firewall-cli` binary.
 
 use clap::Parser as _;
 use firewall_cli::{Cli, execute_cli};
@@ -11,7 +11,7 @@ fn main() -> std::process::ExitCode {
     {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Ошибка инициализации runtime: {e}");
+            eprintln!("Runtime initialization error: {e}");
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -22,7 +22,7 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("Ошибка: {err}");
+            eprintln!("Error: {err}");
             std::process::ExitCode::FAILURE
         }
     }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "HTTPS/REST Control Plane, Bootstrap Token, WebAuthn/CTAP2.1, mTLS x5t#S256, Four-Eyes, RBAC, Double CSRF, /32 /64 Rate-Limit, SSE и Web UI static server"
+description = "HTTPS/REST Control Plane, Bootstrap Token, WebAuthn/CTAP 2.1, mTLS x5t#S256, Four-Eyes, RBAC, Double CSRF, /32 /64 Rate-Limit, SSE, and static Web UI server"
 
 [features]
 default = []

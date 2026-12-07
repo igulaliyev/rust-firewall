@@ -1,79 +1,80 @@
-# Архитектура вынесенных смежных продуктов и специализированных расширений (`Future & External Extensions`)
+# Architecture of Out-of-TCB Adjacent Products and Specialized Extensions (`Future & External Extensions`)
 
-**Статус:** Архитектура самостоятельных внешних узлов и специализированных профилей `P2+`, вынесенных за пределы доверенной базы (`Minimal TCB`) ядра межсетевого экрана [rust_xdp_firewall_security_plan.md](rust_xdp_firewall_security_plan.md) и базового телеметрического релея [firewall_companion_vm_architecture.md](firewall_companion_vm_architecture.md).  
-**Дата актуализации:** 1 декабря 2026 года (Редакция 32 — с учётом полного аудита границ доверия).
-
----
-
-## 1. Принцип жёсткого отделения от ядра NGFW
-
-Включение почтового комбайна (`SMTP/MIME/CDR/Sandbox`), обратного L7-прокси (`WAF + Go/WASM FFI + AI/MCP Gateway`), мультиагентного `AI-SOC` и операторских протоколов ЦОД в монорепозиторий и образ пограничного пакетного шлюза размывает фокус разработки, раздувает `TCB` и создаёт перекрёстные векторы компрометации (`Data Plane ↔ Management Plane`).
-
-Для всех описанных ниже модулей действуют **четыре жёстких архитектурных запрета**:
-1. **Нулевое присутствие в образе `Firewall Appliance`:** ни один бинарь, контейнер, библиотека (`libcoraza`, `clamd`, `rspamd`) или UI-экран карантина этих продуктов не входит в образ межсетевого экрана.
-2. **Полный запрет трафика через `vrf-mgmt`:** транзитные L7-узлы (`Mail VM`, `WAF / AI Gateway`) размещаются строго в выделенных сервисных зонах `DMZ` и **физически не имеют маршрута и интерфейса в `vrf-mgmt`** (исключая DoS и pivoting из пользовательского трафика в контур управления).
-3. **Запрет автоматической обратной записи правил и IoC (`No Autonomous Block Loop`):** ни `AI-SOC`, ни почтовая песочница, ни `edr-xdr-bridge` не могут напрямую изменять `nftables` или бесконтрольно инжектировать блокировки партнёрских сетей в обход ревью человека (`Propose-Only` через GitOps PR + `Step-Up FIDO2`, либо строгий карантин с ручным подтверждением для новых публичных CIDR).
-4. **Независимый жизненный цикл и репозитории:** каждый из контуров ниже разрабатывается и поставляется только после полного закрытия и сдачи базовых этапов `P0–P1` ядра NGFW.
+**Status:** Architecture of standalone external nodes and specialized `P2+` profiles separated from the Trusted Computing Base (`Minimal TCB`) of the core firewall ([ARCHITECTURE.md](ARCHITECTURE.md)) and the baseline telemetry relay ([firewall_companion_vm_architecture.md](firewall_companion_vm_architecture.md)).  
+**Last Updated:** December 1, 2026 (Revision 32 — following a full trust-boundary audit).
 
 ---
 
-## 2. Выделенный почтовый шлюз (`Mail Security Gateway Appliance` + `CDR / Sandbox`)
+## 1. Principle of Strict Separation from the NGFW Core
 
-Почтовая фильтрация развёртывается как отдельный DMZ-узел (на базе специализированного открытого стека `Rspamd` + `Postfix`/`Stalwart` + `ClamAV` + `YARA-X`, либо выделенного контейнеризированного профиля), куда периметровый фаервол перенаправляет `TCP/25` обычным правилом `DNAT + FORWARD` с квотами `conntrack_quota`.
+Embedding a full mail security suite (`SMTP/MIME/CDR/Sandbox`), an L7 reverse proxy (`WAF + Go/WASM FFI + AI/MCP Gateway`), a multi-agent `AI-SOC`, and carrier/DC protocols into the perimeter packet gateway monorepo and OS image dilutes engineering focus, bloats the `TCB`, and introduces cross-plane compromise vectors (`Data Plane <-> Management Plane`).
 
-### 2.1. Архитектура и конвейер проверок
-- **Изоляция привилегий и сети:** сервисы работают в непривилегированных `cgroup v2` без `CAP_NET_ADMIN`/`CAP_BPF`, в изолированном DMZ VLAN с **0 входящих портов к `Control Plane` шлюза**. Взаимодействие с `clamd` (`INSTREAM`) и `rspamd` идёт строго по локальным сокетам без `/bin/sh`.
-- **Граница применимости против API-based `ICES`:** периметровый MX-шлюз защищает on-prem серверы (`Exchange`/`Postfix`/`Stalwart`), но для облачных `M365`/`Google Workspace` дополняется API-решениями `ICES` для видимости внутренней переписки и `post-delivery clawback`.
-- **Многоуровневая фильтрация:**
-  - *Транспорт и конверт:* `FCrDNS`, `SPF`, `DKIM`/`DMARC`/`ARC`, обязательные **`MTA-STS` + `TLS-RPT` (RFC 8461/8460)** и **`DANE` (`TLSA` + DNSSEC)**, `DNSBL`/`RHSBL`/`DBL`/`SURBL` через собственный локальный `Unbound`, запрет Open Relay, `recipient verification` и строгая нормализация `<CR><LF>.<CR><LF>` против **SMTP Smuggling**.
-  - *Контент и вложения:* быстрые `SHA-256` TI-хэши, `ClamAV`, скоринг `Rspamd`, линейный `YARA-X`, проверка IDN lookalike-доменов и QR-кодов (`Quishing`), контроль `magic bytes` против подмены `Content-Type`, лимиты глубины/сжатия архивов (против zip-бомб) и `Outbound DLP-lite` (либо внешний `ICAP`/`gRPC` DLP).
-  - *Списки и карантин:* белый список `Header From` требует валидного `SPF`/`DKIM` с выравниванием и никогда не отменяет блокировку вредоносного кода. **Веб-интерфейс карантина размещается исключительно на собственном origin почтового узла** (полный запрет встраивания карантина в `gateway-ui` фаервола!). При недоступности сканеров возвращается `451 4.7.1 TempFail`.
-- **Опциональный контур против 0-day вложений (`CDR` + `Assemblyline 4` + `CAPEv2`):**
-  - Бессетевой микроконтейнер `cdr-worker` удаляет макросы/JS/OLE/внешние ссылки из офисных документов и PDF, пересобирая чистый файл.
-  - Неизвестные исполняемые объекты проходят статико-поведенческий отсев в `Assemblyline 4` и локальную детонацию в `CAPEv2` (`Hold-for-Detonation`, полный запрет выгрузки файлов в публичные облака).
+All modules described below are bound by **four hard architectural prohibitions**:
+1. **Zero presence in the `Firewall Appliance` image:** No binary, container, library (`libcoraza`, `clamd`, `rspamd`), or quarantine UI screen from these products is included in the firewall OS image.
+2. **Complete traffic prohibition over `vrf-mgmt`:** Transit L7 nodes (`Mail VM`, `WAF / AI Gateway`) are deployed strictly in dedicated `DMZ` service zones and **physically have no route or interface in `vrf-mgmt`** (preventing DoS and pivoting from user traffic into the management plane).
+3. **No autonomous rule or IoC write-back (`No Autonomous Block Loop`):** Neither `AI-SOC`, nor the mail sandbox, nor `edr-xdr-bridge` may modify `nftables` directly or inject partner network blocks bypassing human review (`Propose-Only` via GitOps PR + `Step-Up FIDO2`, or strict quarantine with manual approval for new public CIDRs).
+4. **Independent lifecycle and repositories:** Each subsystem below is developed and released strictly after the core NGFW `P0–P1` stages are complete.
 
 ---
 
-## 3. Выделенный узел `WAF, Clientless ZTNA & AI/MCP Gateway` (в DMZ)
+## 2. Dedicated Mail Security Gateway (`Mail Security Gateway Appliance` + `CDR / Sandbox`)
 
-Для L7-публикации веб-приложений и защиты корпоративных LLM/RAG/MCP-сервисов используется **отдельный DMZ Reverse-Proxy узел** на базе `Pingora` (или Envoy), полностью вынесенный из `TCB` периметрового фаервола:
+Mail filtering is deployed as a standalone DMZ node (built on an open-source stack such as `Rspamd` + `Postfix`/`Stalwart` + `ClamAV` + `YARA-X`, or a dedicated containerized profile), to which the perimeter firewall forwards `TCP/25` via standard `DNAT + FORWARD` rules with `conntrack_quota` limits.
 
-- **Причина выноса с фаервола:** движок `Coraza WAF` (`OWASP CRS`) написан на Go (требует CGo FFI или WASM-рантайм), а парсинг сложных потоков `HTTP/2`, `SSE`, `JSON-RPC 2.0 (MCP)` и `multipart` на пограничном L3/L4-шлюзе создаёт неоправданный риск для сетевого ядра.
-- **Протокольная защита WAF:** строгая блокировка неоднозначных `Content-Length`/`Transfer-Encoding` (**HTTP Request Smuggling** `CL.TE`/`TE.CL`/`H2.CL`), квоты **HTTP/2 Rapid Reset (`CVE-2023-44487`)** / `CONTINUATION` flood, защита от `Slowloris`/`R.U.D.Y.`, пред-аутентификация `WebAuthn`/`mTLS`/`SPIFFE` и авторотация сертификатов `ACME ARI`.
-- **Профиль `AI & MCP Gateway`:**
-  - Детерминированный контроль идентичности (`OIDC`/`SPIFFE`), allowlist моделей, `Token / Cost Rate Limiting` (защита от *wallet-exhaustion DoS*), `MCP Tool Allowlist` + строгая JSON-Schema валидация аргументов `tools/call` и линейная `PII / Secret Redaction` (`regex` + `YARA-X`).
-  - **Исправленная сетевая изоляция семантического классификатора:** вызов внешнего `Guardrail Classifier` (`Prompt Guard` / `Llama Firewall` / `NeMo Guardrails`) по `gRPC + mTLS` выполняется **исключительно через выделенный сервисный AI-VLAN в DMZ** (использование `vrf-mgmt` фаервола категорически запрещено!).
+### 2.1. Architecture & Inspection Pipeline
 
----
-
-## 4. Внешний аналитический контур `Out-of-Band AI-SOC` (`Propose-Only`)
-
-Сервис ИИ-триажа инцидентов (`firewall-ai-broker`) развёртывается строго во внешнем аналитическом контуре / SIEM-зоне с **0 входящих портов к фаерволу** и **без какой-либо автоматической обратной петли блокировок**:
-
-- **Вендор-нейтральные адаптеры моделей:** используются только стандартизированные протокольные адаптеры (`openai_compatible`, `anthropic_messages`, `vertex_gemini`, локальный `vLLM`) с реальными верифицированными идентификаторами моделей из каталога поставщика и выдачей ключей из внешнего менеджера секретов.
-- **Обратимая псевдонимизация и суверенитет данных:** до обращения во внешние API все внутренние IP, хосты и имена пользователей заменяются детерминированными токенами; чувствительные очереди обрабатываются только локальной моделью (`local_private`).
-- **Обязательный `Evidence Grounding` и строгий режим `Propose-Only`:**
-  - Детерминированный Rust-валидатор сверяет все `evidence_ids` ответа модели с реальными записями в хранилище логов до показа аналитику.
-  - **Режим автоматической публикации банов через `MISP/TAXII → firewall-ti-ingestor` запрещён** (исключает атаку класса *Log Prompt Injection → целенаправленный DoS легитимных бизнес-контрагентов*). Любая рекомендация ИИ оформляется исключительно как проверяемый черновик (`GitOps PR` → валидация `policy-ir` → ручной `Step-Up FIDO2` + `commit-confirm` администратором).
+- **Privilege and network isolation:** Services run inside unprivileged `cgroup v2` sandboxes without `CAP_NET_ADMIN`/`CAP_BPF`, in an isolated DMZ VLAN with **0 inbound ports to the firewall `Control Plane`**. Communication with `clamd` (`INSTREAM`) and `rspamd` uses local sockets exclusively without `/bin/sh`.
+- **Scope boundary vs. API-based `ICES`:** A perimeter MX gateway protects on-prem mail servers (`Exchange`/`Postfix`/`Stalwart`); for cloud `M365`/`Google Workspace`, it is complemented by API-based `ICES` solutions for internal mail visibility and post-delivery clawback.
+- **Multi-layer filtering:**
+  - *Transport & envelope:* `FCrDNS`, `SPF`, `DKIM`/`DMARC`/`ARC`, mandatory **`MTA-STS` + `TLS-RPT` (RFC 8461/8460)** and **`DANE` (`TLSA` + DNSSEC)**, `DNSBL`/`RHSBL`/`DBL`/`SURBL` via a dedicated local `Unbound`, Open Relay prevention, `recipient verification`, and strict `<CR><LF>.<CR><LF>` normalization against **SMTP Smuggling**.
+  - *Content & attachments:* Fast `SHA-256` TI hashes, `ClamAV`, `Rspamd` scoring, linear `YARA-X`, IDN lookalike domain and QR-code (`Quishing`) checks, `magic bytes` validation against `Content-Type` spoofing, archive nesting/compression ratio limits (zip-bomb protection), and `Outbound DLP-lite` (or external `ICAP`/`gRPC` DLP).
+  - *Lists & quarantine:* `Header From` allowlisting requires aligned `SPF`/`DKIM` verification and never overrides malware detection. **The quarantine Web UI is hosted exclusively on the mail node's own origin** (strictly forbidden inside the firewall's `gateway-ui`). If scanners are unavailable, the gateway returns `451 4.7.1 TempFail`.
+- **Optional 0-day attachment pipeline (`CDR` + `Assemblyline 4` + `CAPEv2`):**
+  - Networkless `cdr-worker` micro-containers strip macros/JS/OLE/external links from office documents and PDFs and reconstruct clean files.
+  - Unknown executables undergo static/behavioral triage in `Assemblyline 4` and local detonation in `CAPEv2` (`Hold-for-Detonation`, strictly prohibiting uploads to public cloud sandboxes).
 
 ---
 
-## 5. Специализированные операторские и облачные профили `P2+`
+## 3. Dedicated `WAF, Clientless ZTNA & AI/MCP Gateway` Node (in DMZ)
 
-Следующие технологии исключены из базовой схемы `policy-ir` релизов `P0/P1` и проектируются отдельными RFC только при наличии целевого заказчика:
-- **`BGP EVPN Type-5` (L3 VNI)** — для 95% ЦОД предпочтителен стандартный внешний стык с Border Leaf по `eBGP + VRF-Lite + 802.1Q`.
-- **`NAT64 / DNS64` и `Deterministic NAT (CGNAT PBA)`** — специализированные операторские профили трансляции.
-- **`Multicast PIM-SM/SSM`, `IS-IS`, `BGP BMP`, `GENEVE` (AWS/Azure GWLB) и аппаратный `MACsec (802.1AE)`**.
+For L7 web application publishing and securing enterprise LLM/RAG/MCP services, a **standalone DMZ Reverse-Proxy node** based on `Pingora` (or Envoy) is kept completely outside the perimeter firewall `TCB`:
+
+- **Why keep it off the firewall:** `Coraza WAF` (`OWASP CRS`) is written in Go (requiring CGo FFI or a WASM runtime), and parsing complex `HTTP/2`, `SSE`, `JSON-RPC 2.0 (MCP)`, and `multipart` streams on the L3/L4 perimeter gateway introduces unacceptable risk to the networking core.
+- **WAF protocol hardening:** Strict rejection of ambiguous `Content-Length`/`Transfer-Encoding` (**HTTP Request Smuggling** `CL.TE`/`TE.CL`/`H2.CL`), **HTTP/2 Rapid Reset (`CVE-2023-44487`)** / `CONTINUATION` flood quotas, `Slowloris`/`R.U.D.Y.` defense, `WebAuthn`/`mTLS`/`SPIFFE` pre-authentication, and automated `ACME ARI` certificate rotation.
+- **`AI & MCP Gateway` profile:**
+  - Deterministic identity checks (`OIDC`/`SPIFFE`), model allowlists, `Token / Cost Rate Limiting` (mitigating *wallet-exhaustion DoS*), `MCP Tool Allowlist` + strict JSON-Schema validation of `tools/call` arguments, and linear `PII / Secret Redaction` (`regex` + `YARA-X`).
+  - **Semantic classifier network isolation:** Calling an external `Guardrail Classifier` (`Prompt Guard` / `Llama Firewall` / `NeMo Guardrails`) over `gRPC + mTLS` occurs **exclusively over a dedicated AI service VLAN in DMZ** (routing over the firewall's `vrf-mgmt` is strictly prohibited).
 
 ---
 
-## 6. Матрица приёмочных испытаний вынесенных расширений
+## 4. External `Out-of-Band AI-SOC` Analytics Plane (`Propose-Only`)
 
-При развёртывании любого из внешних профилей выше применяются отдельные сценарии верификации (вне базового release gate межсетевого экрана):
+The AI incident triage broker (`firewall-ai-broker`) is deployed strictly inside an external analytics / SIEM zone with **0 inbound ports to the firewall** and **no autonomous blocking feedback loop**:
 
-| ID | Сценарий испытания | Критерий приёмки |
+- **Vendor-neutral model adapters:** Uses standardized protocol adapters (`openai_compatible`, `anthropic_messages`, `vertex_gemini`, local `vLLM`) with verified provider model IDs and credentials fetched from an external secret manager.
+- **Reversible pseudonymization and data sovereignty:** Before invoking external APIs, internal IPs, hostnames, and usernames are replaced with deterministic tokens; sensitive queues are processed exclusively by a local private model (`local_private`).
+- **Mandatory `Evidence Grounding` and strict `Propose-Only` mode:**
+  - A deterministic Rust validator cross-checks all `evidence_ids` in model outputs against actual log store records before presenting findings to an analyst.
+  - **Automated ban publication via `MISP/TAXII -> firewall-ti-ingestor` is prohibited** (preventing *Log Prompt Injection -> targeted DoS against legitimate business partners*). Every AI recommendation is emitted solely as a verifiable draft (`GitOps PR` -> `policy-ir` validation -> manual `Step-Up FIDO2` + `commit-confirm` by a human administrator).
+
+---
+
+## 5. Specialized Carrier & Cloud `P2+` Profiles
+
+The following technologies are excluded from the baseline `P0/P1` `policy-ir` schema and designed via separate RFCs only when required by target deployments:
+- **`BGP EVPN Type-5` (L3 VNI):** For 95% of data centers, a standard Border Leaf handoff via `eBGP + VRF-Lite + 802.1Q` is preferred.
+- **`NAT64 / DNS64` and `Deterministic NAT (CGNAT PBA)`:** Specialized carrier translation profiles.
+- **`Multicast PIM-SM/SSM`, `IS-IS`, `BGP BMP`, `GENEVE` (AWS/Azure GWLB), and hardware `MACsec (802.1AE)`.**
+
+---
+
+## 6. Acceptance Test Matrix for External Extensions
+
+When deploying any external profile above, dedicated verification tests apply (outside the core firewall release gate):
+
+| ID | Test Scenario | Acceptance Criteria |
 |---|---|---|
-| **MAIL-01..05** | Проверка `SPF/DKIM/DMARC/ARC`, `MTA-STS`/`DANE`, защиты от SMTP smuggling, `Rspamd`/`ClamAV`/`YARA-X`/анти-`Quishing`, `Outbound DLP-lite`, изоляции карантина на отдельном origin почтового узла, возврата `451 TempFail` при сбое сканеров и бессетевого `CDR` + локального `Assemblyline 4 / CAPEv2` | Вредоносные вложения, спуфинг белых списков и SMTP smuggling блокируются; `0` присутствия почтового кода и UI карантина на самом фаерволе; `0` входящих портов в Control Plane шлюза |
-| **WAF-01** | Нагрузочное и security-тестирование выделенного DMZ-узла `Pingora + Coraza`: `OWASP CRS`, `CL.TE`/`TE.CL`/`H2.CL` Request Smuggling, `HTTP/2 Rapid Reset` и `Slowloris` | Атаки блокируются на DMZ-узле; отказ или перезапуск WAF оказывает строго нулевое влияние на CPU/RAM и пакетный тракт `Firewall Appliance` |
-| **AISEC-02** | Проверка выделенного DMZ-узла `AI & MCP Gateway`: блокировка неразрешённых `MCP tools`, JSON-Schema валидация аргументов, `PII/Secret Redaction`, квоты токенов и вызов внешнего `Guardrail Classifier` строго вне `vrf-mgmt` | Запрещённые вызовы инструментов и утечки ключей блокируются; узел физически не имеет маршрута в `vrf-mgmt`; при падении классификатора срабатывает `fail-closed` для защищаемого AI-маршрута |
-| **AI-01..03** | Попытка `Log Prompt Injection` в сетевых полях (`SNI`, `DNS`, `HTTP`), галлюцинации несуществующих `evidence_ids`, проверка псевдонимизации и отказа LLM-провайдеров | Отсутствует любой автоматический канал изменения правил или инжекции IoC на фаервол (`Propose-Only` через Git PR); ответы без валидных `evidence_ids` отбрасываются; падение ИИ-сервисов не затрагивает сеть |
+| **MAIL-01..05** | Verify `SPF/DKIM/DMARC/ARC`, `MTA-STS`/`DANE`, SMTP smuggling defense, `Rspamd`/`ClamAV`/`YARA-X`/anti-`Quishing`, `Outbound DLP-lite`, quarantine origin isolation on the mail node, `451 TempFail` on scanner outage, and networkless `CDR` + local `Assemblyline 4 / CAPEv2` | Malicious attachments, allowlist spoofing, and SMTP smuggling are blocked; `0` mail code or quarantine UI on the firewall itself; `0` inbound ports to the firewall Control Plane |
+| **WAF-01** | Load and security testing of the dedicated DMZ `Pingora + Coraza` node: `OWASP CRS`, `CL.TE`/`TE.CL`/`H2.CL` Request Smuggling, `HTTP/2 Rapid Reset`, and `Slowloris` | Attacks are blocked on the DMZ node; WAF failure or restart has strictly zero impact on `Firewall Appliance` CPU/RAM or packet forwarding |
+| **AISEC-02** | Verify the dedicated DMZ `AI & MCP Gateway`: blocking disallowed `MCP tools`, JSON-Schema argument validation, `PII/Secret Redaction`, token quotas, and external `Guardrail Classifier` calls strictly outside `vrf-mgmt` | Unauthorized tool calls and secret leaks are blocked; the node physically has no route into `vrf-mgmt`; classifier outage triggers `fail-closed` for the protected AI route |
+| **AI-01..03** | Attempt `Log Prompt Injection` in network fields (`SNI`, `DNS`, `HTTP`), hallucinated `evidence_ids`, verify pseudonymization and LLM provider failover | Zero automated path to mutate firewall rules or inject IoCs (`Propose-Only` via Git PR); responses lacking valid `evidence_ids` are dropped; AI service outage has zero impact on network traffic |

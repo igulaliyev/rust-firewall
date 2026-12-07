@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Headers-only PCAPNG кольцевой буфер в tmpfs (<= 32 МБ, 0 байт L7), anti-SSRF пробы, санитайзер секретов и support-bundle"
+description = "Headers-only PCAPNG ring buffer in tmpfs (<= 32 MiB, 0 bytes L7), anti-SSRF probes, secret redactor, and sanitized support bundle"
 
 [dependencies]
 aws-lc-rs.workspace = true

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Оркестратор политики, Barrier-First Saga (commit-confirm, Dual-Bind), Secure Time Floor, OpenSSH конфиг и IPC-демон"
+description = "Policy orchestrator, Barrier-First Saga (commit-confirm, Dual-Bind), Secure Time Floor, OpenSSH config renderer, and IPC daemon"
 
 [features]
 default = []

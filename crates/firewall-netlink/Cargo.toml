@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Чисто Rust Netlink data plane (NFNL_SUBSYS_NFTABLES, ctnetlink, rtnetlink, nflog/nftrace) без GPL libnftables/libnftnl"
+description = "Pure-Rust Netlink data plane (NFNL_SUBSYS_NFTABLES, ctnetlink, rtnetlink, nflog/nftrace) without GPL libnftables/libnftnl"
 
 [dependencies]
 base64.workspace = true

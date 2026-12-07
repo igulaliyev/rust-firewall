@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "P1 Active/Passive кластер без Keepalived/VRRP: witness fencing, <= 1360 Б WireGuard/mTLS синхронизация ревизий/overlay/dns_snoop и внешний userspace-кэш conntrack"
+description = "P1 native Active/Passive HA cluster without Keepalived/VRRP: witness fencing, <= 1360 B WireGuard/mTLS revision/overlay/dns_snoop sync, and userspace conntrack external cache"
 
 [dependencies]
 aws-lc-rs.workspace = true

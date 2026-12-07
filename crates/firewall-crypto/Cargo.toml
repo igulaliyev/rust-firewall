@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Криптоконтур: RFC 8785 JCS, гибридные подписи Ed25519+ML-DSA-65, Hash-Chain, C2SP age1pq1, Crypto-PAn и TPM 2.0 HSM"
+description = "Cryptographic core: RFC 8785 JCS, hybrid Ed25519+ML-DSA-65 signatures, Hash-Chain, C2SP age1pq1 backups, Crypto-PAn, and TPM 2.0 HSM"
 
 [features]
 default = ["tpm2"]

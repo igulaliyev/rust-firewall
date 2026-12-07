@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Независимый эталонный интерпретатор тракта пакета, Canary-тестер и оракул дифференциальной проверки"
+description = "Independent reference packet-path evaluator, Canary tester, and differential verification oracle"
 
 [dependencies]
 firewall-config.workspace = true

@@ -1,7 +1,7 @@
-# Политика зависимостей и лицензий:
-# - собственный код workspace: AGPL-3.0-only (+ опциональная коммерческая лицензия);
-# - сторонние зависимости: строго пермиссивные (запрет сторонних GPL/AGPL/LGPL и C-библиотек вроде
-#   libnftables/libnftnl/SQLite/libpcap/OpenSSL), чтобы сохранять 100% право на коммерческое перелицензирование.
+# Dependency and license policy:
+# - First-party workspace crates: AGPL-3.0-only (+ optional Commercial / OEM License);
+# - Third-party dependencies: strictly permissive (forbidding third-party GPL/AGPL/LGPL and C libraries such as
+#   libnftables/libnftnl/SQLite/libpcap/OpenSSL) to preserve full commercial relicensing rights.
 
 [advisories]
 version = 2
@@ -24,8 +24,8 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
 ]
 confidence-threshold = 0.8
-# Разрешаем AGPL-3.0-only ИСКЛЮЧИТЕЛЬНО для собственных first-party крейтов workspace,
-# чтобы ни один сторонний copyleft-крейт не попал в граф зависимостей.
+# Allow AGPL-3.0-only EXCLUSIVELY for first-party workspace crates,
+# ensuring no third-party copyleft crate enters the dependency graph.
 exceptions = [
     { crate = "packet-core", allow = ["AGPL-3.0-only"] },
     { crate = "firewall-crypto", allow = ["AGPL-3.0-only"] },

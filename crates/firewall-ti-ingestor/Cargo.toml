@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Непривилегированный P1 приёмник EDL/STIX/MISP/RPZ/NRD, safe-Rust парсер GeoIP MMDB, компилятор суффиксного FST/Radix (ArcSwap) и Global Safety Guardrails"
+description = "Unprivileged P1 ingestor for EDL/STIX/MISP/RPZ/NRD, safe-Rust GeoIP MMDB parser, suffix FST/Radix compiler (ArcSwap), and Global Safety Guardrails"
 
 [dependencies]
 arc-swap.workspace = true

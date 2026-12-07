@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Автоматический запуск и управление локальным стеком Rust NGFW Web UI
+# Automated launcher and lifecycle manager for the local Rust NGFW Web UI dev stack
 # (firewall-agent + firewall-agent --telemetry + firewall-api).
 #
-# - Хранит состояние постоянно в ~/.local/state/rust-firewall-dev (переживает перезагрузку).
-# - Однократно мигрирует существующий OOBE/TLS/keystore из /tmp/fw-dev без потери аккаунта.
-# - При доступном systemd --user устанавливает и включает юниты автозапуска (default.target).
-# - При отсутствии systemd --user работает в фоновом PID-режиме (nohup + логи).
+# - Persists state under ~/.local/state/rust-firewall-dev (survives reboots).
+# - Performs a one-time migration of existing OOBE/TLS/keystore state from /tmp/fw-dev without data loss.
+# - When systemd --user is available, installs and enables autostart units (default.target).
+# - Without systemd --user, runs daemons in background PID mode (nohup + log files).
 
 set -euo pipefail
 
@@ -28,7 +28,7 @@ if [ -d "${CARGO_BIN_DIR}" ] && [[ ":${PATH}:" != *":${CARGO_BIN_DIR}:"* ]]; the
   export PATH="${CARGO_BIN_DIR}:${PATH}"
 fi
 
-# Автоматическое определение user-шины systemd для неинтерактивных оболочек/SSH
+# Auto-detect systemd user bus for non-interactive shells/SSH
 CURRENT_UID="$(id -u)"
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/${CURRENT_UID}" ]; then
   export XDG_RUNTIME_DIR="/run/user/${CURRENT_UID}"
@@ -53,8 +53,8 @@ for arg in "$@"; do
       FOLLOW_LOGS=1
       ;;
     *)
-      echo "Неизвестный аргумент: ${arg}" >&2
-      echo "Использование: $0 [up|down|restart|rebuild|status|logs|autostart-disable] [--build] [-f|--follow]" >&2
+      echo "Unknown argument: ${arg}" >&2
+      echo "Usage: $0 [up|down|restart|rebuild|status|logs|autostart-disable] [--build] [-f|--follow]" >&2
       exit 2
       ;;
   esac
@@ -109,15 +109,15 @@ ensure_state_and_env() {
     "${BASE_DIR}/run/rosenpass"
   chmod 700 "${BASE_DIR}" "${BASE_DIR}/state" "${BASE_DIR}/api-state" "${BASE_DIR}/logs" "${BASE_DIR}/run"
 
-  # Бесшовная однократная миграция из временного /tmp/fw-dev (сохраняем OOBE, TOTP, TLS-сертификат и keystore)
+  # Seamless one-time migration from temporary /tmp/fw-dev (preserving OOBE, TOTP, TLS cert, and keystore)
   if [ "${BASE_DIR}" = "${DEFAULT_BASE_DIR}" ]; then
     if [ ! -f "${BASE_DIR}/api-state/auth_store.json" ] && is_owned_by_me "/tmp/fw-dev/api-state"; then
       cp -a /tmp/fw-dev/api-state/. "${BASE_DIR}/api-state/"
-      echo "[dev-stack] Мигрирован api-state (OOBE/TOTP/TLS) из /tmp/fw-dev/api-state -> ${BASE_DIR}/api-state"
+      echo "[dev-stack] Migrated api-state (OOBE/TOTP/TLS) from /tmp/fw-dev/api-state -> ${BASE_DIR}/api-state"
     fi
     if [ ! -d "${BASE_DIR}/state/keystore" ] && is_owned_by_me "/tmp/fw-dev/state/keystore"; then
       cp -a /tmp/fw-dev/state/. "${BASE_DIR}/state/"
-      echo "[dev-stack] Мигрирован state/keystore из /tmp/fw-dev/state -> ${BASE_DIR}/state"
+      echo "[dev-stack] Migrated state/keystore from /tmp/fw-dev/state -> ${BASE_DIR}/state"
     fi
   fi
 
@@ -168,11 +168,11 @@ ensure_binaries() {
   fi
 
   if [ "${need_ui}" = "1" ]; then
-    echo "[dev-stack] Сборка Web UI (just ui-build)..."
+    echo "[dev-stack] Building Web UI (just ui-build)..."
     (cd "${REPO_DIR}" && just ui-build)
   fi
   if [ "${need_bins}" = "1" ]; then
-    echo "[dev-stack] Сборка firewall-agent и firewall-api (dev-mock-hsm)..."
+    echo "[dev-stack] Building firewall-agent and firewall-api (dev-mock-hsm)..."
     (cd "${REPO_DIR}" && CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}" cargo build -p firewall-agent -p firewall-api --features firewall-agent/dev-mock-hsm)
   fi
 }
@@ -278,7 +278,7 @@ stop_pid_daemons() {
   stop_pidfile "${BASE_DIR}/run/telemetry.pid"
   stop_pidfile "${BASE_DIR}/run/agent.pid"
 
-  # При работе со стандартным стеком дополнительно останавливаем старые ручные процессы текущего пользователя
+  # When managing the default stack, also stop any stray manual processes owned by the current user
   if [ "${BASE_DIR}" = "${DEFAULT_BASE_DIR}" ]; then
     pkill -TERM -u "${CURRENT_UID}" -x firewall-api 2>/dev/null || true
     pkill -TERM -u "${CURRENT_UID}" -x firewall-agent 2>/dev/null || true
@@ -318,7 +318,7 @@ wait_healthy() {
     fi
     sleep 0.2
   done
-  echo "[dev-stack] ОШИБКА: веб-панель на https://localhost:${LISTEN_PORT} не ответила за 10с." >&2
+  echo "[dev-stack] ERROR: Web UI on https://localhost:${LISTEN_PORT} did not respond within 10s." >&2
   if systemd_available; then
     journalctl --user -u rust-firewall-agent.service -u rust-firewall-api.service -n 30 --no-pager >&2 || true
   else
@@ -364,31 +364,31 @@ print_summary() {
   local lan_ip
   while IFS= read -r lan_ip; do
     [ -z "${lan_ip}" ] && continue
-    echo "  URL по сети:  https://${lan_ip}:${LISTEN_PORT}  (напрямую без SSH-туннеля)"
+    echo "  LAN URL:      https://${lan_ip}:${LISTEN_PORT}  (direct LAN access without SSH tunnel)"
   done < <(detect_lan_ips)
-  echo "  URL локально: https://localhost:${LISTEN_PORT}  (на сервере или через SSH/IDE проброс порта)"
-  echo "  Слушает:      ${LISTEN_ADDR}"
-  echo "  Хранилище:    ${BASE_DIR}"
+  echo "  Local URL:    https://localhost:${LISTEN_PORT}  (local host or via SSH/IDE port forwarding)"
+  echo "  Listening:    ${LISTEN_ADDR}"
+  echo "  State dir:    ${BASE_DIR}"
   if systemd_available; then
     local en
     en="$(systemctl --user is-enabled rust-firewall-dev.target 2>/dev/null || echo 'disabled')"
-    echo "  Менеджер:     systemd --user (автозапуск: ${en})"
-    echo "  Сервисы:      agent=$(systemctl --user is-active rust-firewall-agent.service 2>/dev/null || true), telemetry=$(systemctl --user is-active rust-firewall-telemetry.service 2>/dev/null || true), api=$(systemctl --user is-active rust-firewall-api.service 2>/dev/null || true)"
+    echo "  Manager:      systemd --user (autostart: ${en})"
+    echo "  Services:     agent=$(systemctl --user is-active rust-firewall-agent.service 2>/dev/null || true), telemetry=$(systemctl --user is-active rust-firewall-telemetry.service 2>/dev/null || true), api=$(systemctl --user is-active rust-firewall-api.service 2>/dev/null || true)"
   else
-    echo "  Менеджер:     фоновые процессы (логи: ${BASE_DIR}/logs/)"
-    echo "  PID:          agent=$(cat "${BASE_DIR}/run/agent.pid" 2>/dev/null || echo '-'), telemetry=$(cat "${BASE_DIR}/run/telemetry.pid" 2>/dev/null || echo '-'), api=$(cat "${BASE_DIR}/run/api.pid" 2>/dev/null || echo '-')"
+    echo "  Manager:      background processes (logs: ${BASE_DIR}/logs/)"
+    echo "  PIDs:         agent=$(cat "${BASE_DIR}/run/agent.pid" 2>/dev/null || echo '-'), telemetry=$(cat "${BASE_DIR}/run/telemetry.pid" 2>/dev/null || echo '-'), api=$(cat "${BASE_DIR}/run/api.pid" 2>/dev/null || echo '-')"
   fi
   if probe_https_ready; then
-    echo "  HTTPS статус: OK (200 /index.html)"
+    echo "  HTTPS status: OK (200 /index.html)"
   else
-    echo "  HTTPS статус: НЕДОСТУПЕН"
+    echo "  HTTPS status: UNREACHABLE"
   fi
   if [ -f "${BASE_DIR}/api-state/auth_store.json" ]; then
-    echo "  OOBE аккаунт: настроен (сохранён в ${BASE_DIR}/api-state/auth_store.json)"
+    echo "  OOBE account: configured (stored in ${BASE_DIR}/api-state/auth_store.json)"
   elif [ -f "${BASE_DIR}/run/bootstrap.token" ]; then
-    echo "  OOBE токен:   $(cat "${BASE_DIR}/run/bootstrap.token")"
+    echo "  OOBE token:   $(cat "${BASE_DIR}/run/bootstrap.token")"
   else
-    echo "  OOBE аккаунт: ожидание инициализации"
+    echo "  OOBE account: awaiting initialization"
   fi
 }
 
@@ -424,7 +424,7 @@ cmd_down() {
       rust-firewall-agent.service >/dev/null 2>&1 || true
   fi
   stop_pid_daemons
-  echo "[dev-stack] Локальный стек Rust NGFW остановлен."
+  echo "[dev-stack] Local Rust NGFW stack stopped."
 }
 
 cmd_status() {
@@ -442,7 +442,7 @@ cmd_logs() {
     if [ "${FOLLOW_LOGS}" = "1" ]; then
       exec tail -f "${BASE_DIR}/logs/agent.log" "${BASE_DIR}/logs/telemetry.log" "${BASE_DIR}/logs/api.log"
     else
-      tail -n 40 "${BASE_DIR}/logs/agent.log" "${BASE_DIR}/logs/telemetry.log" "${BASE_DIR}/logs/api.log" 2>/dev/null || echo "Логи пока пусты."
+      tail -n 40 "${BASE_DIR}/logs/agent.log" "${BASE_DIR}/logs/telemetry.log" "${BASE_DIR}/logs/api.log" 2>/dev/null || echo "Logs are currently empty."
     fi
   fi
 }
@@ -460,7 +460,7 @@ cmd_autostart_disable() {
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
   fi
-  echo "[dev-stack] Автозапуск systemd --user отключён и юниты удалены."
+  echo "[dev-stack] systemd --user autostart disabled and units removed."
 }
 
 case "${CMD}" in
@@ -490,16 +490,16 @@ case "${CMD}" in
     ;;
   help|-h|--help)
     cat <<EOF
-Использование: $0 <команда> [--build] [-f|--follow]
+Usage: $0 <command> [--build] [-f|--follow]
 
-Команды:
-  up | start          Запустить стек (и включить автозапуск systemd --user)
-  down | stop         Остановить все демоны стека
-  restart             Перезапустить стек (добавьте --build для пересборки)
-  rebuild             Пересобрать Web UI + бинарники и перезапустить стек
-  status              Показать статус сервисов, HTTPS и OOBE
-  logs                Показать логи (-f / --follow для потокового вывода)
-  autostart-disable   Отключить автозапуск systemd --user и удалить юниты
+Commands:
+  up | start          Start the stack (and enable systemd --user autostart)
+  down | stop         Stop all stack daemons
+  restart             Restart the stack (pass --build to rebuild)
+  rebuild             Rebuild Web UI + Rust binaries and restart the stack
+  status              Show service status, HTTPS health, and OOBE info
+  logs                Show daemon logs (-f / --follow to stream)
+  autostart-disable   Disable systemd --user autostart and remove units
 EOF
     ;;
 esac

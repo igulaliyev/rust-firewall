@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 authors = ["Gulaliyev Ilkin Ilyar oglu <igulaliyev@outlook.com>"]
 license = "MIT OR Apache-2.0"
-description = "Минимальная аудируемая обёртка SYS_bpf (OwnedFd) и mmap RingBuf для Linux 6.12 (вне crates/*)"
+description = "Minimal auditable SYS_bpf (OwnedFd) and mmap RingBuf wrapper for Linux 6.12 (excluded from crates/*)"
 
 [dependencies]
 libc = "0.2"
