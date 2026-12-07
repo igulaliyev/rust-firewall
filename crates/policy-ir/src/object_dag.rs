@@ -6,8 +6,9 @@ use std::net::IpAddr;
 use std::sync::OnceLock;
 
 use firewall_config::{
-    AddressFamily, AddressObjectConfig, ClusterSharedConfig, IdentityObjectConfig, L4Proto,
-    ObjectGroupConfig, ObjectKind, PortRange, ScheduleObjectConfig, ServiceObjectConfig,
+    AddressFamily, AddressObjectConfig, ClusterSharedConfig, DomainObjectConfig,
+    IdentityObjectConfig, L4Proto, ObjectGroupConfig, ObjectKind, PortRange, ScheduleObjectConfig,
+    ServiceObjectConfig, UrlObjectConfig, parse_hhmm_minutes,
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
@@ -230,6 +231,10 @@ pub struct CompiledObjects {
     pub address_sets: BTreeMap<String, CompiledAddressSet>,
     pub services: BTreeMap<String, CompiledService>,
     #[serde(default)]
+    pub domain_sets: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub url_sets: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub identity_sets: BTreeMap<String, BTreeSet<String>>,
     pub schedules: BTreeMap<String, ScheduleObjectConfig>,
     pub in_use_refs: BTreeMap<String, Vec<String>>,
@@ -381,13 +386,31 @@ pub fn compile_object_dag(
         svc_raw.insert(s.id.as_str(), s);
     }
 
+    let mut domain_raw: BTreeMap<&str, &DomainObjectConfig> = BTreeMap::new();
+    let mut url_raw: BTreeMap<&str, &UrlObjectConfig> = BTreeMap::new();
     for d in &shared.objects.domains {
         let p = format!("objects.domains.{}", d.id);
         register_global_object_id(&mut out.kind_by_id, &d.id, ObjectKind::Domain, &p, errors);
+        let normalized: Vec<String> = d
+            .domains
+            .iter()
+            .map(|x| x.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|x| !x.is_empty())
+            .collect();
+        out.domain_sets.insert(d.id.clone(), normalized);
+        domain_raw.insert(d.id.as_str(), d);
     }
     for u in &shared.objects.urls {
         let p = format!("objects.urls.{}", u.id);
         register_global_object_id(&mut out.kind_by_id, &u.id, ObjectKind::Url, &p, errors);
+        let normalized: Vec<String> = u
+            .patterns
+            .iter()
+            .map(|x| x.trim().to_owned())
+            .filter(|x| !x.is_empty())
+            .collect();
+        out.url_sets.insert(u.id.clone(), normalized);
+        url_raw.insert(u.id.as_str(), u);
     }
     for i in &shared.objects.identities {
         let p = format!("objects.identities.{}", i.id);
@@ -416,6 +439,47 @@ pub fn compile_object_dag(
             &p,
             errors,
         );
+        if !(-720..=840).contains(&sch.utc_offset_minutes) {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                format!("{p}.utc_offset_minutes"),
+                format!(
+                    "смещение часового пояса ({}) обязано быть в диапазоне -720..=840 минут",
+                    sch.utc_offset_minutes
+                ),
+            ));
+        }
+        match (sch.start_time.as_deref(), sch.end_time.as_deref()) {
+            (Some(s), Some(e)) => {
+                let s_min = parse_hhmm_minutes(s, false);
+                let e_min = parse_hhmm_minutes(e, true);
+                match (s_min, e_min) {
+                    (Some(sm), Some(em)) if sm != em => {}
+                    (Some(_), Some(_)) => {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrInvalidRuleSpec,
+                            format!("{p}.start_time"),
+                            "start_time и end_time расписания не могут совпадать",
+                        ));
+                    }
+                    _ => {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrInvalidRuleSpec,
+                            format!("{p}.start_time"),
+                            "некорректный формат времени расписания (ожидается HH:MM)",
+                        ));
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrInvalidRuleSpec,
+                    format!("{p}.start_time"),
+                    "start_time и end_time расписания должны задаваться парой",
+                ));
+            }
+        }
         out.schedules.insert(sch.id.clone(), sch.clone());
     }
 
@@ -510,10 +574,90 @@ pub fn compile_object_dag(
             && let Some(expanded) = expand_service_group(g, &svc_raw, &group_raw, errors)
         {
             out.services.insert(g.id.clone(), expanded);
+        } else if g.kind == ObjectKind::Domain {
+            let expanded = expand_domain_group(g, &domain_raw, &group_raw);
+            out.domain_sets.insert(g.id.clone(), expanded);
+        } else if g.kind == ObjectKind::Url {
+            let expanded = expand_url_group(g, &url_raw, &group_raw);
+            out.url_sets.insert(g.id.clone(), expanded);
         }
     }
 
     out
+}
+
+fn expand_domain_group(
+    group: &ObjectGroupConfig,
+    domain_raw: &BTreeMap<&str, &DomainObjectConfig>,
+    group_raw: &BTreeMap<&str, &ObjectGroupConfig>,
+) -> Vec<String> {
+    let mut acc = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    collect_domain_group_members(group, domain_raw, group_raw, &mut visited, &mut acc);
+    acc.into_iter().collect()
+}
+
+fn collect_domain_group_members(
+    group: &ObjectGroupConfig,
+    domain_raw: &BTreeMap<&str, &DomainObjectConfig>,
+    group_raw: &BTreeMap<&str, &ObjectGroupConfig>,
+    visited: &mut BTreeSet<String>,
+    acc: &mut BTreeSet<String>,
+) {
+    if !visited.insert(group.id.clone()) {
+        return;
+    }
+    for m in &group.members {
+        if let Some(dom) = domain_raw.get(m.as_str()) {
+            for d in &dom.domains {
+                let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() {
+                    acc.insert(norm);
+                }
+            }
+        } else if let Some(sub) = group_raw.get(m.as_str())
+            && sub.kind == ObjectKind::Domain
+        {
+            collect_domain_group_members(sub, domain_raw, group_raw, visited, acc);
+        }
+    }
+}
+
+fn expand_url_group(
+    group: &ObjectGroupConfig,
+    url_raw: &BTreeMap<&str, &UrlObjectConfig>,
+    group_raw: &BTreeMap<&str, &ObjectGroupConfig>,
+) -> Vec<String> {
+    let mut acc = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    collect_url_group_members(group, url_raw, group_raw, &mut visited, &mut acc);
+    acc.into_iter().collect()
+}
+
+fn collect_url_group_members(
+    group: &ObjectGroupConfig,
+    url_raw: &BTreeMap<&str, &UrlObjectConfig>,
+    group_raw: &BTreeMap<&str, &ObjectGroupConfig>,
+    visited: &mut BTreeSet<String>,
+    acc: &mut BTreeSet<String>,
+) {
+    if !visited.insert(group.id.clone()) {
+        return;
+    }
+    for m in &group.members {
+        if let Some(url) = url_raw.get(m.as_str()) {
+            for pat in &url.patterns {
+                let norm = pat.trim();
+                if !norm.is_empty() {
+                    acc.insert(norm.to_owned());
+                }
+            }
+        } else if let Some(sub) = group_raw.get(m.as_str())
+            && sub.kind == ObjectKind::Url
+        {
+            collect_url_group_members(sub, url_raw, group_raw, visited, acc);
+        }
+    }
 }
 
 fn validate_group_dag(

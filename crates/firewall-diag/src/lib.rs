@@ -18,7 +18,10 @@ pub use pcapng_ring::{
     HeadersOnlyPcapRing, MAX_FULL_PAYLOAD_PCAP_BYTES, MAX_FULL_PAYLOAD_TTL_SECS, MAX_PCAP_PACKETS,
     MAX_PCAP_RING_BYTES, MAX_PCAP_TTL_SECS, PcapCaptureMode,
 };
-pub use probe::{ProbeResult, icmp_ping_unprivileged, icmp_ping_unprivileged_async, tcping_pinned};
+pub use probe::{
+    ProbeResult, TracerouteHopDto, TracerouteReportDto, icmp_ping_unprivileged,
+    icmp_ping_unprivileged_async, tcping_pinned, traceroute_mtr_pinned, traceroute_mtr_pinned_ip,
+};
 pub use redactor::{
     redact_diagnostic_value, redact_text_secrets, sanitize_ansi_and_control, sanitize_report_text,
 };

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::IpAddr;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -521,6 +522,57 @@ impl Bird2ControlClient {
     pub fn show_protocols_all(&self) -> Result<Bird2Reply, ServiceError> {
         self.execute_command("show protocols all")
     }
+
+    /// Безопасный строго типизированный read-only Looking Glass (`bird.ctl`).
+    pub fn query_looking_glass(
+        &self,
+        q: &BirdLookingGlassQuery,
+    ) -> Result<Bird2Reply, ServiceError> {
+        let cmd = q.to_safe_bird_command()?;
+        self.execute_command(&cmd)
+    }
+}
+
+/// Строго типизированные безопасные read-only запросы BIRD 2 Looking Glass (запрещён произвольный CLI-ввод).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "query", rename_all = "snake_case")]
+pub enum BirdLookingGlassQuery {
+    Status,
+    ProtocolsAll,
+    RoutesSummary,
+    RouteForIp {
+        target: IpAddr,
+        #[serde(default)]
+        table: Option<String>,
+    },
+    BfdSessions,
+}
+
+impl BirdLookingGlassQuery {
+    /// Транслирует типизированный запрос в безопасную команду `bird.ctl` без риска командной инъекции.
+    pub fn to_safe_bird_command(&self) -> Result<String, ServiceError> {
+        match self {
+            Self::Status => Ok("show status".to_owned()),
+            Self::ProtocolsAll => Ok("show protocols all".to_owned()),
+            Self::RoutesSummary => Ok("show route count".to_owned()),
+            Self::RouteForIp { target, table } => {
+                if let Some(tbl) = table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if tbl.len() > 32
+                        || !tbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return Err(ServiceError::InvalidConfig(
+                            "имя таблицы BIRD 2 может содержать только [A-Za-z0-9_] (<= 32 симв.)"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(format!("show route table {tbl} for {target} all"))
+                } else {
+                    Ok(format!("show route for {target} all"))
+                }
+            }
+            Self::BfdSessions => Ok("show bfd sessions".to_owned()),
+        }
+    }
 }
 
 /// `Policy Guard` для приёмника `P2 BGP FlowSpec RX` (`ROUTE-03`):
@@ -591,4 +643,64 @@ fn read_bird_response(reader: &mut BufReader<UnixStream>) -> Result<Bird2Reply, 
     Err(ServiceError::Protocol(
         "превышен лимит строк ответа bird.ctl".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod looking_glass_tests {
+    use super::*;
+
+    #[test]
+    fn bird_looking_glass_serializes_safe_commands_and_rejects_injection() {
+        assert_eq!(
+            BirdLookingGlassQuery::Status
+                .to_safe_bird_command()
+                .ok()
+                .as_deref(),
+            Some("show status")
+        );
+        assert_eq!(
+            BirdLookingGlassQuery::ProtocolsAll
+                .to_safe_bird_command()
+                .ok()
+                .as_deref(),
+            Some("show protocols all")
+        );
+        assert_eq!(
+            BirdLookingGlassQuery::RoutesSummary
+                .to_safe_bird_command()
+                .ok()
+                .as_deref(),
+            Some("show route count")
+        );
+        assert_eq!(
+            BirdLookingGlassQuery::BfdSessions
+                .to_safe_bird_command()
+                .ok()
+                .as_deref(),
+            Some("show bfd sessions")
+        );
+        assert_eq!(
+            BirdLookingGlassQuery::RouteForIp {
+                target: "198.51.100.1"
+                    .parse()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                table: Some("master4".to_owned()),
+            }
+            .to_safe_bird_command()
+            .ok()
+            .as_deref(),
+            Some("show route table master4 for 198.51.100.1 all")
+        );
+        // Reject command injection in table name
+        assert!(
+            BirdLookingGlassQuery::RouteForIp {
+                target: "198.51.100.1"
+                    .parse()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                table: Some("master4; configure".to_owned()),
+            }
+            .to_safe_bird_command()
+            .is_err()
+        );
+    }
 }

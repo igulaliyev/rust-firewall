@@ -45,6 +45,7 @@ firewall-privileged = { version = "0.1.0", path = "crates/firewall-privileged" }
 firewall-services = { version = "0.1.0", path = "crates/firewall-services" }
 firewall-l7-guard = { version = "0.1.0", path = "crates/firewall-l7-guard" }
 firewall-ti-ingestor = { version = "0.1.0", path = "crates/firewall-ti-ingestor" }
+firewall-dns-proxy = { version = "0.1.0", path = "crates/firewall-dns-proxy" }
 firewall-ha = { version = "0.1.0", path = "crates/firewall-ha" }
 firewall-agent = { version = "0.1.0", path = "crates/firewall-agent" }
 firewall-telemetry = { version = "0.1.0", path = "crates/firewall-telemetry" }

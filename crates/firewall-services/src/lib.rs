@@ -19,7 +19,7 @@ pub mod wan_prober;
 pub mod wireguard_rosenpass;
 
 pub use bird2::{
-    Bird2ControlClient, Bird2Reply, filter_flowspec_rx_with_policy_guard,
+    Bird2ControlClient, Bird2Reply, BirdLookingGlassQuery, filter_flowspec_rx_with_policy_guard,
     filter_rtbh_with_policy_guard, render_bird2_config,
 };
 pub use chrony::render_chrony_nts_config;
@@ -31,7 +31,10 @@ pub use dhcp_snooper::{
     parse_dhcpv4_ack_frame, parse_dhcpv6_reply_frame,
 };
 pub use ipv6_ra::{build_icmpv6_ra_packet, render_radvd_config};
-pub use kea_ctrl::{DhcpLeaseRecord, KeaControlClient, build_kea4_hardening_limits};
+pub use kea_ctrl::{
+    DhcpLeaseRecord, KeaControlClient, build_kea_dhcp4_server_config,
+    build_kea_dhcp6_server_config, build_kea4_hardening_limits,
+};
 pub use mstpd::{MstpdCommand, MstpdControlClient, build_mstpd_commands};
 pub use strongswan_vici::{
     IpsecChildSaRuntimeStatus, IpsecSaRuntimeStatus, IpsecXfrmConnSpec, StrongSwanViciClient,

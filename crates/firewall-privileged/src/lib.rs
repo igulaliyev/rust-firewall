@@ -33,9 +33,9 @@ pub use sysctl::{
 };
 pub use trace_watchdog::{
     DiagTelemetryDto, FULL_PAYLOAD_PCAP_COPY_RANGE, MAX_FULL_PAYLOAD_PCAP_TTL_SECS,
-    MAX_NFTRACE_RING_EVENTS, MAX_TC_RTT_SAMPLES, MAX_TRACE_TTL_SECS, PrivilegedRuntimeStatusDto,
-    PwruDropRecordDto, PwruHandles, SharedDataplaneState, TcRttActiveConsumers, TraceWatchdog,
-    VpnRuntimeStatusDto,
+    MAX_KERNEL_SECURITY_EVENTS, MAX_NFTRACE_RING_EVENTS, MAX_TC_RTT_SAMPLES, MAX_TRACE_TTL_SECS,
+    PrivilegedRuntimeStatusDto, PwruDropRecordDto, PwruHandles, SharedDataplaneState,
+    Stage7PrivilegedData, TcRttActiveConsumers, TraceWatchdog, VpnRuntimeStatusDto,
 };
 
 #[cfg(test)]

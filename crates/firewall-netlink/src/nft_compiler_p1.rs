@@ -542,6 +542,7 @@ fn emit_mangle_prerouting(
         });
         exprs.push(NftExpr::CtSetMark { sreg: NFT_REG_1 });
         exprs.push(NftExpr::MetaSetMark { sreg: NFT_REG_1 });
+        exprs.push(NftExpr::Counter);
         exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
         rules.push(NftRuleSpec {
             chain: "mangle_prerouting".to_owned(),

@@ -13,6 +13,7 @@ import {
   setWorkspaceLiveUpdater,
 } from "../state.js";
 import type { FirewallConfig, InterfaceRatePointDto, InterfaceTelemetryDto, NavSectionId } from "../types.js";
+import { buildTopologySvgElement } from "../topology_svg.js";
 import { openInterfaceModal } from "./network_objects.js";
 
 export interface DashboardActions {
@@ -924,4 +925,36 @@ export function renderDashboardView(root: HTMLElement, actions: DashboardActions
   );
 
   root.appendChild(el("div", { className: "grid-2" }, alertsCard, postureCard));
+
+  // Stage 8: Interactive Pure-SVG Network & Zone Topology Map
+  root.appendChild(
+    el(
+      "section",
+      { className: "card" },
+      el(
+        "div",
+        { className: "card-head" },
+        el(
+          "div",
+          null,
+          el("div", { className: "card-title" }, svgIcon("network"), "Interactive Network & Zone Topology"),
+          el(
+            "div",
+            { className: "card-sub" },
+            "Live overview of WAN uplinks, security zones, NGFW core dataplane, VRFs, L2 bridges, and VPN tunnels",
+          ),
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-xs btn-secondary",
+            onClick: () => actions.navigate("network", "topology"),
+          },
+          "Full Topology Map",
+        ),
+      ),
+      buildTopologySvgElement(activeCfg ?? appState.workingConfig, rt, actions.navigate, true),
+    ),
+  );
 }

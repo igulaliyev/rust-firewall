@@ -1,20 +1,24 @@
 //! Транзакционный клиент `NFNL_SUBSYS_NFTABLES`: Shadow Dry-Run и Atomic Replace таблиц `inet`/`arp`.
 
+use std::collections::BTreeMap;
+
 use policy_ir::CtRuleLabel;
+use serde::{Deserialize, Serialize};
 
 use crate::error::NetlinkError;
 use crate::nft_compiler::CompiledNftTable;
 use crate::nft_expr::serialize_expressions;
 use crate::nl_wire::{
-    NetlinkProto, NetlinkSocket, NlBuf, ack_flags, batch_req_flags, push_batch_begin,
+    NetlinkProto, NetlinkSocket, NlBuf, ack_flags, batch_req_flags, iter_nlas, push_batch_begin,
     push_batch_end, push_batch_end_ack,
 };
 use crate::uapi::{
     NFNETLINK_V0, NFNL_SUBSYS_NFTABLES, NFPROTO_BRIDGE, NFPROTO_INET, NFT_FLOWTABLE_HW_OFFLOAD,
-    NFT_MSG_DELTABLE, NFT_MSG_DESTROYTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWFLOWTABLE,
-    NFT_MSG_NEWRULE, NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE, NFT_TABLE_F_DORMANT,
-    NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME, NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE, NFTA_CHAIN_TYPE,
-    NFTA_DATA_VALUE, NFTA_DEVICE_NAME, NFTA_FLOWTABLE_FLAGS, NFTA_FLOWTABLE_HOOK,
+    NFT_MSG_DELTABLE, NFT_MSG_DESTROYTABLE, NFT_MSG_GETRULE, NFT_MSG_NEWCHAIN,
+    NFT_MSG_NEWFLOWTABLE, NFT_MSG_NEWRULE, NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE,
+    NFT_TABLE_F_DORMANT, NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME, NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE,
+    NFTA_CHAIN_TYPE, NFTA_COUNTER_BYTES, NFTA_COUNTER_PACKETS, NFTA_DATA_VALUE, NFTA_DEVICE_NAME,
+    NFTA_EXPR_DATA, NFTA_EXPR_NAME, NFTA_FLOWTABLE_FLAGS, NFTA_FLOWTABLE_HOOK,
     NFTA_FLOWTABLE_HOOK_DEVS, NFTA_FLOWTABLE_HOOK_NUM, NFTA_FLOWTABLE_HOOK_PRIORITY,
     NFTA_FLOWTABLE_NAME, NFTA_FLOWTABLE_TABLE, NFTA_HOOK_HOOKNUM, NFTA_HOOK_PRIORITY,
     NFTA_LIST_ELEM, NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS, NFTA_RULE_TABLE, NFTA_RULE_USERDATA,
@@ -22,8 +26,17 @@ use crate::uapi::{
     NFTA_SET_ELEM_KEY, NFTA_SET_ELEM_LIST_ELEMENTS, NFTA_SET_ELEM_LIST_SET,
     NFTA_SET_ELEM_LIST_TABLE, NFTA_SET_FLAGS, NFTA_SET_ID, NFTA_SET_KEY_LEN, NFTA_SET_KEY_TYPE,
     NFTA_SET_NAME, NFTA_SET_TABLE, NFTA_TABLE_FLAGS, NFTA_TABLE_NAME, NLM_F_APPEND, NLM_F_CREATE,
-    NLM_F_EXCL, nfnl_msg_type,
+    NLM_F_DUMP, NLM_F_EXCL, NLM_F_REQUEST, nfnl_msg_type,
 };
+
+/// Счётчик срабатываний правила из `NFT_MSG_GETRULE` (`NFTA_RULE_USERDATA` + `counter`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleHitCounterDto {
+    pub rule_id: String,
+    pub kind: String,
+    pub packets: u64,
+    pub bytes: u64,
+}
 
 /// Чисто Rust клиент управления `nf_tables` напрямую через `AF_NETLINK` (`NETLINK_NETFILTER`).
 pub struct NftNetlinkClient {
@@ -538,6 +551,211 @@ impl NftNetlinkClient {
         push_batch_end(&mut buf, s_end);
         (buf.into_vec(), seqs)
     }
+
+    /// Читает счётчики срабатываний правил из ядра Linux (`NFT_MSG_GETRULE` dump)
+    /// и агрегирует их по `(kind, rule_id)` на основе `NFTA_RULE_USERDATA`.
+    pub fn dump_rule_counters(
+        &mut self,
+        table_name: &str,
+        family: u8,
+    ) -> Result<Vec<RuleHitCounterDto>, NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(
+            nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_GETRULE),
+            NLM_F_REQUEST | NLM_F_DUMP,
+            seq,
+        );
+        buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
+        buf.attr_str(NFTA_RULE_TABLE, table_name);
+        buf.end_nlmsg(m);
+
+        let replies = self.sock.dump(buf.as_slice(), seq)?;
+        let mut aggregated: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+        for (_nlmsg_type, payload) in replies {
+            if let Some(hit) = parse_nft_rule_counter_msg(&payload, table_name) {
+                let entry = aggregated
+                    .entry((hit.kind, hit.rule_id))
+                    .or_insert((0u64, 0u64));
+                entry.0 = entry.0.saturating_add(hit.packets);
+                entry.1 = entry.1.saturating_add(hit.bytes);
+            }
+        }
+        Ok(aggregated
+            .into_iter()
+            .map(|((kind, rule_id), (packets, bytes))| RuleHitCounterDto {
+                rule_id,
+                kind,
+                packets,
+                bytes,
+            })
+            .collect())
+    }
+}
+
+/// Извлекает комментарий правила из TLV `NFTA_RULE_USERDATA` (`NFTNL_UDATA_RULE_COMMENT = 0`).
+fn extract_rule_comment_userdata(udata: &[u8]) -> Option<String> {
+    let mut off = 0usize;
+    while off + 2 <= udata.len() {
+        let tlv_type = udata[off];
+        let tlv_len = usize::from(udata[off + 1]);
+        off += 2;
+        if off + tlv_len > udata.len() {
+            break;
+        }
+        if tlv_type == 0 {
+            let raw = &udata[off..off + tlv_len];
+            let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+            if let Ok(s) = std::str::from_utf8(trimmed)
+                && !s.is_empty()
+            {
+                return Some(s.to_owned());
+            }
+        }
+        off += tlv_len;
+    }
+    None
+}
+
+/// Классифицирует комментарий скомпилированного правила `nft_compiler` в `(kind, rule_id)`.
+fn classify_rule_comment(comment: &str) -> Option<(String, String)> {
+    if let Some(rest) = comment.strip_prefix("rule:") {
+        if let Some(id) = rest.strip_suffix(":ratelimit-drop") {
+            return (!id.is_empty()).then(|| ("acl_ratelimit_drop".to_owned(), id.to_owned()));
+        }
+        return (!rest.is_empty()).then(|| ("acl".to_owned(), rest.to_owned()));
+    }
+    if let Some(id) = comment
+        .strip_prefix("1to1-dnat-")
+        .or_else(|| comment.strip_prefix("1to1-snat-"))
+    {
+        return (!id.is_empty()).then(|| ("one_to_one_nat".to_owned(), id.to_owned()));
+    }
+    if let Some(rest) = comment.strip_prefix("dnat-")
+        && let Some((id, _)) = rest.rsplit_once('-')
+    {
+        return (!id.is_empty()).then(|| ("dnat".to_owned(), id.to_owned()));
+    }
+    if let Some(rest) = comment.strip_prefix("snat-")
+        && let Some((id, _)) = rest.rsplit_once('-')
+    {
+        return (!id.is_empty()).then(|| ("snat".to_owned(), id.to_owned()));
+    }
+    if let Some(rest) = comment.strip_prefix("p1-pbr-")
+        && !rest.starts_with("skip-")
+        && let Some((id, _)) = rest.rsplit_once('-')
+    {
+        return (!id.is_empty()).then(|| ("pbr".to_owned(), id.to_owned()));
+    }
+    None
+}
+
+/// Разбирает ответное сообщение `NFT_MSG_NEWRULE` от `NFT_MSG_GETRULE` dump и извлекает
+/// идентификатор правила из `NFTA_RULE_USERDATA` вместе со счётчиком `counter` (`packets`, `bytes`).
+#[must_use]
+pub fn parse_nft_rule_counter_msg(
+    payload: &[u8],
+    expected_table: &str,
+) -> Option<RuleHitCounterDto> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let nlas = iter_nlas(&payload[4..]).ok()?;
+    let mut table_matches = expected_table.is_empty();
+    let mut comment: Option<String> = None;
+    let mut packets: Option<u64> = None;
+    let mut bytes: Option<u64> = None;
+
+    for attr in nlas {
+        match attr.attr_type {
+            NFTA_RULE_TABLE => {
+                let raw = attr.payload.split(|&b| b == 0).next().unwrap_or(&[]);
+                if let Ok(tbl) = std::str::from_utf8(raw) {
+                    table_matches = tbl == expected_table;
+                }
+            }
+            NFTA_RULE_USERDATA => {
+                comment = extract_rule_comment_userdata(attr.payload);
+            }
+            NFTA_RULE_EXPRESSIONS => {
+                if let Ok(expr_list) = iter_nlas(attr.payload) {
+                    for elem in expr_list {
+                        if elem.attr_type != NFTA_LIST_ELEM {
+                            continue;
+                        }
+                        let Ok(expr_nlas) = iter_nlas(elem.payload) else {
+                            continue;
+                        };
+                        let mut is_counter = false;
+                        let mut expr_data: Option<&[u8]> = None;
+                        for ea in expr_nlas {
+                            match ea.attr_type {
+                                NFTA_EXPR_NAME => {
+                                    let name_bytes =
+                                        ea.payload.split(|&b| b == 0).next().unwrap_or(&[]);
+                                    if name_bytes == b"counter" {
+                                        is_counter = true;
+                                    }
+                                }
+                                NFTA_EXPR_DATA => {
+                                    expr_data = Some(ea.payload);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if is_counter
+                            && let Some(data) = expr_data
+                            && let Ok(c_nlas) = iter_nlas(data)
+                        {
+                            let mut pkts = 0u64;
+                            let mut bts = 0u64;
+                            for ca in c_nlas {
+                                if ca.attr_type == NFTA_COUNTER_PACKETS && ca.payload.len() == 8 {
+                                    pkts = u64::from_be_bytes([
+                                        ca.payload[0],
+                                        ca.payload[1],
+                                        ca.payload[2],
+                                        ca.payload[3],
+                                        ca.payload[4],
+                                        ca.payload[5],
+                                        ca.payload[6],
+                                        ca.payload[7],
+                                    ]);
+                                } else if ca.attr_type == NFTA_COUNTER_BYTES
+                                    && ca.payload.len() == 8
+                                {
+                                    bts = u64::from_be_bytes([
+                                        ca.payload[0],
+                                        ca.payload[1],
+                                        ca.payload[2],
+                                        ca.payload[3],
+                                        ca.payload[4],
+                                        ca.payload[5],
+                                        ca.payload[6],
+                                        ca.payload[7],
+                                    ]);
+                                }
+                            }
+                            packets = Some(packets.unwrap_or(0).saturating_add(pkts));
+                            bytes = Some(bytes.unwrap_or(0).saturating_add(bts));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !table_matches {
+        return None;
+    }
+    let (kind, rule_id) = classify_rule_comment(comment.as_deref()?)?;
+    Some(RuleHitCounterDto {
+        rule_id,
+        kind,
+        packets: packets?,
+        bytes: bytes?,
+    })
 }
 
 /// Разбивает элементы набора на чанки `NEWSETELEM` так, чтобы никогда не разрезать
@@ -590,5 +808,58 @@ mod tests {
         assert!(chunks[0].last().is_some_and(|e| e.is_interval_end));
         assert!(chunks[1].first().is_some_and(|e| !e.is_interval_end));
         assert_eq!(chunks[0].len() + chunks[1].len(), elems.len());
+    }
+
+    #[test]
+    fn parses_nft_getrule_counter_and_userdata_comment() {
+        let mut buf = NlBuf::new();
+        buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+        buf.attr_str(NFTA_RULE_TABLE, "firewall");
+        buf.attr_str(NFTA_RULE_CHAIN, "filter_forward");
+        buf.nested(NFTA_RULE_EXPRESSIONS, |ex| {
+            ex.nested(NFTA_LIST_ELEM, |elem| {
+                elem.attr_str(NFTA_EXPR_NAME, "counter");
+                elem.nested(NFTA_EXPR_DATA, |d| {
+                    d.attr_be64(NFTA_COUNTER_PACKETS, 42);
+                    d.attr_be64(NFTA_COUNTER_BYTES, 8192);
+                });
+            });
+        });
+        let comment = b"rule:allow-lan-https";
+        let mut udata = Vec::new();
+        udata.push(0u8);
+        udata.push(u8::try_from(comment.len() + 1).unwrap_or(1));
+        udata.extend_from_slice(comment);
+        udata.push(0u8);
+        buf.attr(NFTA_RULE_USERDATA, &udata);
+
+        let parsed = parse_nft_rule_counter_msg(buf.as_slice(), "firewall")
+            .unwrap_or_else(|| panic!("expected parsed counter"));
+        assert_eq!(parsed.kind, "acl");
+        assert_eq!(parsed.rule_id, "allow-lan-https");
+        assert_eq!(parsed.packets, 42);
+        assert_eq!(parsed.bytes, 8192);
+        assert!(parse_nft_rule_counter_msg(buf.as_slice(), "other_table").is_none());
+
+        assert_eq!(
+            classify_rule_comment("rule:r1:ratelimit-drop"),
+            Some(("acl_ratelimit_drop".to_owned(), "r1".to_owned()))
+        );
+        assert_eq!(
+            classify_rule_comment("dnat-web-pub-wan0"),
+            Some(("dnat".to_owned(), "web-pub".to_owned()))
+        );
+        assert_eq!(
+            classify_rule_comment("snat-lan-masq-wan0"),
+            Some(("snat".to_owned(), "lan-masq".to_owned()))
+        );
+        assert_eq!(
+            classify_rule_comment("p1-pbr-isp2-lan0"),
+            Some(("pbr".to_owned(), "isp2".to_owned()))
+        );
+        assert_eq!(
+            classify_rule_comment("1to1-dnat-dmz1"),
+            Some(("one_to_one_nat".to_owned(), "dmz1".to_owned()))
+        );
     }
 }

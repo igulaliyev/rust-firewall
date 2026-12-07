@@ -89,6 +89,14 @@
   --canvas-bar-danger: #dc2626;
   --canvas-bar-purple: #7c3aed;
 
+  /* Topology SVG Palette */
+  --topo-bg: #f8fafc;
+  --topo-node-bg: #ffffff;
+  --topo-node-border: #cbd5e1;
+  --topo-edge: #94a3b8;
+  --topo-core-bg: #eff6ff;
+  --topo-core-border: #2563eb;
+
   /* Radii & Shadows */
   --radius-sm: 7px;
   --radius: 12px;
@@ -138,6 +146,14 @@
   --primary-hover: #2563eb;
   --primary-soft: rgba(59, 130, 246, 0.16);
   --primary-text: #93c5fd;
+
+  /* Topology SVG Palette (Dark) */
+  --topo-bg: #0b1322;
+  --topo-node-bg: #111c2e;
+  --topo-node-border: #2e4261;
+  --topo-edge: #475569;
+  --topo-core-bg: rgba(59, 130, 246, 0.16);
+  --topo-core-border: #3b82f6;
   --primary-border: rgba(59, 130, 246, 0.38);
 
   --success: #10b981;
@@ -1952,9 +1968,417 @@ p {
   text-align: left;
 }
 
-.cmd-item:hover {
+.cmd-item:hover,
+.cmd-item-active {
   border-color: var(--primary-border);
   background: var(--primary-soft);
+}
+
+/* ==================== STAGE 8: SLIDE-OVER DRAWERS ==================== */
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: var(--backdrop-bg);
+  backdrop-filter: blur(3px);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.drawer-panel {
+  width: min(680px, 100vw);
+  height: 100vh;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: drawerSlideIn 0.16s ease-out;
+}
+
+.drawer-wide {
+  width: min(840px, 100vw);
+}
+
+@keyframes drawerSlideIn {
+  from {
+    transform: translateX(28px);
+    opacity: 0.7;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.drawer-header {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  background: var(--bg-surface);
+}
+
+.drawer-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-canvas);
+}
+
+.drawer-tab {
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-soft);
+  padding: 6px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.drawer-tab:hover {
+  border-color: var(--primary-border);
+  color: var(--primary-text);
+}
+
+.drawer-tab-active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-text);
+}
+
+.drawer-body {
+  flex: 1;
+  padding: 18px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.drawer-footer {
+  padding: 13px 20px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  background: var(--bg-canvas);
+}
+
+/* ==================== STAGE 8: STRUCTURED EDITORS, SUB-PANELS & TABLES ==================== */
+
+.sub-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.structured-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.structured-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.structured-empty {
+  padding: 10px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+  background: var(--bg-canvas);
+}
+
+.structured-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+}
+
+.structured-row > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.structured-actions {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.interactive-table-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.table-search-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.table-search-input {
+  max-width: 320px;
+  padding: 6px 10px;
+  font-size: 0.82rem;
+}
+
+.table-search-count {
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+}
+
+.th-sortable {
+  cursor: pointer;
+  user-select: none;
+  position: relative;
+}
+
+.th-sortable:hover {
+  color: var(--text);
+}
+
+.th-sortable::after {
+  content: " ⇅";
+  opacity: 0.35;
+  font-size: 0.7rem;
+}
+
+.th-sortable[aria-sort="ascending"]::after {
+  content: " ▲";
+  opacity: 0.9;
+  color: var(--primary);
+}
+
+.th-sortable[aria-sort="descending"]::after {
+  content: " ▼";
+  opacity: 0.9;
+  color: var(--primary);
+}
+
+.th-sortable:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+/* ==================== STAGE 8: ZONE POLICY MATRIX ==================== */
+
+.zone-matrix-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.zone-matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.zone-matrix-table th,
+.zone-matrix-table td {
+  border: 1px solid var(--border-subtle);
+  padding: 6px 8px;
+  text-align: center;
+}
+
+.zone-matrix-table th {
+  background: var(--bg-table-head);
+  color: var(--text-soft);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.zm-cell {
+  width: 100%;
+  min-width: 78px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  cursor: pointer;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.zm-cell:hover {
+  border-color: var(--primary-border);
+}
+
+.zm-cell-allow {
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+.zm-cell-deny {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.zm-cell-mixed {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.zm-cell-empty {
+  color: var(--muted);
+}
+
+.zm-cell-selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+/* ==================== STAGE 8: PURE-SVG TOPOLOGY MAP ==================== */
+
+.topo-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--topo-bg);
+  padding: 8px;
+}
+
+.topo-svg {
+  display: block;
+  width: 100%;
+  min-width: 680px;
+  height: auto;
+}
+
+.topo-col-title {
+  fill: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-family: var(--font-sans);
+}
+
+.topo-edge-line {
+  stroke: var(--topo-edge);
+  stroke-width: 1.6;
+  fill: none;
+  opacity: 0.72;
+}
+
+.topo-edge-wan {
+  stroke: var(--warn);
+}
+
+.topo-edge-vpn {
+  stroke: var(--purple);
+  stroke-dasharray: 5 3;
+}
+
+.topo-node {
+  cursor: pointer;
+  outline: none;
+}
+
+.topo-node-rect {
+  fill: var(--topo-node-bg);
+  stroke: var(--topo-node-border);
+  stroke-width: 1.5;
+  rx: 8;
+  ry: 8;
+  transition: stroke 0.14s ease, fill 0.14s ease;
+}
+
+.topo-node:hover .topo-node-rect,
+.topo-node:focus-visible .topo-node-rect {
+  stroke: var(--primary);
+  stroke-width: 2.2;
+}
+
+.topo-node-core .topo-node-rect {
+  fill: var(--topo-core-bg);
+  stroke: var(--topo-core-border);
+  stroke-width: 2;
+}
+
+.topo-node-up {
+  fill: var(--success);
+}
+
+.topo-node-down {
+  fill: var(--danger);
+}
+
+.topo-node-warn {
+  fill: var(--warn);
+}
+
+.topo-text-title {
+  fill: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  font-family: var(--font-sans);
+}
+
+.topo-text-sub {
+  fill: var(--muted);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+}
+
+.topo-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.weekday-chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.weekday-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  font-size: 0.8rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.weekday-chip:hover {
+  border-color: var(--primary-border);
 }
 
 /* ==================== TOAST NOTIFICATIONS ==================== */
@@ -2168,7 +2592,17 @@ p {
     display: none;
   }
   .sidebar-footer {
-    display: none;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border);
+  }
+  .sidebar-footer .btn-block {
+    width: auto;
   }
   .form-grid-2 {
     grid-template-columns: 1fr;
@@ -2178,5 +2612,56 @@ p {
   }
   .console-footer {
     padding: 14px 16px 18px;
+  }
+}
+
+@media (max-width: 480px) {
+  .topbar {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+  .topbar-left,
+  .topbar-right,
+  .candidate-bar {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .workspace {
+    padding: 10px;
+  }
+  .card {
+    padding: 12px;
+  }
+  .kpi-grid,
+  .preset-row,
+  .compare-grid,
+  .diff-grid,
+  .slot-grid {
+    grid-template-columns: 1fr;
+  }
+  .page-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .page-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .drawer-panel,
+  .drawer-wide {
+    width: 100vw;
+  }
+  .modal-backdrop {
+    padding: 8px;
+  }
+  .table-search-input {
+    max-width: 100%;
+  }
+  .toast-stack {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    max-width: none;
   }
 }

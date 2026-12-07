@@ -32,8 +32,9 @@ use firewall_netlink::{
 };
 use firewall_privileged::{
     DiagTelemetryDto, IPC_IO_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNS, MAX_IPC_FRAME_BYTES,
-    PrivilegedRuntimeStatusDto, VpnRuntimeStatusDto, resolve_allowed_uids,
+    PrivilegedRuntimeStatusDto, Stage7PrivilegedData, VpnRuntimeStatusDto, resolve_allowed_uids,
 };
+use firewall_services::BirdLookingGlassQuery;
 use firewall_telemetry::sd_notify;
 use firewall_ti_ingestor::{
     HttpsFetchOutcome, HttpsFetchRequest, build_tls13_client_config, fetch_feed_https_anti_ssrf,
@@ -677,6 +678,45 @@ pub enum AgentRequest {
         #[serde(default)]
         tunnel_interface: Option<String>,
     },
+    /// Stage 7: Счётчики срабатываний правил `nftables` (`NFT_MSG_GETRULE`).
+    GetRuleCounters,
+    /// Stage 7: Живые таблицы соседей (`ARP` / `NDP` / `Bridge FDB`).
+    GetNeighbors,
+    /// Stage 7: Принудительное удаление аренды `Kea DHCPv4/v6`.
+    DeleteDhcpLease {
+        ip: IpAddr,
+    },
+    /// Stage 7: Таблицы маршрутов ядра и правила RPDB (`RTM_GETROUTE` + `RTM_GETRULE`).
+    GetKernelRouting {
+        #[serde(default)]
+        table_filter: Option<u32>,
+    },
+    /// Stage 7: Pure-Rust Traceroute / MTR по закреплённому IP (`anti-SSRF`).
+    RunTraceroute {
+        target_ip: IpAddr,
+        #[serde(default)]
+        target_label: String,
+        #[serde(default = "default_tr_max_hops")]
+        max_hops: u8,
+        #[serde(default = "default_tr_probes")]
+        probes_per_hop: u8,
+        #[serde(default = "default_tr_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Stage 7: Типизированный read-only BIRD 2 Looking Glass (`bird.ctl`).
+    QueryBirdLookingGlass {
+        query: BirdLookingGlassQuery,
+    },
+}
+
+const fn default_tr_max_hops() -> u8 {
+    16
+}
+const fn default_tr_probes() -> u8 {
+    2
+}
+const fn default_tr_timeout_ms() -> u64 {
+    400
 }
 
 const fn default_ct_limit_agent() -> usize {
@@ -769,6 +809,8 @@ pub enum AgentResponse {
         secrets: Option<Vec<SecretMetadataDto>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wg_material: Option<Box<WgGeneratedMaterialDto>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage7_data: Option<Box<Stage7PrivilegedData>>,
     },
     Error {
         message: String,
@@ -941,6 +983,7 @@ impl CachedAgentSnapshot {
             vpn_status: None,
             secrets: None,
             wg_material: None,
+            stage7_data: None,
         }
     }
 }
@@ -1172,6 +1215,40 @@ pub async fn run_agent_server<E: DataplaneExecutor + Send + 'static>(
             if tick_count % 10 == 0 {
                 poll_rosenpass_psk_rotations(&ticker_state, &ticker_watchers, &ticker_started_at)
                     .await;
+            }
+
+            // Каждые 30с проверяем переходы временных окон `ScheduleObjectConfig` и при необходимости
+            // перекомпилируем активную политику со сбросом conntrack для Immediate-правил.
+            if tick_count % 30 == 0 {
+                let should_check_schedules = ticker_cache.read().ok().is_some_and(|c| {
+                    c.snapshot.pending_commit_id.is_none()
+                        && c.snapshot
+                            .active_config
+                            .as_ref()
+                            .is_some_and(|cfg| !cfg.cluster_shared.objects.schedules.is_empty())
+                });
+                if should_check_schedules {
+                    let guard = Arc::clone(&ticker_state).lock_owned().await;
+                    let cache_bg = Arc::clone(&ticker_cache);
+                    let started_bg = Arc::clone(&ticker_started_at);
+                    started_bg.store(current_unix_sec().max(1), Ordering::Release);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut guard = guard;
+                        let AgentDaemonState {
+                            orchestrator,
+                            executor,
+                            ..
+                        } = &mut *guard;
+                        if orchestrator
+                            .reconcile_schedule_transitions(executor)
+                            .unwrap_or(false)
+                        {
+                            refresh_cached_snapshot(&cache_bg, &guard);
+                        }
+                        started_bg.store(0, Ordering::Release);
+                    })
+                    .await;
+                }
             }
 
             // Каждые 5с проверяем необходимость HTTPS-запроса Posture Feed и OpenID SSF Poll (сетевой I/O строго вне мьютекса!)
@@ -2964,6 +3041,126 @@ fn process_agent_request_sync<E: DataplaneExecutor + Send + 'static>(
                 Err(message) => AgentResponse::Error { message },
             }
         }
+        AgentRequest::GetRuleCounters => match executor.get_rule_counters() {
+            Ok(counters) => {
+                let mut resp = ok_status(
+                    orchestrator,
+                    &format!("dumped {} rule counters", counters.len()),
+                    None,
+                    None,
+                );
+                if let AgentResponse::Ok { stage7_data, .. } = &mut resp {
+                    *stage7_data = Some(Box::new(Stage7PrivilegedData::RuleCounters { counters }));
+                }
+                resp
+            }
+            Err(e) => AgentResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        AgentRequest::GetNeighbors => match executor.get_neighbors() {
+            Ok(neighbors) => {
+                let mut resp = ok_status(
+                    orchestrator,
+                    &format!("dumped {} neighbor/FDB entries", neighbors.len()),
+                    None,
+                    None,
+                );
+                if let AgentResponse::Ok { stage7_data, .. } = &mut resp {
+                    *stage7_data = Some(Box::new(Stage7PrivilegedData::Neighbors { neighbors }));
+                }
+                resp
+            }
+            Err(e) => AgentResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        AgentRequest::DeleteDhcpLease { ip } => match executor.delete_dhcp_lease(ip) {
+            Ok(()) => ok_status(
+                orchestrator,
+                &format!("deleted DHCP lease {ip}"),
+                None,
+                None,
+            ),
+            Err(e) => AgentResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        AgentRequest::GetKernelRouting { table_filter } => {
+            match executor.get_kernel_routing(table_filter) {
+                Ok((routes, rpdb_rules)) => {
+                    let mut resp = ok_status(
+                        orchestrator,
+                        &format!(
+                            "dumped {} routes and {} RPDB rules",
+                            routes.len(),
+                            rpdb_rules.len()
+                        ),
+                        None,
+                        None,
+                    );
+                    if let AgentResponse::Ok { stage7_data, .. } = &mut resp {
+                        *stage7_data = Some(Box::new(Stage7PrivilegedData::KernelRouting {
+                            routes,
+                            rpdb_rules,
+                        }));
+                    }
+                    resp
+                }
+                Err(e) => AgentResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        AgentRequest::RunTraceroute {
+            target_ip,
+            target_label,
+            max_hops,
+            probes_per_hop,
+            timeout_ms,
+        } => match executor.run_traceroute(
+            target_ip,
+            &target_label,
+            max_hops,
+            probes_per_hop,
+            timeout_ms,
+        ) {
+            Ok(report) => {
+                let mut resp = ok_status(
+                    orchestrator,
+                    &format!(
+                        "traceroute to {} completed ({} hops, reached={})",
+                        report.resolved_ip,
+                        report.hops.len(),
+                        report.reached
+                    ),
+                    None,
+                    None,
+                );
+                if let AgentResponse::Ok { stage7_data, .. } = &mut resp {
+                    *stage7_data = Some(Box::new(Stage7PrivilegedData::Traceroute { report }));
+                }
+                resp
+            }
+            Err(e) => AgentResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        AgentRequest::QueryBirdLookingGlass { query } => {
+            match executor.query_bird_looking_glass(&query) {
+                Ok(data) => {
+                    let mut resp =
+                        ok_status(orchestrator, "bird looking glass queried", None, None);
+                    if let AgentResponse::Ok { stage7_data, .. } = &mut resp {
+                        *stage7_data = Some(Box::new(data));
+                    }
+                    resp
+                }
+                Err(e) => AgentResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
     }
 }
 
@@ -4449,6 +4646,7 @@ fn ok_status(
         vpn_status: None,
         secrets: None,
         wg_material: None,
+        stage7_data: None,
     }
 }
 

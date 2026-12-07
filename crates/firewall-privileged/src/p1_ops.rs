@@ -1012,11 +1012,22 @@ pub fn exec_reconcile_services_with_state(
         .unwrap_or_else(|| PathBuf::from("/run/kea/kea4-ctrl-socket"));
     if kea_sock.exists() {
         let kea = KeaControlClient::new(&kea_sock);
-        let kea_limits_path = std::env::var_os("FIREWALL_KEA4_LIMITS_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/run/firewall-config/kea4-limits.json"));
-        if apply_kea4_limits_from_file(&kea, &kea_limits_path)? {
-            actions.push("kea4_limits:ok".to_owned());
+        if ir.dhcp_server.enabled && !ir.dhcp_server.subnets4.is_empty() {
+            let dhcp4_cfg = firewall_services::build_kea_dhcp4_server_config(&ir.dhcp_server);
+            kea.apply_config_two_phase(dhcp4_cfg).map_err(|e| {
+                PrivilegedError::InvalidRequest(format!("kea4 apply_config_two_phase failed: {e}"))
+            })?;
+            actions.push(format!(
+                "kea4_server:{}subnets",
+                ir.dhcp_server.subnets4.len()
+            ));
+        } else {
+            let kea_limits_path = std::env::var_os("FIREWALL_KEA4_LIMITS_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/run/firewall-config/kea4-limits.json"));
+            if apply_kea4_limits_from_file(&kea, &kea_limits_path)? {
+                actions.push("kea4_limits:ok".to_owned());
+            }
         }
 
         let has_dhcp_snoop = ir.bridge_profiles.iter().any(|p| {
@@ -1054,6 +1065,21 @@ pub fn exec_reconcile_services_with_state(
                 combined_diff.removed_v6.len()
             ));
         }
+    }
+
+    let kea6_sock = std::env::var_os("FIREWALL_KEA6_SOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/kea/kea6-ctrl-socket"));
+    if ir.dhcp_server.enabled && !ir.dhcp_server.subnets6.is_empty() && kea6_sock.exists() {
+        let kea6 = KeaControlClient::new(&kea6_sock);
+        let dhcp6_cfg = firewall_services::build_kea_dhcp6_server_config(&ir.dhcp_server);
+        kea6.apply_config_two_phase(dhcp6_cfg).map_err(|e| {
+            PrivilegedError::InvalidRequest(format!("kea6 apply_config_two_phase failed: {e}"))
+        })?;
+        actions.push(format!(
+            "kea6_server:{}subnets",
+            ir.dhcp_server.subnets6.len()
+        ));
     }
 
     if ir.ipsec.enabled && !ir.ipsec.tunnels.is_empty() {

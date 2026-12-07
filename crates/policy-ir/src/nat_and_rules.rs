@@ -27,6 +27,8 @@ pub struct CompileContext {
     pub previous_rule_gens: BTreeMap<String, (String, u32)>,
     /// Множество уже отозванных меток `(rule_uid, rule_gen)` из `RevocationOverlayV1`.
     pub revoked_ct_labels: BTreeSet<CtRuleLabel>,
+    /// Текущая отметка времени (UTC unix seconds) для вычисления временных окон расписаний (`None` = флаг `active`).
+    pub eval_unix_sec: Option<u64>,
 }
 
 /// Нормализованное правило `PolicyIr` с привязанным `CtRuleLabel` и разрешёнными ссылками.
@@ -59,6 +61,8 @@ pub struct CompiledRule {
     pub max_concurrent_conns: Option<u32>,
     pub action: RuleAction,
     pub ips_profile: Option<String>,
+    #[serde(default)]
+    pub schedule_ref: Option<String>,
     pub schedule_active: bool,
     pub revoke_mode: RevokeMode,
     pub log_enabled: bool,
@@ -346,7 +350,10 @@ pub fn validate_and_compile_policy_rules(
                 .or_default()
                 .push(format!("rule:{}", r.id));
             if let Some(sch) = objs.schedules.get(sch_id) {
-                sch.active
+                match ctx.eval_unix_sec {
+                    Some(ts) => sch.is_active_at_unix(ts),
+                    None => sch.active,
+                }
             } else {
                 errors.push(ValidationError::new(
                     ValidationCode::ErrObjectNotFound,
@@ -443,6 +450,7 @@ pub fn validate_and_compile_policy_rules(
             max_concurrent_conns: r.syn_protection.max_concurrent_conns,
             action: r.action,
             ips_profile: r.ips_profile.clone(),
+            schedule_ref: r.schedule_ref.clone(),
             schedule_active,
             revoke_mode: r.revoke_mode,
             log_enabled: r.log_enabled,

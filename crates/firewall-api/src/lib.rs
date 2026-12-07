@@ -7362,15 +7362,11 @@ mod tests {
         let admin_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let password = "Correct-Horse-Battery-Staple-2026!";
 
+        type TestState = ApiServerState<InProcessBackend<DummyExec, InMemoryHsm>>;
+
         let make_state = |sub: &str,
                           expected_origins: Vec<String>|
-         -> Result<
-            (
-                ApiServerState<InProcessBackend<DummyExec, InMemoryHsm>>,
-                Vec<u8>,
-            ),
-            Box<dyn std::error::Error>,
-        > {
+         -> Result<(TestState, Vec<u8>), Box<dyn std::error::Error>> {
             let signer = HybridKeyPair::generate()?;
             let (auth, boot_tok) = AuthManager::initialize_with_bootstrap(None)?;
             let mut hsm = InMemoryHsm::new();
@@ -7568,6 +7564,406 @@ mod tests {
                 "explicit expected_origins must reject dynamic local interface Host header"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn stage7_rule_counters_neighbors_dhcp_lease_and_looking_glass_endpoints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let now = 1_767_607_200u64; // Monday 2026-01-05 10:00:00 UTC
+        let signer = HybridKeyPair::generate()?;
+        let ca = ManagementClientCa::generate("Stage7-Test-CA", now - 60, 86_400 * 365)?;
+        let mut cfg = empty_test_config("gw-s7", "cl-s7");
+        cfg.cluster_shared.management_auth.web_portal.auth_profile =
+            firewall_config::WebAuthProfile::StandardMfaRestrictedIp;
+        cfg.cluster_shared.management_auth.web_portal.allowed_cidrs = vec!["10.0.10.0/24".parse()?];
+        cfg.cluster_shared.zones = vec![
+            firewall_config::ZoneConfig {
+                name: "wan".to_owned(),
+                role: firewall_config::ZoneRole::External,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::Strict,
+            },
+            firewall_config::ZoneConfig {
+                name: "lan".to_owned(),
+                role: firewall_config::ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            firewall_config::InterfaceConfig {
+                name: "wan0".to_owned(),
+                kind: firewall_config::InterfaceKind::Physical,
+                zone: Some("wan".to_owned()),
+                node_addresses: vec!["198.51.100.2/24".parse()?],
+                ..Default::default()
+            },
+            firewall_config::InterfaceConfig {
+                name: "eth0".to_owned(),
+                kind: firewall_config::InterfaceKind::Physical,
+                zone: Some("lan".to_owned()),
+                node_addresses: vec!["10.0.10.1/24".parse()?],
+                ..Default::default()
+            },
+        ];
+        cfg.node_local
+            .static_routes
+            .push(firewall_config::StaticRouteConfig {
+                destination: "0.0.0.0/0".parse()?,
+                gateway: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+                interface: "wan0".to_owned(),
+                table_id: None,
+                metric: 100,
+            });
+        cfg.cluster_shared.rules.push(firewall_config::RuleConfig {
+            id: "allow-lan-https".to_owned(),
+            enabled: true,
+            uid: None,
+            chain: firewall_config::RuleChain::Forward,
+            family: firewall_config::AddressFamily::Ipv4,
+            ingress_zone: "lan".to_owned(),
+            ingress_interface: None,
+            egress_zone: "wan".to_owned(),
+            egress_interface: None,
+            nat_mode: firewall_config::NatMode::Routed,
+            dnat_ref: None,
+            source: firewall_config::EndpointMatch::Any,
+            destination: firewall_config::EndpointMatch::Any,
+            destination_ipv6_suffix: None,
+            prefix_from_interface: None,
+            service_ref: None,
+            protocol: Some(firewall_config::L4Proto::Tcp),
+            destination_ports: vec![firewall_config::PortRange {
+                start: 443,
+                end: 443,
+            }],
+            syn_protection: Default::default(),
+            action: firewall_config::RuleAction::Allow,
+            ips_profile: None,
+            schedule_ref: Some("monday-day".to_owned()),
+            revoke_mode: firewall_config::RevokeMode::Immediate,
+            log_enabled: false,
+        });
+        cfg.cluster_shared
+            .objects
+            .schedules
+            .push(firewall_config::ScheduleObjectConfig {
+                id: "monday-day".to_owned(),
+                active: true,
+                days_of_week: vec![firewall_config::Weekday::Mon],
+                start_time: Some("09:00".to_owned()),
+                end_time: Some("17:00".to_owned()),
+                utc_offset_minutes: 0,
+                timezone_label: Some("UTC".to_owned()),
+                ..Default::default()
+            });
+
+        let mut orch = PolicyOrchestrator::new(dir.path(), SystemSlot::SlotA);
+        let mut exec = DummyExec;
+        let mut hsm = InMemoryHsm::new();
+        let _ = orch.stage_commit_confirm(&cfg, None, None, 120, &[], &signer, &mut exec)?;
+        let _ = orch.confirm_pending(&signer, &mut hsm, &mut exec, true)?;
+
+        let (auth, boot_tok) = AuthManager::initialize_with_bootstrap(None)?;
+        let mut audit = AuditRing::new(128, 1, Zeroizing::new([0x42u8; 32]), None);
+        let _ = audit.append_event(
+            1_767_607_200_000,
+            0,
+            "boot",
+            "system",
+            &serde_json::json!({}),
+        );
+        let (sse_tx, _) = broadcast::channel(16);
+
+        let mut st = ApiServerState {
+            backend: InProcessBackend::new(
+                Box::new(orch),
+                DummyExec,
+                hsm,
+                Box::new(signer),
+                Some(Box::new(ca)),
+            ),
+            auth,
+            auth_store_path: None,
+            rate_limiter: SubnetRateLimiter::new(60, 200),
+            challenge_limiter: SubnetRateLimiter::new(60, 200),
+            audit,
+            pcap_ring: HeadersOnlyPcapRing::new(1024 * 1024, 600),
+            crypto_pan: None,
+            slot_manager: SlotManager::new(dir.path()),
+            ui_dist_dir: dir.path().to_path_buf(),
+            bootstrap_token_file: None,
+            dropped_events_total: 0,
+            stream_registry: StreamRevocationRegistry::default(),
+            sse_tx,
+            dual_bind: DualBindListenerManager::default(),
+            iface_rates: InterfaceRateTracker::new(),
+        };
+
+        let admin_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 10, 5));
+        let boot_resp = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/auth/bootstrap".to_owned(),
+                headers: BTreeMap::new(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "token": boot_tok.as_str(),
+                    "new_password": "Stage7-Strong-Password-2026!"
+                }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(boot_resp.status, 200);
+        let boot_json: serde_json::Value = serde_json::from_slice(&boot_resp.body)?;
+        let totp_raw = base32_decode(boot_json["totp_secret_base32"].as_str().unwrap_or(""))
+            .ok_or("missing totp")?;
+        let login_resp = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/auth/login".to_owned(),
+                headers: BTreeMap::new(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "username": "admin",
+                    "password": "Stage7-Strong-Password-2026!",
+                    "totp_code": compute_totp_code(&totp_raw, now)
+                }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(login_resp.status, 200);
+        let login_json: serde_json::Value = serde_json::from_slice(&login_resp.body)?;
+        let csrf = login_json["csrf_token"]
+            .as_str()
+            .ok_or("missing csrf")?
+            .to_owned();
+        let cookie = login_resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .and_then(|(_, v)| v.split(';').next())
+            .ok_or("missing Set-Cookie")?
+            .to_owned();
+        let make_hdrs = || {
+            BTreeMap::from([
+                ("cookie".to_owned(), cookie.clone()),
+                ("x-firewall-csrf".to_owned(), csrf.clone()),
+                ("origin".to_owned(), "https://firewall.local".to_owned()),
+                ("host".to_owned(), "firewall.local".to_owned()),
+                ("sec-fetch-site".to_owned(), "same-origin".to_owned()),
+            ])
+        };
+
+        // 1. GET /api/v1/runtime/rule-counters -> reports unused enabled ACL rule IDs
+        let rc_resp = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/runtime/rule-counters".to_owned(),
+                headers: make_hdrs(),
+                body: Vec::new(),
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(rc_resp.status, 200);
+        let rc_json: serde_json::Value = serde_json::from_slice(&rc_resp.body)?;
+        assert!(rc_json["unused_acl_rule_ids"].is_array());
+        assert!(
+            !rc_json["unused_acl_rule_ids"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+
+        // 2. GET /api/v1/runtime/neighbors?table=arp -> 200 + invalid table -> 400
+        let nb_resp = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/runtime/neighbors?table=arp".to_owned(),
+                headers: make_hdrs(),
+                body: Vec::new(),
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(nb_resp.status, 200);
+        let nb_bad = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/runtime/neighbors?table=invalid".to_owned(),
+                headers: make_hdrs(),
+                body: Vec::new(),
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(nb_bad.status, 400);
+
+        // 3. POST /api/v1/runtime/dhcp/lease/delete -> 200
+        let del_resp = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/runtime/dhcp/lease/delete".to_owned(),
+                headers: make_hdrs(),
+                body: serde_json::to_vec(&serde_json::json!({ "ip": "10.0.10.123" }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(del_resp.status, 200);
+
+        // 4. GET /api/v1/diag/looking-glass/routes -> 200
+        let rt_resp = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/diag/looking-glass/routes".to_owned(),
+                headers: make_hdrs(),
+                body: Vec::new(),
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(rt_resp.status, 200);
+        let rt_json: serde_json::Value = serde_json::from_slice(&rt_resp.body)?;
+        assert!(rt_json["routes"].is_array());
+        assert!(rt_json["rpdb_rules"].is_array());
+
+        // 5. POST /api/v1/diag/looking-glass/bird -> graceful unavailable & injection rejected
+        let bird_ok = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/diag/looking-glass/bird".to_owned(),
+                headers: make_hdrs(),
+                body: serde_json::to_vec(&serde_json::json!({ "query": "status" }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(bird_ok.status, 200);
+        let bird_bad = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/diag/looking-glass/bird".to_owned(),
+                headers: make_hdrs(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "query": "route_for_ip",
+                    "target": "198.51.100.1",
+                    "table": "master4; shutdown"
+                }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(bird_bad.status, 400);
+
+        // 6. SSRF rejection on Traceroute & DNS Looking Glass targeting loopback
+        let tr_ssrf = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/diag/looking-glass/traceroute".to_owned(),
+                headers: make_hdrs(),
+                body: serde_json::to_vec(&serde_json::json!({ "target": "127.0.0.1" }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(tr_ssrf.status, 403);
+
+        let dns_ssrf = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/diag/looking-glass/dns".to_owned(),
+                headers: make_hdrs(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "qname": "example.com",
+                    "qtype": "A",
+                    "mode": "upstream",
+                    "server": "127.0.0.1:53"
+                }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(dns_ssrf.status, 403);
+
+        // 7. POST /api/v1/logs/decisions with verdict & rule_id filter -> 200
+        let dec_resp = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/logs/decisions".to_owned(),
+                headers: make_hdrs(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "verdict": "drop",
+                    "rule_id": "acl-1",
+                    "limit": 50
+                }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(dec_resp.status, 200);
+
+        // 8. Schedule-aware candidate simulation: inside vs outside Monday 09:00..17:00 UTC window
+        let sim_in = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/policy/simulate".to_owned(),
+                headers: make_hdrs(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "src_ip": "10.0.10.20",
+                    "dst_ip": "198.51.100.50",
+                    "dst_port": 443,
+                    "proto": "tcp",
+                    "ingress_iface": "eth0",
+                    "candidate_config": cfg,
+                    "eval_unix_sec": 1_767_607_200u64
+                }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(sim_in.status, 200);
+        let sim_in_json: serde_json::Value = serde_json::from_slice(&sim_in.body)?;
+        assert_eq!(sim_in_json["verdict"], "Allow");
+
+        let sim_out = handle_http_request(
+            &mut st,
+            &HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/v1/policy/simulate".to_owned(),
+                headers: make_hdrs(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "src_ip": "10.0.10.20",
+                    "dst_ip": "198.51.100.50",
+                    "dst_port": 443,
+                    "proto": "tcp",
+                    "ingress_iface": "eth0",
+                    "candidate_config": cfg,
+                    "eval_unix_sec": 1_767_639_600u64
+                }))?,
+            },
+            admin_ip,
+            now,
+        );
+        assert_eq!(sim_out.status, 200);
+        let sim_out_json: serde_json::Value = serde_json::from_slice(&sim_out.body)?;
+        assert_eq!(sim_out_json["verdict"], "Drop");
 
         Ok(())
     }

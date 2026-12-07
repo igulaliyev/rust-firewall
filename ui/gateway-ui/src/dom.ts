@@ -44,7 +44,11 @@ export function el<K extends keyof HTMLElementTagNameMap>(
     if (props.className) node.className = props.className;
     if (props.id) node.id = props.id;
     if (props.title) node.title = props.title;
-    if (props.ariaLabel) node.setAttribute("aria-label", props.ariaLabel);
+    if (props.ariaLabel) {
+      node.setAttribute("aria-label", props.ariaLabel);
+    } else if (tag === "button" && props.title) {
+      node.setAttribute("aria-label", props.title);
+    }
     if (props.dataset) {
       for (const [k, v] of Object.entries(props.dataset)) {
         node.dataset[k] = v;
@@ -307,33 +311,187 @@ export interface ModalOptions {
   onSubmit?: () => Promise<boolean | void> | boolean | void;
 }
 
+export interface DrawerSections {
+  basic: HTMLElement;
+  advanced: HTMLElement;
+  basicLabel?: string;
+  advancedLabel?: string;
+}
+
+export interface DrawerOptions {
+  title: string;
+  subtitle?: string;
+  wide?: boolean;
+  submitLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  hideFooter?: boolean;
+  preventDismiss?: boolean;
+  sections?: DrawerSections;
+  renderBody?: (container: HTMLElement) => void;
+  onSubmit?: () => Promise<boolean | void> | boolean | void;
+}
+
 let activeModalCleanup: (() => void) | null = null;
 let activeModalErrorBox: HTMLElement | null = null;
 let activeModalSubmitBtn: HTMLButtonElement | null = null;
 
+let activeDrawerCleanup: (() => void) | null = null;
+let activeDrawerErrorBox: HTMLElement | null = null;
+let activeDrawerSubmitBtn: HTMLButtonElement | null = null;
+let domOverlaySeq = 0;
+
+function getTopOverlayErrorBox(): HTMLElement | null {
+  if (activeModalErrorBox && activeModalErrorBox.isConnected) return activeModalErrorBox;
+  if (activeDrawerErrorBox && activeDrawerErrorBox.isConnected) return activeDrawerErrorBox;
+  return null;
+}
+
+function getTopOverlaySubmitBtn(): HTMLButtonElement | null {
+  if (activeModalSubmitBtn && activeModalSubmitBtn.isConnected) return activeModalSubmitBtn;
+  if (activeDrawerSubmitBtn && activeDrawerSubmitBtn.isConnected) return activeDrawerSubmitBtn;
+  return null;
+}
+
+function listFocusableElements(root: HTMLElement): HTMLElement[] {
+  const selector = [
+    "a[href]",
+    "button:not([disabled])",
+    "input:not([disabled]):not([type='hidden'])",
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    "[tabindex]:not([tabindex='-1'])",
+  ].join(",");
+  return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
+    (node) => !node.closest(".hidden") && node.offsetParent !== null,
+  );
+}
+
+function attachOverlayKeyboardTrap(
+  backdropEl: HTMLElement,
+  panelEl: HTMLElement,
+  preventDismiss: boolean,
+  onClose: () => void,
+  submitBtn: HTMLButtonElement | null,
+): () => void {
+  const previouslyFocused =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  panelEl.tabIndex = -1;
+
+  window.setTimeout(() => {
+    if (!panelEl.isConnected) return;
+    const focusables = listFocusableElements(panelEl);
+    const preferred =
+      focusables.find(
+        (n) =>
+          (n instanceof HTMLInputElement && !n.readOnly) ||
+          n instanceof HTMLSelectElement ||
+          (n instanceof HTMLTextAreaElement && !n.readOnly),
+      ) ?? focusables[0];
+    if (preferred) {
+      preferred.focus();
+    } else {
+      panelEl.focus();
+    }
+  }, 15);
+
+  const onKey = (ev: KeyboardEvent) => {
+    // If a modal is stacked over a drawer, let only the topmost overlay handle keyboard events.
+    const modalBackdrop = byId("modal-backdrop");
+    if (
+      backdropEl.id === "drawer-backdrop" &&
+      modalBackdrop &&
+      !modalBackdrop.classList.contains("hidden")
+    ) {
+      return;
+    }
+    if (ev.key === "Escape" && !preventDismiss) {
+      ev.preventDefault();
+      onClose();
+      return;
+    }
+    if (ev.key === "Tab") {
+      const focusables = listFocusableElements(panelEl);
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        panelEl.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (ev.shiftKey) {
+        if (active === first || !panelEl.contains(active)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !panelEl.contains(active)) {
+        ev.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    if (
+      ev.key === "Enter" &&
+      submitBtn &&
+      !submitBtn.disabled &&
+      ev.target instanceof HTMLElement &&
+      panelEl.contains(ev.target)
+    ) {
+      const t = ev.target;
+      if (
+        (t instanceof HTMLInputElement &&
+          !["checkbox", "radio", "button", "submit", "file"].includes(t.type)) ||
+        t instanceof HTMLSelectElement
+      ) {
+        ev.preventDefault();
+        submitBtn.click();
+      }
+    }
+  };
+
+  const onBgClick = (ev: MouseEvent) => {
+    if (ev.target === backdropEl && !preventDismiss) onClose();
+  };
+
+  document.addEventListener("keydown", onKey);
+  backdropEl.addEventListener("click", onBgClick);
+
+  return () => {
+    document.removeEventListener("keydown", onKey);
+    backdropEl.removeEventListener("click", onBgClick);
+    if (previouslyFocused && previouslyFocused.isConnected) {
+      previouslyFocused.focus();
+    }
+  };
+}
+
 export function showModalError(msg: string): void {
-  if (!activeModalErrorBox) {
+  const errBox = getTopOverlayErrorBox();
+  if (!errBox) {
     showToast("Validation error", msg, "error");
     return;
   }
-  activeModalErrorBox.textContent = msg;
-  activeModalErrorBox.classList.remove("hidden");
-  activeModalErrorBox.scrollIntoView({ block: "nearest" });
+  errBox.textContent = msg;
+  errBox.classList.remove("hidden");
+  errBox.scrollIntoView({ block: "nearest" });
 }
 
 export function clearModalError(): void {
-  if (!activeModalErrorBox) return;
-  activeModalErrorBox.textContent = "";
-  activeModalErrorBox.classList.add("hidden");
+  const errBox = getTopOverlayErrorBox();
+  if (!errBox) return;
+  errBox.textContent = "";
+  errBox.classList.add("hidden");
 }
 
 export function setModalSubmitDisabled(disabled: boolean): void {
-  if (!activeModalSubmitBtn) return;
-  activeModalSubmitBtn.disabled = disabled;
+  const submitBtn = getTopOverlaySubmitBtn();
+  if (!submitBtn) return;
+  submitBtn.disabled = disabled;
   if (disabled) {
-    activeModalSubmitBtn.dataset.logicalDisabled = "1";
+    submitBtn.dataset.logicalDisabled = "1";
   } else {
-    delete activeModalSubmitBtn.dataset.logicalDisabled;
+    delete submitBtn.dataset.logicalDisabled;
   }
 }
 
@@ -351,12 +509,32 @@ export function closeModal(): void {
   }
 }
 
+export function closeDrawer(): void {
+  if (activeDrawerCleanup) {
+    activeDrawerCleanup();
+    activeDrawerCleanup = null;
+  }
+  activeDrawerErrorBox = null;
+  activeDrawerSubmitBtn = null;
+  const backdrop = byId("drawer-backdrop");
+  if (backdrop) {
+    backdrop.classList.add("hidden");
+    clearEl(backdrop);
+  }
+}
+
 export function openModal(opts: ModalOptions): void {
   closeModal();
   const backdrop = byId("modal-backdrop");
   if (!backdrop) return;
 
-  const errorBox = el("div", { id: "active-modal-error", className: "modal-error alert-row alert-row-danger hidden" });
+  domOverlaySeq += 1;
+  const titleId = `fw-modal-title-${domOverlaySeq}`;
+  const errorBox = el("div", {
+    id: `active-modal-error-${domOverlaySeq}`,
+    className: "modal-error alert-row alert-row-danger hidden",
+  });
+  errorBox.setAttribute("role", "alert");
   activeModalErrorBox = errorBox;
 
   const body = el("div", { className: "modal-body" }, errorBox);
@@ -368,7 +546,7 @@ export function openModal(opts: ModalOptions): void {
     el(
       "div",
       { className: "modal-heading" },
-      el("h3", null, opts.title),
+      el("h3", { id: titleId }, opts.title),
       opts.subtitle ? el("p", { className: "muted modal-sub" }, opts.subtitle) : null,
     ),
     opts.preventDismiss
@@ -440,22 +618,192 @@ export function openModal(opts: ModalOptions): void {
     body,
     footer,
   );
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", titleId);
 
   backdrop.appendChild(dialog);
   backdrop.classList.remove("hidden");
 
-  const onKey = (ev: KeyboardEvent) => {
-    if (ev.key === "Escape" && !opts.preventDismiss) closeModal();
-  };
-  const onBgClick = (ev: MouseEvent) => {
-    if (ev.target === backdrop && !opts.preventDismiss) closeModal();
-  };
-  document.addEventListener("keydown", onKey);
-  backdrop.addEventListener("click", onBgClick);
-  activeModalCleanup = () => {
-    document.removeEventListener("keydown", onKey);
-    backdrop.removeEventListener("click", onBgClick);
-  };
+  activeModalCleanup = attachOverlayKeyboardTrap(
+    backdrop,
+    dialog,
+    Boolean(opts.preventDismiss),
+    closeModal,
+    submitBtn,
+  );
+}
+
+export function openDrawer(opts: DrawerOptions): void {
+  closeDrawer();
+  const backdrop = byId("drawer-backdrop");
+  if (!backdrop) {
+    // Fallback to modal if drawer backdrop is absent
+    openModal({
+      title: opts.title,
+      subtitle: opts.subtitle,
+      wide: opts.wide,
+      submitLabel: opts.submitLabel,
+      cancelLabel: opts.cancelLabel,
+      danger: opts.danger,
+      hideFooter: opts.hideFooter,
+      preventDismiss: opts.preventDismiss,
+      renderBody: (box) => {
+        if (opts.sections) {
+          box.appendChild(opts.sections.basic);
+          box.appendChild(opts.sections.advanced);
+        }
+        if (opts.renderBody) opts.renderBody(box);
+      },
+      onSubmit: opts.onSubmit,
+    });
+    return;
+  }
+
+  domOverlaySeq += 1;
+  const titleId = `fw-drawer-title-${domOverlaySeq}`;
+  const errorBox = el("div", {
+    id: `active-drawer-error-${domOverlaySeq}`,
+    className: "modal-error alert-row alert-row-danger hidden",
+  });
+  errorBox.setAttribute("role", "alert");
+  activeDrawerErrorBox = errorBox;
+
+  const header = el(
+    "div",
+    { className: "drawer-header" },
+    el(
+      "div",
+      { className: "modal-heading" },
+      el("h3", { id: titleId }, opts.title),
+      opts.subtitle ? el("p", { className: "muted modal-sub" }, opts.subtitle) : null,
+    ),
+    opts.preventDismiss
+      ? null
+      : el(
+          "button",
+          {
+            type: "button",
+            className: "icon-btn",
+            title: "Close",
+            ariaLabel: "Close drawer",
+            onClick: () => closeDrawer(),
+          },
+          svgIcon("close"),
+        ),
+  );
+
+  let tabsBar: HTMLElement | null = null;
+  const body = el("div", { className: "drawer-body" }, errorBox);
+
+  if (opts.sections) {
+    const basicPane = opts.sections.basic;
+    const advPane = opts.sections.advanced;
+    advPane.classList.add("hidden");
+
+    const basicTabBtn = el(
+      "button",
+      { type: "button", className: "drawer-tab drawer-tab-active" },
+      opts.sections.basicLabel ?? "Basic",
+    );
+    const advTabBtn = el(
+      "button",
+      { type: "button", className: "drawer-tab" },
+      opts.sections.advancedLabel ?? "Advanced",
+    );
+    basicTabBtn.setAttribute("aria-selected", "true");
+    advTabBtn.setAttribute("aria-selected", "false");
+
+    const setTab = (tab: "basic" | "advanced") => {
+      const isBasic = tab === "basic";
+      basicPane.classList.toggle("hidden", !isBasic);
+      advPane.classList.toggle("hidden", isBasic);
+      basicTabBtn.classList.toggle("drawer-tab-active", isBasic);
+      advTabBtn.classList.toggle("drawer-tab-active", !isBasic);
+      basicTabBtn.setAttribute("aria-selected", isBasic ? "true" : "false");
+      advTabBtn.setAttribute("aria-selected", isBasic ? "false" : "true");
+    };
+    basicTabBtn.addEventListener("click", () => setTab("basic"));
+    advTabBtn.addEventListener("click", () => setTab("advanced"));
+
+    tabsBar = el("div", { className: "drawer-tabs" }, basicTabBtn, advTabBtn);
+    tabsBar.setAttribute("role", "tablist");
+    body.appendChild(basicPane);
+    body.appendChild(advPane);
+  }
+  if (opts.renderBody) {
+    opts.renderBody(body);
+  }
+
+  const submitBtn = opts.onSubmit
+    ? (() => {
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            className: opts.danger ? "btn btn-danger" : "btn btn-primary",
+            onClick: async () => {
+              if (!opts.onSubmit || btn.disabled) return;
+              clearModalError();
+              btn.disabled = true;
+              try {
+                const res = await opts.onSubmit();
+                if (res !== false) closeDrawer();
+              } finally {
+                if (btn.isConnected && btn.dataset.logicalDisabled !== "1") {
+                  btn.disabled = false;
+                }
+              }
+            },
+          },
+          opts.submitLabel ?? "Save",
+        );
+        return btn;
+      })()
+    : null;
+  activeDrawerSubmitBtn = submitBtn;
+
+  const footer = opts.hideFooter
+    ? null
+    : el(
+        "div",
+        { className: "drawer-footer" },
+        opts.preventDismiss
+          ? null
+          : el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-ghost",
+                onClick: () => closeDrawer(),
+              },
+              opts.cancelLabel ?? "Cancel",
+            ),
+        submitBtn,
+      );
+
+  const panel = el(
+    "div",
+    { className: opts.wide ? "drawer-panel drawer-wide" : "drawer-panel" },
+    header,
+    tabsBar,
+    body,
+    footer,
+  );
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-modal", "true");
+  panel.setAttribute("aria-labelledby", titleId);
+
+  backdrop.appendChild(panel);
+  backdrop.classList.remove("hidden");
+
+  activeDrawerCleanup = attachOverlayKeyboardTrap(
+    backdrop,
+    panel,
+    Boolean(opts.preventDismiss),
+    closeDrawer,
+    submitBtn,
+  );
 }
 
 export function openOneTimeSecretModal(opts: {
@@ -525,14 +873,213 @@ export function openConfirmModal(
 
 // ---- Reusable Form Builders ----
 
+let domFieldSeq = 0;
+
 export function fieldWrap(labelText: string, control: HTMLElement, hint?: string): HTMLDivElement {
+  let forId: string | undefined;
+  if (
+    control instanceof HTMLInputElement ||
+    control instanceof HTMLSelectElement ||
+    control instanceof HTMLTextAreaElement
+  ) {
+    if (!control.id) {
+      domFieldSeq += 1;
+      control.id = `fw-field-${domFieldSeq}`;
+    }
+    forId = control.id;
+  }
   return el(
     "div",
     { className: "field" },
-    el("label", { className: "field-label" }, labelText),
+    el("label", { className: "field-label", forId }, labelText),
     control,
     hint ? el("div", { className: "field-hint" }, hint) : null,
   );
+}
+
+export interface StructuredRowsOptions<T> {
+  items: T[];
+  addLabel: string;
+  emptyText?: string;
+  makeDefault: () => T;
+  renderRow: (item: T, idx: number, notifyChange: () => void) => HTMLElement;
+  onChange?: (items: T[]) => void;
+}
+
+export function buildStructuredRowsEditor<T>(
+  opts: StructuredRowsOptions<T>,
+): { root: HTMLDivElement; getItems: () => T[] } {
+  const rowsData: T[] = opts.items.map((x) => structuredClone(x));
+  const listHost = el("div", { className: "structured-list" });
+
+  const emitChange = () => {
+    if (opts.onChange) opts.onChange(rowsData);
+  };
+
+  const renderRows = () => {
+    clearEl(listHost);
+    if (rowsData.length === 0) {
+      listHost.appendChild(
+        el("div", { className: "structured-empty muted" }, opts.emptyText ?? "No entries configured."),
+      );
+      return;
+    }
+    rowsData.forEach((item, idx) => {
+      const content = opts.renderRow(item, idx, emitChange);
+      const rmBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "icon-btn icon-btn-danger",
+          title: "Remove entry",
+          ariaLabel: `Remove entry ${idx + 1}`,
+          onClick: () => {
+            rowsData.splice(idx, 1);
+            renderRows();
+            emitChange();
+          },
+        },
+        svgIcon("trash"),
+      );
+      listHost.appendChild(el("div", { className: "structured-row" }, content, rmBtn));
+    });
+  };
+
+  renderRows();
+  const addBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "btn btn-xs btn-secondary",
+      onClick: () => {
+        rowsData.push(opts.makeDefault());
+        renderRows();
+        emitChange();
+      },
+    },
+    svgIcon("plus"),
+    opts.addLabel,
+  );
+
+  const root = el("div", { className: "structured-editor" }, listHost, el("div", { className: "structured-actions" }, addBtn));
+  return {
+    root,
+    getItems: () => rowsData,
+  };
+}
+
+function domParseSortableKey(raw: string): { kind: number; num: number; str: string } {
+  const text = raw.trim();
+  const ipv4Match = text.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/\d+)?/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+      return { kind: 1, num: ((a * 256 + b) * 256 + c) * 256 + d, str: text.toLowerCase() };
+    }
+  }
+  const numMatch = text.replace(/,/g, "").match(/^-?\d+(?:\.\d+)?/);
+  if (numMatch && /^-?\d+(?:\.\d+)?(?:\s*(?:ms|s|us|%|bps|kbps|mbps|gbps|pkts|b|kb|mb|gb|tb|hops|\/s))?$/i.test(text.replace(/,/g, ""))) {
+    let val = Number.parseFloat(numMatch[0]);
+    if (/gbps|gb\b/i.test(text)) val *= 1e9;
+    else if (/mbps|mb\b/i.test(text)) val *= 1e6;
+    else if (/kbps|kb\b/i.test(text)) val *= 1e3;
+    return { kind: 2, num: val, str: text.toLowerCase() };
+  }
+  return { kind: 3, num: 0, str: text.toLowerCase() };
+}
+
+export function enhanceInteractiveTable(
+  tableWrap: HTMLElement,
+  opts?: { searchPlaceholder?: string; searchable?: boolean; sortable?: boolean },
+): HTMLElement {
+  const table = tableWrap.querySelector<HTMLTableElement>("table");
+  if (!table) return tableWrap;
+  const tbody = table.tBodies[0];
+  const theadRow = table.tHead?.rows[0];
+  if (!tbody || !theadRow) return tableWrap;
+
+  const searchable = opts?.searchable ?? true;
+  const sortable = opts?.sortable ?? true;
+
+  if (sortable) {
+    const headers = Array.from(theadRow.cells);
+    let activeCol = -1;
+    let activeDir: "ascending" | "descending" = "ascending";
+
+    headers.forEach((th, colIdx) => {
+      const lbl = (th.textContent ?? "").trim().toLowerCase();
+      if (!lbl || lbl === "actions" || lbl === "action" || lbl === "#") return;
+      th.classList.add("th-sortable");
+      th.setAttribute("aria-sort", "none");
+      th.tabIndex = 0;
+
+      const doSort = () => {
+        if (activeCol === colIdx) {
+          activeDir = activeDir === "ascending" ? "descending" : "ascending";
+        } else {
+          activeCol = colIdx;
+          activeDir = "ascending";
+        }
+        headers.forEach((h, i) => {
+          if (h.classList.contains("th-sortable")) {
+            h.setAttribute("aria-sort", i === colIdx ? activeDir : "none");
+          }
+        });
+        const rows = Array.from(tbody.rows).filter((r) => r.cells.length > 1);
+        rows.sort((ra, rb) => {
+          const ka = domParseSortableKey(ra.cells[colIdx]?.textContent ?? "");
+          const kb = domParseSortableKey(rb.cells[colIdx]?.textContent ?? "");
+          let cmp = 0;
+          if (ka.kind === kb.kind && ka.kind !== 3) {
+            cmp = ka.num - kb.num;
+          } else {
+            cmp = ka.str.localeCompare(kb.str);
+          }
+          return activeDir === "ascending" ? cmp : -cmp;
+        });
+        for (const row of rows) tbody.appendChild(row);
+      };
+
+      th.addEventListener("click", doSort);
+      th.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          doSort();
+        }
+      });
+    });
+  }
+
+  if (!searchable) return tableWrap;
+
+  const allDataRows = () => Array.from(tbody.rows).filter((r) => r.cells.length > 1);
+  if (allDataRows().length < 2) return tableWrap;
+
+  const countBadge = el("span", { className: "table-search-count muted" }, `${allDataRows().length} rows`);
+  const searchIn = el("input", {
+    type: "search",
+    className: "input table-search-input",
+    placeholder: opts?.searchPlaceholder ?? "Filter rows…",
+    ariaLabel: opts?.searchPlaceholder ?? "Filter table rows",
+    onInput: () => {
+      const q = searchIn.value.trim().toLowerCase();
+      const rows = allDataRows();
+      let shown = 0;
+      for (const row of rows) {
+        const match = !q || (row.textContent ?? "").toLowerCase().includes(q);
+        row.classList.toggle("hidden", !match);
+        if (match) shown += 1;
+      }
+      countBadge.textContent = q ? `${shown} / ${rows.length} rows` : `${rows.length} rows`;
+    },
+  });
+
+  const bar = el("div", { className: "table-search-bar" }, searchIn, countBadge);
+  const container = el("div", { className: "interactive-table-shell" }, bar, tableWrap);
+  return container;
 }
 
 export function textInput(value: string, placeholder = ""): HTMLInputElement {

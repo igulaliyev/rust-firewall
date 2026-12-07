@@ -5,9 +5,11 @@ import {
   clearEl,
   el,
   emptyState,
+  enhanceInteractiveTable,
   fieldWrap,
   numberInput,
   openConfirmModal,
+  openDrawer,
   openModal,
   openOneTimeSecretModal,
   parseCsvList,
@@ -68,6 +70,42 @@ const SV_TI_FEED_KINDS: Array<{ value: TiFeedKind; label: string }> = [
   { value: "hosts", label: "Hosts file" },
 ];
 
+function svBuildObjectPicker(
+  allIds: string[],
+  initial: string[] | undefined,
+  emptyText: string,
+): { root: HTMLElement; getSelected: () => string[] } {
+  const selected = new Set<string>(initial ?? []);
+  const orderedIds = [...allIds];
+  for (const id of selected) {
+    if (!orderedIds.includes(id)) orderedIds.push(id);
+  }
+  if (orderedIds.length === 0) {
+    return {
+      root: el("div", { className: "muted" }, emptyText),
+      getSelected: () => [],
+    };
+  }
+  const list = el("div", { className: "nic-picker-list" });
+  for (const id of orderedIds) {
+    const cb = el("input", {
+      type: "checkbox",
+      checked: selected.has(id),
+      onChange: () => {
+        if (cb.checked) selected.add(id);
+        else selected.delete(id);
+      },
+    });
+    list.appendChild(
+      el("label", { className: "nic-chip" }, cb, el("strong", { className: "mono" }, `@${id}`)),
+    );
+  }
+  return {
+    root: list,
+    getSelected: () => orderedIds.filter((id) => selected.has(id)),
+  };
+}
+
 function svOpenIpsProfileModal(existing: IpsProfileConfig | null, idx: number | null): void {
   const idIn = textInput(existing?.id ?? "l7_strict", "l7_strict or deep_east_west");
   const engSel = selectInput(
@@ -88,11 +126,41 @@ function svOpenIpsProfileModal(existing: IpsProfileConfig | null, idx: number | 
   const echSw = toggleSwitch("Block TLS ECH (Encrypted Client Hello)", existing?.block_tls_ech ?? false);
   const noFpSw = toggleSwitch("Disable bypass/fastpath (IPS_NO_FASTPATH=0x2000)", existing?.force_no_fastpath ?? false);
 
-  openModal({
+  const objs = appState.workingConfig.cluster_shared.objects;
+  const domainIds = objs.domains.map((d) => d.id);
+  const urlIds = objs.urls.map((u) => u.id);
+  const blkDomPicker = svBuildObjectPicker(domainIds, existing?.blocked_domain_objects, "No Domain objects defined under Objects -> Domains & URLs.");
+  const alwDomPicker = svBuildObjectPicker(domainIds, existing?.allowed_domain_objects, "No Domain objects defined under Objects -> Domains & URLs.");
+  const blkUrlPicker = svBuildObjectPicker(urlIds, existing?.blocked_url_objects, "No URL objects defined under Objects -> Domains & URLs.");
+  const alwUrlPicker = svBuildObjectPicker(urlIds, existing?.allowed_url_objects, "No URL objects defined under Objects -> Domains & URLs.");
+
+  const basicPane = el(
+    "div",
+    { className: "form-stack" },
+    el("div", { className: "form-grid" }, fieldWrap("Profile ID *", idIn), fieldWrap("Inspection Engine", engSel), fieldWrap("Fail Mode (fail_mode)", failSel)),
+    protoPortSw.root,
+    echSw.root,
+    noFpSw.root,
+  );
+  const advPane = el(
+    "div",
+    { className: "form-stack" },
+    el("p", { className: "cell-sub" }, "Bind declarative Domain & URL objects for inline L7 Guard SNI / HTTP enforcement (allowlist overrides blocklist)."),
+    fieldWrap("Blocked Domain Objects", blkDomPicker.root),
+    fieldWrap("Allowed Domain Objects (Overrides Blocklist)", alwDomPicker.root),
+    fieldWrap("Blocked URL Objects", blkUrlPicker.root),
+    fieldWrap("Allowed URL Objects (Overrides Blocklist)", alwUrlPicker.root),
+  );
+
+  openDrawer({
     title: existing ? `IPS Profile "${existing.id}"` : "New IPS Profile",
-    renderBody: (box) => {
-      box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Profile ID *", idIn), fieldWrap("Inspection Engine", engSel), fieldWrap("Fail Mode (fail_mode)", failSel)));
-      box.appendChild(el("div", { className: "form-stack" }, protoPortSw.root, echSw.root, noFpSw.root));
+    subtitle: "Inline L7 Guard / Suricata deep packet inspection and Domain/URL object enforcement",
+    wide: true,
+    sections: {
+      basic: basicPane,
+      advanced: advPane,
+      basicLabel: "Basic",
+      advancedLabel: "L7 Domain & URL Objects",
     },
     onSubmit: () => {
       const id = idIn.value.trim();
@@ -112,6 +180,10 @@ function svOpenIpsProfileModal(existing: IpsProfileConfig | null, idx: number | 
         enforce_protocol_on_port: protoPortSw.input.checked,
         block_tls_ech: echSw.input.checked,
         force_no_fastpath: noFpSw.input.checked,
+        blocked_domain_objects: blkDomPicker.getSelected(),
+        allowed_domain_objects: alwDomPicker.getSelected(),
+        blocked_url_objects: blkUrlPicker.getSelected(),
+        allowed_url_objects: alwUrlPicker.getSelected(),
       };
       mutateConfig((c) => {
         if (existing && idx !== null && existing.id !== id) {
@@ -133,7 +205,7 @@ function svOpenTiFeedModal(existing: TiFeedConfig | null, idx: number | null): v
   const deltaIn = numberInput(existing?.max_delta_percent ?? 35, 1, 100);
   const coldSw = toggleSwitch("Allow initial load without LKG (cold_start_bypass_delta)", existing?.cold_start_bypass_delta ?? true);
 
-  openModal({
+  openDrawer({
     title: existing ? `Threat Intel Feed "${existing.id}"` : "New Threat Intelligence Feed",
     subtitle: "Fetched strictly over HTTPS with per-hop Anti-SSRF protection and Never-Block Allowlist enforcement",
     wide: true,
@@ -181,21 +253,41 @@ function svOpenDnsProfileModal(existing: DnsProfileConfig | null, idx: number | 
   const echSw = toggleSwitch("Strip ECH from HTTPS/SVCB records (AD=0)", existing?.strip_ech_svcb ?? false);
   const snoopSw = toggleSwitch("Enable synchronous @dns_snoop_ip (CDN ACL)", existing?.enable_dns_snoop_ip ?? true);
 
-  openModal({
+  const objs = appState.workingConfig.cluster_shared.objects;
+  const domainIds = objs.domains.map((d) => d.id);
+  const urlIds = objs.urls.map((u) => u.id);
+  const blkDomPicker = svBuildObjectPicker(domainIds, existing?.blocked_domain_objects, "No Domain objects defined under Objects -> Domains & URLs.");
+  const alwDomPicker = svBuildObjectPicker(domainIds, existing?.allowed_domain_objects, "No Domain objects defined under Objects -> Domains & URLs.");
+  const blkUrlPicker = svBuildObjectPicker(urlIds, existing?.blocked_url_objects, "No URL objects defined under Objects -> Domains & URLs.");
+
+  const basicPane = el(
+    "div",
+    { className: "form-stack" },
+    fieldWrap("Profile ID *", idIn),
+    fieldWrap("Client Source Subnets (empty = all)", srcIn),
+    fieldWrap("Blocked Categories (NXDOMAIN + EDE 15)", catIn),
+    fieldWrap("Blocked Answer IPs (blocked_answer_cidrs)", blkAnsIn),
+    echSw.root,
+    snoopSw.root,
+  );
+  const advPane = el(
+    "div",
+    { className: "form-stack" },
+    el("p", { className: "cell-sub" }, "Custom Domain & URL objects are evaluated pre-resolution before Threat Intel feeds (Allowed overrides Blocked & TI)."),
+    fieldWrap("Blocked Domain Objects (NXDOMAIN + EDE 15)", blkDomPicker.root),
+    fieldWrap("Allowed Domain Objects (Bypass Blocklist & TI)", alwDomPicker.root),
+    fieldWrap("Blocked URL Objects (Host Extraction -> NXDOMAIN)", blkUrlPicker.root),
+  );
+
+  openDrawer({
     title: existing ? `DNS Profile "${existing.id}"` : "New Protective DNS Profile",
-    renderBody: (box) => {
-      box.appendChild(
-        el(
-          "div",
-          { className: "form-stack" },
-          fieldWrap("Profile ID *", idIn),
-          fieldWrap("Client Source Subnets (empty = all)", srcIn),
-          fieldWrap("Blocked Categories (NXDOMAIN + EDE 15)", catIn),
-          fieldWrap("Blocked Answer IPs (blocked_answer_cidrs)", blkAnsIn),
-          echSw.root,
-          snoopSw.root,
-        ),
-      );
+    subtitle: "Per-subnet DNS policy, ECH stripping, synchronous @dns_snoop_ip, and Domain/URL object bindings",
+    wide: true,
+    sections: {
+      basic: basicPane,
+      advanced: advPane,
+      basicLabel: "Basic",
+      advancedLabel: "Domain & URL Objects",
     },
     onSubmit: () => {
       if (!idIn.value.trim()) {
@@ -209,6 +301,9 @@ function svOpenDnsProfileModal(existing: DnsProfileConfig | null, idx: number | 
         blocked_answer_cidrs: parseCsvList(blkAnsIn.value),
         strip_ech_svcb: echSw.input.checked,
         enable_dns_snoop_ip: snoopSw.input.checked,
+        blocked_domain_objects: blkDomPicker.getSelected(),
+        allowed_domain_objects: alwDomPicker.getSelected(),
+        blocked_url_objects: blkUrlPicker.getSelected(),
       };
       mutateConfig((c) => {
         if (idx !== null) c.cluster_shared.ti_and_dns.dns_proxy.profiles[idx] = next;
@@ -224,7 +319,7 @@ function svOpenDsAnchorModal(existing: DnssecTrustAnchorConfig | null, idx: numb
   const algIn = numberInput(existing?.algorithm ?? 8, 1, 255);
   const dtIn = numberInput(existing?.digest_type ?? 2, 1, 4);
   const digIn = textInput(existing?.digest_hex ?? "", "HEX DS digest");
-  openModal({
+  openDrawer({
     title: existing ? `Edit DNSSEC DS Trust Anchor (${existing.zone} / ${existing.key_tag})` : "Add DNSSEC DS Trust Anchor",
     wide: true,
     renderBody: (box) => {
@@ -411,63 +506,75 @@ export function renderSecurityView(root: HTMLElement): void {
         el("div", { className: "card-head" }, el("div", { className: "card-title" }, "IPS Inspection Profiles"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => svOpenIpsProfileModal(null, null) }, svgIcon("plus"), "Add Profile")),
         ips.profiles.length === 0
           ? emptyState("No IPS profiles created", "Create an l7_guard or suricata_deep profile and bind it to firewall rules.")
-          : el(
-              "div",
-              { className: "table-wrap" },
+          : enhanceInteractiveTable(
               el(
-                "table",
-                { className: "data-table" },
-                el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Engine"), el("th", null, "Fail-Mode"), el("th", null, "Options"), el("th", null, "References"), el("th", null, "Actions"))),
+                "div",
+                { className: "table-wrap" },
                 el(
-                  "tbody",
-                  null,
-                  ...ips.profiles.map((p, i) => {
-                    const refs = ipsRefs.get(p.id) ?? [];
-                    return el(
-                      "tr",
-                      null,
-                      el("td", { className: "mono" }, el("strong", null, p.id)),
-                      el("td", null, badge(p.engine, p.engine === "l7_guard" ? "primary" : "purple")),
-                      el("td", null, badge(p.fail_mode, p.fail_mode === "closed" ? "danger" : "warn")),
-                      el("td", null, [p.enforce_protocol_on_port ? "Proto-Port" : "", p.block_tls_ech ? "Block-ECH" : "", p.force_no_fastpath ? "No-Fastpath" : ""].filter(Boolean).join(", ") || "—"),
-                      el("td", { title: refs.length > 0 ? refs.join(", ") : "Not referenced" }, refs.length > 0 ? badge(`In use (${refs.length})`, "primary") : badge("Unused", "neutral")),
-                      el(
-                        "td",
+                  "table",
+                  { className: "data-table" },
+                  el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Engine"), el("th", null, "Fail-Mode"), el("th", null, "Options / L7 Objects"), el("th", null, "References"), el("th", null, "Actions"))),
+                  el(
+                    "tbody",
+                    null,
+                    ...ips.profiles.map((p, i) => {
+                      const refs = ipsRefs.get(p.id) ?? [];
+                      const optsList = [
+                        p.enforce_protocol_on_port ? "Proto-Port" : "",
+                        p.block_tls_ech ? "Block-ECH" : "",
+                        p.force_no_fastpath ? "No-Fastpath" : "",
+                      ].filter(Boolean);
+                      const domCnt = (p.blocked_domain_objects?.length ?? 0) + (p.allowed_domain_objects?.length ?? 0);
+                      const urlCnt = (p.blocked_url_objects?.length ?? 0) + (p.allowed_url_objects?.length ?? 0);
+                      if (domCnt > 0) optsList.push(`Domains: -${p.blocked_domain_objects?.length ?? 0}/+${p.allowed_domain_objects?.length ?? 0}`);
+                      if (urlCnt > 0) optsList.push(`URLs: -${p.blocked_url_objects?.length ?? 0}/+${p.allowed_url_objects?.length ?? 0}`);
+                      return el(
+                        "tr",
                         null,
+                        el("td", { className: "mono" }, el("strong", null, p.id)),
+                        el("td", null, badge(p.engine, p.engine === "l7_guard" ? "primary" : "purple")),
+                        el("td", null, badge(p.fail_mode, p.fail_mode === "closed" ? "danger" : "warn")),
+                        el("td", { className: "cell-sub" }, optsList.join(" · ") || "—"),
+                        el("td", { title: refs.length > 0 ? refs.join(", ") : "Not referenced" }, refs.length > 0 ? badge(`In use (${refs.length})`, "primary") : badge("Unused", "neutral")),
                         el(
-                          "div",
-                          { className: "row-actions" },
-                          el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit IPS profile", onClick: () => svOpenIpsProfileModal(p, i) }, svgIcon("edit")),
+                          "td",
+                          null,
                           el(
-                            "button",
-                            {
-                              type: "button",
-                              className: "icon-btn icon-btn-danger mutating-btn",
-                              title: refs.length > 0 ? `In use by: ${refs.join(", ")}` : "Delete IPS profile",
-                              onClick: () => {
-                                if (refs.length > 0) {
-                                  showToast(`Cannot delete IPS profile "${p.id}"`, `Referenced by: ${refs.join(", ")}`, "error");
-                                  return;
-                                }
-                                openConfirmModal(
-                                  `Delete IPS profile "${p.id}"?`,
-                                  `IPS inspection profile "${p.id}" (${p.engine}) will be removed from the candidate configuration.`,
-                                  "Delete Profile",
-                                  () => {
-                                    mutateConfig((c) => { c.cluster_shared.ips.profiles.splice(i, 1); });
-                                    showToast(`IPS profile "${p.id}" deleted`, "", "info");
-                                  },
-                                );
+                            "div",
+                            { className: "row-actions" },
+                            el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit IPS profile", onClick: () => svOpenIpsProfileModal(p, i) }, svgIcon("edit")),
+                            el(
+                              "button",
+                              {
+                                type: "button",
+                                className: "icon-btn icon-btn-danger mutating-btn",
+                                title: refs.length > 0 ? `In use by: ${refs.join(", ")}` : "Delete IPS profile",
+                                onClick: () => {
+                                  if (refs.length > 0) {
+                                    showToast(`Cannot delete IPS profile "${p.id}"`, `Referenced by: ${refs.join(", ")}`, "error");
+                                    return;
+                                  }
+                                  openConfirmModal(
+                                    `Delete IPS profile "${p.id}"?`,
+                                    `IPS inspection profile "${p.id}" (${p.engine}) will be removed from the candidate configuration.`,
+                                    "Delete Profile",
+                                    () => {
+                                      mutateConfig((c) => { c.cluster_shared.ips.profiles.splice(i, 1); });
+                                      showToast(`IPS profile "${p.id}" deleted`, "", "info");
+                                    },
+                                  );
+                                },
                               },
-                            },
-                            svgIcon("trash"),
+                              svgIcon("trash"),
+                            ),
                           ),
                         ),
-                      ),
-                    );
-                  }),
+                      );
+                    }),
+                  ),
                 ),
               ),
+              { searchPlaceholder: "Filter IPS profiles…" },
             ),
       ),
     );
@@ -577,49 +684,51 @@ export function renderSecurityView(root: HTMLElement): void {
         el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Threat Intelligence Feeds (EDL / Shadow AI / JA4 / RPZ / CrowdSec)"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => svOpenTiFeedModal(null, null) }, svgIcon("plus"), "Add Feed")),
         ti.feeds.length === 0
           ? emptyState("No Threat Intelligence feeds connected", "Add HTTPS feeds for IP/CIDR blocklists, Shadow AI domains, JA4 SSLBL, or CrowdSec.")
-          : el(
-              "div",
-              { className: "table-wrap" },
+          : enhanceInteractiveTable(
               el(
-                "table",
-                { className: "data-table" },
-                el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Type"), el("th", null, "URL"), el("th", null, "Interval / Delta"), el("th", null, "Actions"))),
+                "div",
+                { className: "table-wrap" },
                 el(
-                  "tbody",
-                  null,
-                  ...ti.feeds.map((f, i) =>
-                    el(
-                      "tr",
-                      null,
-                      el("td", { className: "mono" }, el("strong", null, f.id)),
-                      el("td", null, badge(f.kind, f.kind === "edl_allow" ? "success" : f.kind === "shadow_ai" ? "purple" : "warn")),
-                      el("td", { className: "mono" }, f.url),
-                      el("td", { className: "mono" }, `${f.poll_interval_sec}s · <=${f.max_delta_percent}%`),
+                  "table",
+                  { className: "data-table" },
+                  el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Type"), el("th", null, "URL"), el("th", null, "Interval / Delta"), el("th", null, "Actions"))),
+                  el(
+                    "tbody",
+                    null,
+                    ...ti.feeds.map((f, i) =>
                       el(
-                        "td",
+                        "tr",
                         null,
+                        el("td", { className: "mono" }, el("strong", null, f.id)),
+                        el("td", null, badge(f.kind, f.kind === "edl_allow" ? "success" : f.kind === "shadow_ai" ? "purple" : "warn")),
+                        el("td", { className: "mono" }, f.url),
+                        el("td", { className: "mono" }, `${f.poll_interval_sec}s · <=${f.max_delta_percent}%`),
                         el(
-                          "div",
-                          { className: "row-actions" },
-                          el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit TI feed", onClick: () => svOpenTiFeedModal(f, i) }, svgIcon("edit")),
+                          "td",
+                          null,
                           el(
-                            "button",
-                            {
-                              type: "button",
-                              className: "icon-btn icon-btn-danger mutating-btn",
-                              title: "Delete TI feed",
-                              onClick: () =>
-                                openConfirmModal(
-                                  `Delete Threat Intel feed "${f.id}"?`,
-                                  `Feed "${f.id}" (${f.kind}) will be removed from the candidate configuration.`,
-                                  "Delete Feed",
-                                  () => {
-                                    mutateConfig((c) => { c.cluster_shared.ti_and_dns.feeds.splice(i, 1); });
-                                    showToast(`Feed "${f.id}" deleted`, "", "info");
-                                  },
-                                ),
-                            },
-                            svgIcon("trash"),
+                            "div",
+                            { className: "row-actions" },
+                            el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit TI feed", onClick: () => svOpenTiFeedModal(f, i) }, svgIcon("edit")),
+                            el(
+                              "button",
+                              {
+                                type: "button",
+                                className: "icon-btn icon-btn-danger mutating-btn",
+                                title: "Delete TI feed",
+                                onClick: () =>
+                                  openConfirmModal(
+                                    `Delete Threat Intel feed "${f.id}"?`,
+                                    `Feed "${f.id}" (${f.kind}) will be removed from the candidate configuration.`,
+                                    "Delete Feed",
+                                    () => {
+                                      mutateConfig((c) => { c.cluster_shared.ti_and_dns.feeds.splice(i, 1); });
+                                      showToast(`Feed "${f.id}" deleted`, "", "info");
+                                    },
+                                  ),
+                              },
+                              svgIcon("trash"),
+                            ),
                           ),
                         ),
                       ),
@@ -627,6 +736,7 @@ export function renderSecurityView(root: HTMLElement): void {
                   ),
                 ),
               ),
+              { searchPlaceholder: "Filter TI feeds…" },
             ),
       ),
     );
@@ -794,56 +904,67 @@ export function renderSecurityView(root: HTMLElement): void {
         el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Per-VLAN / Per-Subnet DNS Filtering Profiles"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => svOpenDnsProfileModal(null, null) }, svgIcon("plus"), "Add DNS Profile")),
         dns.profiles.length === 0
           ? emptyState("No DNS profiles defined", "Configure per-subnet domain filtering and ECH strip policies for LAN, Guest, and Servers.")
-          : el(
-              "div",
-              { className: "table-wrap" },
+          : enhanceInteractiveTable(
               el(
-                "table",
-                { className: "data-table" },
-                el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Client Subnets"), el("th", null, "Blocked Categories"), el("th", null, "Options"), el("th", null, "Actions"))),
+                "div",
+                { className: "table-wrap" },
                 el(
-                  "tbody",
-                  null,
-                  ...dns.profiles.map((p, i) =>
-                    el(
-                      "tr",
-                      null,
-                      el("td", { className: "mono" }, el("strong", null, p.id)),
-                      el("td", { className: "mono" }, p.source_cidrs.join(", ") || "catch-all"),
-                      el("td", { className: "mono" }, p.block_categories.join(", ") || "—"),
-                      el("td", null, [p.strip_ech_svcb ? "ECH-Strip" : "", p.enable_dns_snoop_ip ? "DNS-Snoop" : ""].filter(Boolean).join(", ") || "—"),
-                      el(
-                        "td",
+                  "table",
+                  { className: "data-table" },
+                  el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Client Subnets"), el("th", null, "Blocked Categories"), el("th", null, "Options / Objects"), el("th", null, "Actions"))),
+                  el(
+                    "tbody",
+                    null,
+                    ...dns.profiles.map((p, i) => {
+                      const optsList = [
+                        p.strip_ech_svcb ? "ECH-Strip" : "",
+                        p.enable_dns_snoop_ip ? "DNS-Snoop" : "",
+                      ].filter(Boolean);
+                      const domCnt = (p.blocked_domain_objects?.length ?? 0) + (p.allowed_domain_objects?.length ?? 0);
+                      const urlCnt = p.blocked_url_objects?.length ?? 0;
+                      if (domCnt > 0) optsList.push(`Domains: -${p.blocked_domain_objects?.length ?? 0}/+${p.allowed_domain_objects?.length ?? 0}`);
+                      if (urlCnt > 0) optsList.push(`URLs: -${urlCnt}`);
+                      return el(
+                        "tr",
                         null,
+                        el("td", { className: "mono" }, el("strong", null, p.id)),
+                        el("td", { className: "mono" }, p.source_cidrs.join(", ") || "catch-all"),
+                        el("td", { className: "mono" }, p.block_categories.join(", ") || "—"),
+                        el("td", { className: "cell-sub" }, optsList.join(" · ") || "—"),
                         el(
-                          "div",
-                          { className: "row-actions" },
-                          el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit DNS profile", onClick: () => svOpenDnsProfileModal(p, i) }, svgIcon("edit")),
+                          "td",
+                          null,
                           el(
-                            "button",
-                            {
-                              type: "button",
-                              className: "icon-btn icon-btn-danger mutating-btn",
-                              title: "Delete DNS profile",
-                              onClick: () =>
-                                openConfirmModal(
-                                  `Delete DNS filtering profile "${p.id}"?`,
-                                  `Protective DNS profile "${p.id}" will be removed from the candidate configuration.`,
-                                  "Delete Profile",
-                                  () => {
-                                    mutateConfig((c) => { c.cluster_shared.ti_and_dns.dns_proxy.profiles.splice(i, 1); });
-                                    showToast(`DNS profile "${p.id}" deleted`, "", "info");
-                                  },
-                                ),
-                            },
-                            svgIcon("trash"),
+                            "div",
+                            { className: "row-actions" },
+                            el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit DNS profile", onClick: () => svOpenDnsProfileModal(p, i) }, svgIcon("edit")),
+                            el(
+                              "button",
+                              {
+                                type: "button",
+                                className: "icon-btn icon-btn-danger mutating-btn",
+                                title: "Delete DNS profile",
+                                onClick: () =>
+                                  openConfirmModal(
+                                    `Delete DNS filtering profile "${p.id}"?`,
+                                    `Protective DNS profile "${p.id}" will be removed from the candidate configuration.`,
+                                    "Delete Profile",
+                                    () => {
+                                      mutateConfig((c) => { c.cluster_shared.ti_and_dns.dns_proxy.profiles.splice(i, 1); });
+                                      showToast(`DNS profile "${p.id}" deleted`, "", "info");
+                                    },
+                                  ),
+                              },
+                              svgIcon("trash"),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
+                      );
+                    }),
                   ),
                 ),
               ),
+              { searchPlaceholder: "Filter DNS profiles…" },
             ),
       ),
     );
@@ -1338,7 +1459,7 @@ export function renderVpnHaView(root: HTMLElement, actions: VpnHaActions): void 
       const rpSw = toggleSwitch("Enable post-quantum PSK rotation via Rosenpass", wg?.rosenpass_enabled ?? false);
       const keyGenNotice = el("div", { className: "cell-sub mono" });
 
-      openModal({
+      openDrawer({
         title: existing ? `WireGuard Tunnel ${existing.name}` : "New WireGuard Tunnel",
         wide: true,
         renderBody: (box) => {
@@ -1449,7 +1570,7 @@ export function renderVpnHaView(root: HTMLElement, actions: VpnHaActions): void 
         existingPeer?.rosenpass_peer_id ?? "",
         parentRpEnabled ? "Required when Rosenpass enabled (e.g. branch-01)" : "Rosenpass peer ID (opt.)",
       );
-      openModal({
+      openDrawer({
         title: existingPeer ? "Edit WireGuard Peer" : "Add WireGuard Peer",
         renderBody: (box) => {
           box.appendChild(
@@ -1525,7 +1646,7 @@ export function renderVpnHaView(root: HTMLElement, actions: VpnHaActions): void 
         wg.rosenpass_enabled ? "Required Rosenpass Peer ID" : "Optional Rosenpass Peer ID",
       );
 
-      openModal({
+      openDrawer({
         title: `Provision WireGuard Client on ${targetIface.name}`,
         subtitle: "Generates an ephemeral X25519 client keypair on the appliance, adds the peer to candidate config, and displays a one-time .conf & Strict-CSP SVG QR code",
         wide: true,
@@ -1715,7 +1836,7 @@ export function renderVpnHaView(root: HTMLElement, actions: VpnHaActions): void 
           wgCard.appendChild(
             el(
               "div",
-              { className: "card form-stack" },
+              { className: "sub-panel form-stack" },
               el(
                 "div",
                 { className: "card-head" },
@@ -1913,7 +2034,7 @@ export function renderVpnHaView(root: HTMLElement, actions: VpnHaActions): void 
       const pskIn = textInput(existing?.psk_secret_ref ?? "", "secret:ipsec_hq_psk");
       const generatedPskBox = el("div", { className: "form-stack hidden" });
 
-      openModal({
+      openDrawer({
         title: existing ? `IPsec Tunnel "${existing.id}"` : "New Site-to-Site IPsec Tunnel",
         wide: true,
         renderBody: (box) => {
@@ -2113,51 +2234,53 @@ export function renderVpnHaView(root: HTMLElement, actions: VpnHaActions): void 
         enSw.root,
         ipsec.tunnels.length === 0
           ? emptyState("No IPsec tunnels configured", "Add an XFRM interface under \"Network\" and bind it to an IPsec tunnel.")
-          : el(
-              "div",
-              { className: "table-wrap" },
+          : enhanceInteractiveTable(
               el(
-                "table",
-                { className: "data-table" },
-                el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "XFRM"), el("th", null, "Endpoints"), el("th", null, "Local ↔ Remote TS"), el("th", null, "Ciphers"), el("th", null, "PSK Ref"), el("th", null, "Actions"))),
+                "div",
+                { className: "table-wrap" },
                 el(
-                  "tbody",
-                  null,
-                  ...ipsec.tunnels.map((t, i) =>
-                    el(
-                      "tr",
-                      null,
-                      el("td", { className: "mono" }, el("strong", null, t.id)),
-                      el("td", { className: "mono" }, t.xfrm_interface),
-                      el("td", { className: "mono" }, `${t.local_addrs.join(",")} → ${t.remote_addrs.join(",")}`),
-                      el("td", { className: "mono" }, `${t.local_ts.join(",")} ↔ ${t.remote_ts.join(",")}`),
-                      el("td", { className: "mono" }, t.esp_proposals),
-                      el("td", { className: "mono cell-sub" }, t.psk_secret_ref ?? "—"),
+                  "table",
+                  { className: "data-table" },
+                  el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "XFRM"), el("th", null, "Endpoints"), el("th", null, "Local ↔ Remote TS"), el("th", null, "Ciphers"), el("th", null, "PSK Ref"), el("th", null, "Actions"))),
+                  el(
+                    "tbody",
+                    null,
+                    ...ipsec.tunnels.map((t, i) =>
                       el(
-                        "td",
+                        "tr",
                         null,
+                        el("td", { className: "mono" }, el("strong", null, t.id)),
+                        el("td", { className: "mono" }, t.xfrm_interface),
+                        el("td", { className: "mono" }, `${t.local_addrs.join(",")} → ${t.remote_addrs.join(",")}`),
+                        el("td", { className: "mono" }, `${t.local_ts.join(",")} ↔ ${t.remote_ts.join(",")}`),
+                        el("td", { className: "mono" }, t.esp_proposals),
+                        el("td", { className: "mono cell-sub" }, t.psk_secret_ref ?? "—"),
                         el(
-                          "div",
-                          { className: "row-actions" },
-                          el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit IPsec tunnel", onClick: () => openIpsecModal(t, i) }, svgIcon("edit")),
+                          "td",
+                          null,
                           el(
-                            "button",
-                            {
-                              type: "button",
-                              className: "icon-btn icon-btn-danger mutating-btn",
-                              title: "Delete IPsec tunnel",
-                              onClick: () =>
-                                openConfirmModal(
-                                  `Delete IPsec tunnel "${t.id}"?`,
-                                  `Site-to-Site IPsec tunnel "${t.id}" (${t.xfrm_interface}) will be removed from the candidate configuration.`,
-                                  "Delete Tunnel",
-                                  () => {
-                                    mutateConfig((c) => { c.cluster_shared.ipsec.tunnels.splice(i, 1); });
-                                    showToast(`IPsec tunnel "${t.id}" deleted`, "", "info");
-                                  },
-                                ),
-                            },
-                            svgIcon("trash"),
+                            "div",
+                            { className: "row-actions" },
+                            el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit IPsec tunnel", onClick: () => openIpsecModal(t, i) }, svgIcon("edit")),
+                            el(
+                              "button",
+                              {
+                                type: "button",
+                                className: "icon-btn icon-btn-danger mutating-btn",
+                                title: "Delete IPsec tunnel",
+                                onClick: () =>
+                                  openConfirmModal(
+                                    `Delete IPsec tunnel "${t.id}"?`,
+                                    `Site-to-Site IPsec tunnel "${t.id}" (${t.xfrm_interface}) will be removed from the candidate configuration.`,
+                                    "Delete Tunnel",
+                                    () => {
+                                      mutateConfig((c) => { c.cluster_shared.ipsec.tunnels.splice(i, 1); });
+                                      showToast(`IPsec tunnel "${t.id}" deleted`, "", "info");
+                                    },
+                                  ),
+                              },
+                              svgIcon("trash"),
+                            ),
                           ),
                         ),
                       ),
@@ -2165,6 +2288,7 @@ export function renderVpnHaView(root: HTMLElement, actions: VpnHaActions): void 
                   ),
                 ),
               ),
+              { searchPlaceholder: "Filter IPsec tunnels…" },
             ),
       ),
     );

@@ -10,8 +10,8 @@ pub mod reassembly;
 pub mod tls_quic_ja4;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::BuildHasher as _;
 use std::net::IpAddr;
 use std::os::unix::net::UnixDatagram;
@@ -102,6 +102,8 @@ pub struct L7GuardEngine {
     domain_filter: Arc<HotDomainFilter>,
     blocked_ja4: BTreeSet<String>,
     bypass_allowed_alpns: BTreeSet<String>,
+    domain_objects: BTreeMap<String, Vec<String>>,
+    url_objects: BTreeMap<String, Vec<String>>,
 }
 
 impl L7GuardEngine {
@@ -128,11 +130,23 @@ impl L7GuardEngine {
             domain_filter,
             blocked_ja4: BTreeSet::new(),
             bypass_allowed_alpns,
+            domain_objects: BTreeMap::new(),
+            url_objects: BTreeMap::new(),
         }
     }
 
     pub fn update_config(&mut self, cfg: IpsConfig) {
         self.cfg = cfg;
+    }
+
+    /// Обновляет скомпилированные объекты `Domain` и `URL` для привязки к `IpsProfileConfig`.
+    pub fn update_l7_objects(
+        &mut self,
+        domains: BTreeMap<String, Vec<String>>,
+        urls: BTreeMap<String, Vec<String>>,
+    ) {
+        self.domain_objects = domains;
+        self.url_objects = urls;
     }
 
     pub fn add_blocked_ja4(&mut self, ja4: impl Into<String>) {
@@ -1079,6 +1093,30 @@ impl L7GuardEngine {
                                     }
                                 }
                             }
+                        } else if (!profile.blocked_url_objects.is_empty()
+                            || !profile.blocked_domain_objects.is_empty())
+                            && let Some((http_host, http_path)) =
+                                extract_cleartext_http_host_and_path(assembled)
+                        {
+                            if let Some(reason) = Self::check_l7_host_path_policy_maps(
+                                &self.domain_objects,
+                                &self.url_objects,
+                                profile,
+                                &http_host,
+                                Some(&http_path),
+                            ) {
+                                st.dropped_permanently = true;
+                                st.sni = Some(http_host);
+                                st.compact_for_terminal();
+                                TcpStepOutcome::DropReason {
+                                    reason,
+                                    alpn: Some("http/1.1".to_owned()),
+                                    ja4s: None,
+                                    ja4x: None,
+                                }
+                            } else {
+                                TcpStepOutcome::AcceptNoMark
+                            }
                         } else {
                             TcpStepOutcome::AcceptNoMark
                         }
@@ -1143,6 +1181,30 @@ impl L7GuardEngine {
                                     }
                                 }
                                 TlsStreamParseResult::NeedMoreData => TcpStepOutcome::AcceptNoMark,
+                            }
+                        } else if (!profile.blocked_url_objects.is_empty()
+                            || !profile.blocked_domain_objects.is_empty())
+                            && let Some((http_host, http_path)) =
+                                extract_cleartext_http_host_and_path(assembled)
+                        {
+                            if let Some(reason) = Self::check_l7_host_path_policy_maps(
+                                &self.domain_objects,
+                                &self.url_objects,
+                                profile,
+                                &http_host,
+                                Some(&http_path),
+                            ) {
+                                st.dropped_permanently = true;
+                                st.sni = Some(http_host);
+                                st.compact_for_terminal();
+                                TcpStepOutcome::DropReason {
+                                    reason,
+                                    alpn: Some("http/1.1".to_owned()),
+                                    ja4s: None,
+                                    ja4x: None,
+                                }
+                            } else {
+                                TcpStepOutcome::AcceptNoMark
                             }
                         } else {
                             TcpStepOutcome::AcceptNoMark
@@ -1283,18 +1345,126 @@ impl L7GuardEngine {
                 None,
             ));
         }
-        if let Some(sni) = &ch.sni
-            && let Some(m) = self.domain_filter.lookup(sni)
-        {
-            return Some(self.drop_with_event(
-                pkt,
-                &format!("sni_ti_blocked:{}:{}", m.feed_id, m.matched_suffix),
-                Some(sni.clone()),
-                ch.alpns.first().cloned(),
-                Some(ch.ja4.clone()),
-                None,
-                None,
-            ));
+        if let Some(sni) = &ch.sni {
+            if self.is_l7_host_path_allowed(profile, sni, None) {
+                return None;
+            }
+            if let Some(reason) = self.check_l7_host_path_policy(profile, sni, None) {
+                return Some(self.drop_with_event(
+                    pkt,
+                    &reason,
+                    Some(sni.clone()),
+                    ch.alpns.first().cloned(),
+                    Some(ch.ja4.clone()),
+                    None,
+                    None,
+                ));
+            }
+            if let Some(m) = self.domain_filter.lookup(sni) {
+                return Some(self.drop_with_event(
+                    pkt,
+                    &format!("sni_ti_blocked:{}:{}", m.feed_id, m.matched_suffix),
+                    Some(sni.clone()),
+                    ch.alpns.first().cloned(),
+                    Some(ch.ja4.clone()),
+                    None,
+                    None,
+                ));
+            }
+        }
+        None
+    }
+
+    fn is_l7_host_path_allowed(
+        &self,
+        profile: &IpsProfileConfig,
+        host: &str,
+        path: Option<&str>,
+    ) -> bool {
+        Self::is_l7_host_path_allowed_maps(
+            &self.domain_objects,
+            &self.url_objects,
+            profile,
+            host,
+            path,
+        )
+    }
+
+    fn is_l7_host_path_allowed_maps(
+        domain_objects: &BTreeMap<String, Vec<String>>,
+        url_objects: &BTreeMap<String, Vec<String>>,
+        profile: &IpsProfileConfig,
+        host: &str,
+        path: Option<&str>,
+    ) -> bool {
+        for obj_id in &profile.allowed_domain_objects {
+            if let Some(doms) = domain_objects.get(obj_id)
+                && doms.iter().any(|p| domain_matches_pattern(host, p))
+            {
+                return true;
+            }
+        }
+        for obj_id in &profile.allowed_url_objects {
+            if let Some(urls) = url_objects.get(obj_id)
+                && urls.iter().any(|p| url_pattern_matches(p, host, path))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn check_l7_host_path_policy(
+        &self,
+        profile: &IpsProfileConfig,
+        host: &str,
+        path: Option<&str>,
+    ) -> Option<String> {
+        Self::check_l7_host_path_policy_maps(
+            &self.domain_objects,
+            &self.url_objects,
+            profile,
+            host,
+            path,
+        )
+    }
+
+    fn check_l7_host_path_policy_maps(
+        domain_objects: &BTreeMap<String, Vec<String>>,
+        url_objects: &BTreeMap<String, Vec<String>>,
+        profile: &IpsProfileConfig,
+        host: &str,
+        path: Option<&str>,
+    ) -> Option<String> {
+        for obj_id in &profile.allowed_domain_objects {
+            if let Some(doms) = domain_objects.get(obj_id)
+                && doms.iter().any(|p| domain_matches_pattern(host, p))
+            {
+                return None;
+            }
+        }
+        for obj_id in &profile.allowed_url_objects {
+            if let Some(urls) = url_objects.get(obj_id)
+                && urls.iter().any(|p| url_pattern_matches(p, host, path))
+            {
+                return None;
+            }
+        }
+        for obj_id in &profile.blocked_domain_objects {
+            if let Some(doms) = domain_objects.get(obj_id)
+                && doms.iter().any(|p| domain_matches_pattern(host, p))
+            {
+                let kind = if path.is_some() { "http" } else { "sni" };
+                return Some(format!("{kind}_domain_object_blocked:{obj_id}"));
+            }
+        }
+        for obj_id in &profile.blocked_url_objects {
+            if let Some(urls) = url_objects.get(obj_id)
+                && urls.iter().any(|p| url_pattern_matches(p, host, path))
+            {
+                let kind = if path.is_some() { "http" } else { "sni" };
+                return Some(format!("{kind}_url_object_blocked:{obj_id}"));
+            }
         }
         None
     }
@@ -1474,6 +1644,20 @@ impl ShardedL7Guard {
         }
     }
 
+    /// Атомарно обновляет скомпилированные объекты `Domain` и `URL` во всех шардах (`l7-objects.json`).
+    pub fn reload_l7_objects(
+        &self,
+        domains: BTreeMap<String, Vec<String>>,
+        urls: BTreeMap<String, Vec<String>>,
+    ) {
+        for shard in &self.shards {
+            let mut guard = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.update_l7_objects(domains.clone(), urls.clone());
+        }
+    }
+
     #[must_use]
     pub fn default_profile(&self) -> IpsProfileConfig {
         let cfg = self.config.load();
@@ -1487,6 +1671,7 @@ impl ShardedL7Guard {
                 enforce_protocol_on_port: true,
                 block_tls_ech: false,
                 force_no_fastpath: false,
+                ..Default::default()
             })
     }
 
@@ -1679,6 +1864,106 @@ pub fn parse_suricata_eve_line(line: &str) -> Result<SuricataEveRecord, String> 
     })
 }
 
+/// Проверяет совпадение доменного имени `host` с шаблоном (`example.com` или `*.example.com`).
+#[must_use]
+pub fn domain_matches_pattern(host: &str, pattern: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let p = pattern
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty() || p.is_empty() {
+        return false;
+    }
+    h == p || (h.len() > p.len() && h.ends_with(&p) && h.as_bytes()[h.len() - p.len() - 1] == b'.')
+}
+
+/// Проверяет совпадение пары `(host, path)` с URL-шаблоном (например `https://corp.example/admin/*` или `evil.test`).
+#[must_use]
+pub fn url_pattern_matches(pattern: &str, host: &str, path: Option<&str>) -> bool {
+    let trimmed = pattern.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let (pat_host_raw, pat_path_raw) = match without_scheme.find('/') {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, ""),
+    };
+    let pat_host = pat_host_raw
+        .split(':')
+        .next()
+        .unwrap_or(pat_host_raw)
+        .trim();
+    if !domain_matches_pattern(host, pat_host) {
+        return false;
+    }
+    if pat_path_raw.is_empty() || pat_path_raw == "/" || pat_path_raw == "/*" {
+        return true;
+    }
+    let Some(req_path) = path else {
+        return false;
+    };
+    if let Some(prefix) = pat_path_raw.strip_suffix('*') {
+        req_path.starts_with(prefix)
+    } else {
+        req_path == pat_path_raw
+    }
+}
+
+/// Безопасно извлекает `(Host, Path)` из начального фрагмента cleartext HTTP/1.x запроса (до 4096 байт).
+#[must_use]
+pub fn extract_cleartext_http_host_and_path(payload: &[u8]) -> Option<(String, String)> {
+    let slice = &payload[..payload.len().min(4096)];
+    let text = std::str::from_utf8(slice).ok()?;
+    let mut lines = text.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?;
+    if !matches!(
+        method,
+        "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH"
+    ) {
+        return None;
+    }
+    let raw_target = parts.next()?;
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    let path = if let Some(rest) = raw_target
+        .strip_prefix("http://")
+        .or_else(|| raw_target.strip_prefix("https://"))
+    {
+        rest.find('/').map_or("/", |i| &rest[i..]).to_owned()
+    } else if raw_target.starts_with('/') {
+        raw_target.to_owned()
+    } else {
+        format!("/{raw_target}")
+    };
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("host")
+        {
+            let v = val.trim();
+            let host_only = if v.starts_with('[') {
+                v.split(']').next().unwrap_or(v).trim_start_matches('[')
+            } else {
+                v.split(':').next().unwrap_or(v)
+            };
+            if !host_only.is_empty() {
+                return Some((host_only.to_ascii_lowercase(), path));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -1816,6 +2101,7 @@ mod tests {
             enforce_protocol_on_port: true,
             block_tls_ech: true,
             force_no_fastpath: false,
+            ..Default::default()
         };
         let src = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 5));
         let dst = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
@@ -2133,6 +2419,7 @@ mod tests {
             enforce_protocol_on_port: true,
             block_tls_ech: false,
             force_no_fastpath: false,
+            ..Default::default()
         };
         let src = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 50));
         let dst = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
@@ -2463,6 +2750,7 @@ mod tests {
             enforce_protocol_on_port: true,
             block_tls_ech: false,
             force_no_fastpath: false,
+            ..Default::default()
         };
         let src = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 20));
         let dst = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
@@ -2816,6 +3104,7 @@ mod tests {
             enforce_protocol_on_port: true,
             block_tls_ech: false,
             force_no_fastpath: false,
+            ..Default::default()
         };
         let filter = Arc::new(HotDomainFilter::new(SuffixRadixSnapshot::compile(&[], &[])));
         let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 50));
@@ -3104,5 +3393,145 @@ mod tests {
             dropped_unilateral,
             "unilateral C2S UDP/443 flood after ClientHello without ServerHello must be dropped"
         );
+    }
+
+    #[test]
+    fn enforces_bound_domain_and_url_objects_on_tls_sni_and_cleartext_http() {
+        let filter = Arc::new(HotDomainFilter::new(SuffixRadixSnapshot::compile(&[], &[])));
+        let mut engine = L7GuardEngine::new(IpsConfig::default(), filter);
+        let mut domains = BTreeMap::new();
+        domains.insert(
+            "dom-blocked".to_owned(),
+            vec!["*.shadow-ai.example".to_owned()],
+        );
+        domains.insert(
+            "dom-allowed".to_owned(),
+            vec!["approved.shadow-ai.example".to_owned()],
+        );
+        let mut urls = BTreeMap::new();
+        urls.insert(
+            "url-admin".to_owned(),
+            vec!["https://corp.example/admin/*".to_owned()],
+        );
+        engine.update_l7_objects(domains, urls);
+
+        let profile = IpsProfileConfig {
+            id: "l7-obj-profile".to_owned(),
+            engine: IpsEngine::L7Guard,
+            fail_mode: IpsFailMode::Closed,
+            enforce_protocol_on_port: true,
+            blocked_domain_objects: vec!["dom-blocked".to_owned()],
+            allowed_domain_objects: vec!["dom-allowed".to_owned()],
+            blocked_url_objects: vec!["url-admin".to_owned()],
+            ..Default::default()
+        };
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 10));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 80));
+
+        // 1. Blocked SNI via Domain object -> Drop
+        let ch_blocked = wrap_tls_record(&build_tls_client_hello_handshake(
+            "chat.shadow-ai.example",
+            &["h2"],
+            false,
+        ));
+        let dec1 = engine.inspect_packet(
+            &InspectionPacket {
+                ct_id: 901,
+                src_ip: src,
+                dst_ip: dst,
+                src_port: 41001,
+                dst_port: 443,
+                l4_proto: PROTO_TCP,
+                ttl: 64,
+                tcp_seq: 1,
+                is_reply_dir: false,
+                is_egress_wan: true,
+                current_mark: 0x0400,
+                payload: &ch_blocked,
+                now_unix: 3000,
+            },
+            &profile,
+        );
+        assert_eq!(dec1.verdict, NfqVerdict::Drop);
+        assert!(
+            dec1.event
+                .as_ref()
+                .is_some_and(|e| e.reason.contains("dom-blocked"))
+        );
+
+        // 2. Allowlisted subdomain overrides Domain block -> Accept
+        let ch_allowed = wrap_tls_record(&build_tls_client_hello_handshake(
+            "approved.shadow-ai.example",
+            &["h2"],
+            false,
+        ));
+        let dec2 = engine.inspect_packet(
+            &InspectionPacket {
+                ct_id: 902,
+                src_ip: src,
+                dst_ip: dst,
+                src_port: 41002,
+                dst_port: 443,
+                l4_proto: PROTO_TCP,
+                ttl: 64,
+                tcp_seq: 1,
+                is_reply_dir: false,
+                is_egress_wan: true,
+                current_mark: 0x0400,
+                payload: &ch_allowed,
+                now_unix: 3001,
+            },
+            &profile,
+        );
+        assert_eq!(dec2.verdict, NfqVerdict::Accept);
+
+        // 3. Cleartext HTTP matching URL object path prefix -> Drop
+        let http_blocked = b"GET /admin/secrets HTTP/1.1\r\nHost: corp.example\r\n\r\n";
+        let dec3 = engine.inspect_packet(
+            &InspectionPacket {
+                ct_id: 903,
+                src_ip: src,
+                dst_ip: dst,
+                src_port: 41003,
+                dst_port: 80,
+                l4_proto: PROTO_TCP,
+                ttl: 64,
+                tcp_seq: 1,
+                is_reply_dir: false,
+                is_egress_wan: true,
+                current_mark: 0x0400,
+                payload: http_blocked,
+                now_unix: 3002,
+            },
+            &profile,
+        );
+        assert_eq!(dec3.verdict, NfqVerdict::Drop);
+        assert!(
+            dec3.event
+                .as_ref()
+                .is_some_and(|e| e.reason.contains("url-admin"))
+        );
+
+        // 4. Cleartext HTTP on non-blocked path -> Accept
+        let http_ok = b"GET /public/index.html HTTP/1.1\r\nHost: corp.example\r\n\r\n";
+        let dec4 = engine.inspect_packet(
+            &InspectionPacket {
+                ct_id: 904,
+                src_ip: src,
+                dst_ip: dst,
+                src_port: 41004,
+                dst_port: 80,
+                l4_proto: PROTO_TCP,
+                ttl: 64,
+                tcp_seq: 1,
+                is_reply_dir: false,
+                is_egress_wan: true,
+                current_mark: 0x0400,
+                payload: http_ok,
+                now_unix: 3003,
+            },
+            &profile,
+        );
+        assert_eq!(dec4.verdict, NfqVerdict::Accept);
     }
 }

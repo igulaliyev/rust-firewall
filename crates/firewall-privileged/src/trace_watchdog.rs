@@ -10,16 +10,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use firewall_bpf_sys::RingBufConsumer;
+use firewall_diag::TracerouteReportDto;
 use firewall_netlink::{
-    CompiledNftTable, NetlinkProto, NetlinkSocket, NftCompileEnv, NftNetlinkClient, NftraceEvent,
-    NftraceFilter, WgDeviceRuntimeStatus, compile_policy_to_nft, decode_nftrace_event,
-    iter_nlmsgs_lazy,
+    CompiledNftTable, KernelRouteEntryDto, KernelRpdbRuleDto, NeighborEntryDto, NetlinkProto,
+    NetlinkSocket, NftCompileEnv, NftNetlinkClient, NftraceEvent, NftraceFilter, RuleHitCounterDto,
+    WgDeviceRuntimeStatus, compile_policy_to_nft, decode_nftrace_event, iter_nlmsgs_lazy,
     uapi::{NFNL_SUBSYS_NFTABLES, NFNLGRP_NFTRACE, NFT_MSG_TRACE, nfnl_msg_type},
 };
 use firewall_services::{
     BridgeBindingTable, DhcpLeaseRecord, IpsecSaRuntimeStatus, WanGatewayRuntimeStatus,
 };
-use firewall_telemetry::{EbpfRttSample, EbpfRttTracker};
+use firewall_telemetry::{EbpfRttSample, EbpfRttTracker, SecurityEvent};
 use policy_ir::PolicyIr;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -83,6 +84,10 @@ pub struct PrivilegedRuntimeStatusDto {
     #[serde(default)]
     pub kea_leases: Vec<DhcpLeaseRecord>,
     #[serde(default)]
+    pub kea6_leases: Vec<DhcpLeaseRecord>,
+    #[serde(default)]
+    pub recent_security_events: Vec<SecurityEvent>,
+    #[serde(default)]
     pub dai_bindings_v4_count: usize,
     #[serde(default)]
     pub ndp_bindings_v6_count: usize,
@@ -123,6 +128,35 @@ pub struct VpnRuntimeStatusDto {
     pub vici_reachable: bool,
 }
 
+/// Типизированная полезная нагрузка Stage 7 (`Rule Counters`, `Neighbors/FDB`, `Looking Glass`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Stage7PrivilegedData {
+    RuleCounters {
+        counters: Vec<RuleHitCounterDto>,
+    },
+    Neighbors {
+        neighbors: Vec<NeighborEntryDto>,
+    },
+    KernelRouting {
+        routes: Vec<KernelRouteEntryDto>,
+        rpdb_rules: Vec<KernelRpdbRuleDto>,
+    },
+    Traceroute {
+        report: TracerouteReportDto,
+    },
+    BirdLookingGlass {
+        available: bool,
+        command: String,
+        code: u16,
+        lines: Vec<String>,
+        detail: String,
+    },
+}
+
+/// Максимальное число хранимых событий ядра (`NFLOG` group 10 ACL + group 21 DAI) в RAM.
+pub const MAX_KERNEL_SECURITY_EVENTS: usize = 1024;
+
 /// Максимальное число хранимых образцов пассивного `TC RTT` (`OBS-04`) в RAM.
 pub const MAX_TC_RTT_SAMPLES: usize = 256;
 
@@ -159,6 +193,10 @@ pub struct SharedDataplaneState {
     pub tc_rtt_tracker: Arc<std::sync::Mutex<EbpfRttTracker>>,
     pub tc_rtt_samples: Arc<std::sync::Mutex<VecDeque<EbpfRttSample>>>,
     pub diag_pcap_frames: DiagPcapFrameQueue,
+    /// Кольцевая очередь событий безопасности ядра (`NFLOG` group 10 ACL + group 21 DAI/Rogue DHCP).
+    pub kernel_security_events: Arc<std::sync::Mutex<VecDeque<SecurityEvent>>>,
+    /// Карта `rule_id -> action ("ALLOW"|"DENY"|"DROP"|"REJECT")` активной политики для тегирования `NFLOG` group 10.
+    pub active_rule_verdicts: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
     /// Дедлайн авторизованного режима `FullPayload` PCAP (`DIAG-04`); при `None` или истечении собираются строго `<= 128`B L3/L4 заголовки.
     pub pcap_full_payload_until: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Общая таблица L2-привязок DAI/NDP (из Kea DHCP UDS и пассивного `NFLOG` group 21 snooping).
@@ -197,6 +235,8 @@ impl Default for SharedDataplaneState {
             tc_rtt_tracker: Arc::new(std::sync::Mutex::new(EbpfRttTracker::default())),
             tc_rtt_samples: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             diag_pcap_frames: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            kernel_security_events: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            active_rule_verdicts: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             pcap_full_payload_until: Arc::new(std::sync::Mutex::new(None)),
             bridge_bindings: Arc::new(std::sync::Mutex::new(BridgeBindingTable::new())),
             bridge_snoop_ctx: Arc::new(std::sync::Mutex::new(("firewall".to_owned(), Vec::new()))),

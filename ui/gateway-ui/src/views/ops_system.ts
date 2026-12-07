@@ -14,10 +14,12 @@ import {
   collapsibleCode,
   el,
   emptyState,
+  enhanceInteractiveTable,
   fieldWrap,
   meterBar,
   numberInput,
   openConfirmModal,
+  openDrawer,
   openModal,
   openOneTimeSecretModal,
   parseCsvList,
@@ -49,9 +51,11 @@ import type {
   AdminUserConfig,
   AdminUserSummary,
   AuthChannel,
+  BirdLookingGlassDto,
   BootSlotsStatusPayload,
   ClientCaPemPayload,
   ConntrackSessionDto,
+  DnsLookingGlassDto,
   DrBackupVerifyReportPayload,
   DrNicRemapSpecDto,
   DraftSemanticDiffReportDto,
@@ -59,6 +63,7 @@ import type {
   FirewallConfig,
   HardwareProfile,
   IssuedMtlsCertPayload,
+  KernelRoutingSnapshotDto,
   L4Proto,
   NamedDraftDto,
   NavSectionId,
@@ -70,6 +75,7 @@ import type {
   PwruDropRecordDto,
   SshMode,
   SupportBundleManifestDto,
+  TracerouteReportDto,
   WebAuthProfile,
   WebAuthnCredentialSummaryDto,
   WebAuthnCredentialsPayload,
@@ -921,21 +927,24 @@ export function renderMonitorView(root: HTMLElement, actions: OpsSystemActions):
         el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Prometheus Counters (/api/v1/metrics)"), badge(`${promRows.length} metrics`, "neutral")),
         promRows.length === 0
           ? emptyState("Metrics snapshot not loaded yet", "Click \"Refresh Metrics\" to fetch Control Plane and Data Plane counters.")
-          : el(
-              "div",
-              { className: "table-wrap" },
+          : enhanceInteractiveTable(
               el(
-                "table",
-                { className: "data-table" },
-                el("thead", null, el("tr", null, el("th", null, "Metric"), el("th", null, "Value"), el("th", null, "Description"))),
+                "div",
+                { className: "table-wrap" },
                 el(
-                  "tbody",
-                  null,
-                  ...promRows.map((r) =>
-                    el("tr", null, el("td", { className: "mono" }, r.name), el("td", { className: "mono" }, el("strong", null, r.value)), el("td", { className: "cell-sub" }, r.help || "—")),
+                  "table",
+                  { className: "data-table" },
+                  el("thead", null, el("tr", null, el("th", null, "Metric"), el("th", null, "Value"), el("th", null, "Description"))),
+                  el(
+                    "tbody",
+                    null,
+                    ...promRows.map((r) =>
+                      el("tr", null, el("td", { className: "mono" }, r.name), el("td", { className: "mono" }, el("strong", null, r.value)), el("td", { className: "cell-sub" }, r.help || "—")),
+                    ),
                   ),
                 ),
               ),
+              { searchPlaceholder: "Search Prometheus metrics…" },
             ),
         appState.metricsText ? collapsibleCode("Show raw Prometheus text/plain format", appState.metricsText) : null,
       ),
@@ -945,17 +954,76 @@ export function renderMonitorView(root: HTMLElement, actions: OpsSystemActions):
     const astDst = textInput(appState.decisionsFilter.dstCidr, "198.51.100.0/24 (opt.)");
     const astPort = textInput(appState.decisionsFilter.dstPort, "443 (opt.)");
     const astSni = textInput(appState.decisionsFilter.sniSuffix, "example.com (opt.)");
+    const astVerdict = selectInput(
+      [
+        { value: "", label: "Any Verdict" },
+        { value: "allow", label: "Allow / Pass" },
+        { value: "deny", label: "Deny / Drop / Block" },
+      ],
+      appState.decisionsFilter.verdict ?? "",
+    );
+    const astRuleId = textInput(appState.decisionsFilter.ruleId ?? "", "rule_id or reason (opt.)");
 
     const syncFilterState = () => {
       appState.decisionsFilter.srcCidr = astSrc.value;
       appState.decisionsFilter.dstCidr = astDst.value;
       appState.decisionsFilter.dstPort = astPort.value;
       appState.decisionsFilter.sniSuffix = astSni.value;
+      appState.decisionsFilter.verdict = astVerdict.value;
+      appState.decisionsFilter.ruleId = astRuleId.value;
     };
     astSrc.addEventListener("input", syncFilterState);
     astDst.addEventListener("input", syncFilterState);
     astPort.addEventListener("input", syncFilterState);
     astSni.addEventListener("input", syncFilterState);
+    astVerdict.addEventListener("change", syncFilterState);
+    astRuleId.addEventListener("input", syncFilterState);
+
+    const escapeCsvCell = (raw: string): string => {
+      const s = String(raw ?? "");
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const exportCsvBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "btn btn-sm btn-secondary",
+        onClick: () => {
+          const header = ["timestamp_utc", "verdict", "src_ip", "src_port", "dst_ip", "dst_port", "proto", "rule_id", "reason", "sni", "ja4"];
+          const rows = appState.decisions.map((ev) => [
+            new Date(ev.timestamp_utc_ms).toISOString(),
+            ev.verdict,
+            ev.src_ip,
+            ev.src_port !== null && ev.src_port !== undefined ? String(ev.src_port) : "",
+            ev.dst_ip,
+            ev.dst_port !== null && ev.dst_port !== undefined ? String(ev.dst_port) : "",
+            osProtoName(ev.proto),
+            ev.rule_id ?? "",
+            ev.reason ?? "",
+            ev.sni ?? "",
+            ev.ja4 ?? "",
+          ].map(escapeCsvCell).join(","));
+          triggerDownload("firewall-decisions.csv", [header.join(","), ...rows].join("\n"), "text/csv");
+          showToast(`Exported ${appState.decisions.length} event(s) to CSV`, "", "success");
+        },
+      },
+      svgIcon("download"),
+      "Export CSV",
+    );
+    const exportJsonBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "btn btn-sm btn-secondary",
+        onClick: () => {
+          triggerDownload("firewall-decisions.json", JSON.stringify(appState.decisions, null, 2), "application/json");
+          showToast(`Exported ${appState.decisions.length} event(s) to JSON`, "", "success");
+        },
+      },
+      svgIcon("download"),
+      "Export JSON",
+    );
 
     const subtitleEl = el("div", { className: "card-sub" });
     const pauseBtn = el("button", {
@@ -964,9 +1032,9 @@ export function renderMonitorView(root: HTMLElement, actions: OpsSystemActions):
       onClick: () => {
         appState.decisionsPaused = !appState.decisionsPaused;
         pauseBtn.className = appState.decisionsPaused ? "btn btn-sm btn-primary" : "btn btn-sm btn-secondary";
-        pauseBtn.textContent = appState.decisionsPaused ? "Resume" : "Pause";
+        pauseBtn.textContent = appState.decisionsPaused ? "Resume Live Tail" : "Pause Live Tail";
       },
-    }, appState.decisionsPaused ? "Resume" : "Pause");
+    }, appState.decisionsPaused ? "Resume Live Tail" : "Pause Live Tail");
 
     const applyFilterBtn = bindAsyncButton(
       el("button", { type: "button", className: "btn btn-sm btn-primary" }, svgIcon("search"), "Apply Filter AST"),
@@ -983,6 +1051,8 @@ export function renderMonitorView(root: HTMLElement, actions: OpsSystemActions):
         astDst.value = "";
         astPort.value = "";
         astSni.value = "";
+        astVerdict.value = "";
+        astRuleId.value = "";
         syncFilterState();
         await actions.refreshDecisions(null);
       },
@@ -990,135 +1060,153 @@ export function renderMonitorView(root: HTMLElement, actions: OpsSystemActions):
 
     const decisionsTableSlot = el("div");
     const renderDecisionsSlot = () => {
-      subtitleEl.textContent = `In RAM ring: ${appState.decisionsTotal} · Matched: ${appState.decisionsMatched} · No user regex (ReDoS-safe)`;
+      subtitleEl.textContent = `In RAM ring: ${appState.decisionsTotal} · Matched: ${appState.decisionsMatched} · NFLOG (ACL/DAI) + IPS + DNS Live Tail`;
       clearEl(decisionsTableSlot);
       if (appState.decisions.length === 0) {
         decisionsTableSlot.appendChild(
           emptyState(
             "No decision events in RAM ring",
-            "Start the `firewall-agent --telemetry` collector and send L7 Guard / IPS / DNS Proxy traffic, or relax Filter AST conditions.",
+            "Start the `firewall-agent --telemetry` collector or trigger kernel NFLOG ACL/DAI, IPS, or DNS Proxy events, or relax Filter AST conditions.",
           ),
         );
         return;
       }
       decisionsTableSlot.appendChild(
-        el(
-          "div",
-          { className: "table-wrap" },
+        enhanceInteractiveTable(
           el(
-            "table",
-            { className: "data-table" },
+            "div",
+            { className: "table-wrap" },
             el(
-              "thead",
-              null,
+              "table",
+              { className: "data-table" },
               el(
-                "tr",
+                "thead",
                 null,
-                el("th", null, "Time (UTC)"),
-                el("th", null, "Verdict"),
-                el("th", null, "Flow (Src → Dst)"),
-                el("th", null, "Protocol"),
-                el("th", null, "Rule / Reason / SNI"),
-                el("th", null, "Safe Actions"),
-              ),
-            ),
-            el(
-              "tbody",
-              null,
-              ...appState.decisions.map((ev) => {
-                const isAllow = ev.verdict.toLowerCase().includes("allow") || ev.verdict.toLowerCase().includes("pass");
-                return el(
+                el(
                   "tr",
                   null,
-                  el("td", { className: "mono cell-sub" }, new Date(ev.timestamp_utc_ms).toISOString().replace("T", " ").slice(0, 19)),
-                  el("td", null, badge(ev.verdict.toUpperCase(), isAllow ? "success" : "danger")),
-                  el("td", { className: "mono" }, `${ev.src_ip}${ev.src_port ? `:${ev.src_port}` : ""} → ${ev.dst_ip}${ev.dst_port ? `:${ev.dst_port}` : ""}`),
-                  el("td", null, badge(osProtoName(ev.proto), "neutral")),
-                  el(
-                    "td",
+                  el("th", null, "Time (UTC)"),
+                  el("th", null, "Verdict"),
+                  el("th", null, "Flow (Src → Dst)"),
+                  el("th", null, "Protocol"),
+                  el("th", null, "Rule / Reason / SNI"),
+                  el("th", null, "Quick Actions"),
+                ),
+              ),
+              el(
+                "tbody",
+                null,
+                ...appState.decisions.map((ev) => {
+                  const isAllow = ev.verdict.toLowerCase().includes("allow") || ev.verdict.toLowerCase().includes("pass");
+                  const srcCidr = ev.src_ip.includes(":") ? `${ev.src_ip}/128` : `${ev.src_ip}/32`;
+                  return el(
+                    "tr",
                     null,
+                    el("td", { className: "mono cell-sub" }, new Date(ev.timestamp_utc_ms).toISOString().replace("T", " ").slice(0, 19)),
+                    el("td", null, badge(ev.verdict.toUpperCase(), isAllow ? "success" : "danger")),
+                    el("td", { className: "mono" }, `${ev.src_ip}${ev.src_port ? `:${ev.src_port}` : ""} → ${ev.dst_ip}${ev.dst_port ? `:${ev.dst_port}` : ""}`),
+                    el("td", null, badge(osProtoName(ev.proto), "neutral")),
                     el(
-                      "div",
-                      { className: "cell-stack" },
-                      el("span", { className: "mono" }, ev.rule_id ?? ev.reason ?? "—"),
-                      ev.sni || ev.ja4 ? el("span", { className: "cell-sub mono" }, [ev.sni ? `SNI: ${ev.sni}` : "", ev.ja4 ? `JA4: ${ev.ja4}` : ""].filter(Boolean).join(" · ")) : null,
-                    ),
-                  ),
-                  el(
-                    "td",
-                    null,
-                    el(
-                      "div",
-                      { className: "row-actions" },
+                      "td",
+                      null,
                       el(
-                        "button",
-                        {
-                          type: "button",
-                          className: "btn btn-xs btn-secondary",
-                          onClick: () => {
-                            appState.simulatorPrefill = {
-                              src_ip: ev.src_ip,
-                              dst_ip: ev.dst_ip,
-                              dst_port: ev.dst_port ?? undefined,
-                              proto: ev.proto === 17 ? "udp" : ev.proto === 1 ? "icmp" : ev.proto === 58 ? "icmpv6" : "tcp",
-                            };
-                            actions.navigate("diag", "simulator");
-                          },
-                        },
-                        "Simulate",
-                      ),
-                      el(
-                        "button",
-                        {
-                          type: "button",
-                          className: "btn btn-xs btn-secondary mutating-btn",
-                          onClick: () => {
-                            const cfgCur = appState.workingConfig;
-                            const baseId = `staged_${ev.src_ip.replace(/[^a-zA-Z0-9]/g, "_")}_${ev.dst_port ?? "any"}`;
-                            let ruleId = baseId;
-                            let suffix = 2;
-                            while (cfgCur.cluster_shared.rules.some((r) => r.id === ruleId)) {
-                              ruleId = `${baseId}_${suffix}`;
-                              suffix += 1;
-                            }
-                            const proto = osIpProtoToL4(ev.proto);
-                            const inZone = osInferZoneForIp(cfgCur, ev.src_ip, "internal");
-                            const outZone = osInferZoneForIp(cfgCur, ev.dst_ip, "external");
-                            mutateConfig((c) => {
-                              const rule = makeDefaultRule(ruleId);
-                              rule.family = ev.src_ip.includes(":") ? "ipv6" : "ipv4";
-                              rule.ingress_zone = inZone;
-                              rule.egress_zone = outZone;
-                              rule.source = { cidr: ev.src_ip.includes(":") ? `${ev.src_ip}/128` : `${ev.src_ip}/32` };
-                              rule.destination = { cidr: ev.dst_ip.includes(":") ? `${ev.dst_ip}/128` : `${ev.dst_ip}/32` };
-                              rule.protocol = proto;
-                              rule.destination_ports =
-                                ev.dst_port && (proto === "tcp" || proto === "udp" || proto === "sctp")
-                                  ? [{ start: ev.dst_port, end: ev.dst_port }]
-                                  : [];
-                              rule.action = isAllow ? "deny" : "allow";
-                              c.cluster_shared.rules.push(rule);
-                            }, { renderWorkspace: false });
-                            showToast(`Rule "${ruleId}" (${inZone} → ${outZone}) added to candidate (unapplied)`, "Review and apply via Staging → Commit-Confirm", "info");
-                          },
-                        },
-                        "Rule → Draft",
-                      ),
-                      el(
-                        "button",
-                        {
-                          type: "button",
-                          className: "btn btn-xs btn-danger-outline mutating-btn",
-                          onClick: () => actions.openEmergencyRevoke(ev.src_ip.includes(":") ? `${ev.src_ip}/128` : `${ev.src_ip}/32`),
-                        },
-                        "Block IP",
+                        "div",
+                        { className: "cell-stack" },
+                        el("span", { className: "mono" }, ev.rule_id ?? ev.reason ?? "—"),
+                        ev.sni || ev.ja4 ? el("span", { className: "cell-sub mono" }, [ev.sni ? `SNI: ${ev.sni}` : "", ev.ja4 ? `JA4: ${ev.ja4}` : ""].filter(Boolean).join(" · ")) : null,
                       ),
                     ),
-                  ),
-                );
-              }),
+                    el(
+                      "td",
+                      null,
+                      el(
+                        "div",
+                        { className: "row-actions" },
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "btn btn-xs btn-ghost",
+                            title: `Filter live log tail by ${srcCidr}`,
+                            onClick: () => {
+                              astSrc.value = srcCidr;
+                              syncFilterState();
+                              void actions.refreshDecisions(buildDecisionsFilterAst(appState.decisionsFilter));
+                            },
+                          },
+                          "Filter Src",
+                        ),
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "btn btn-xs btn-secondary",
+                            onClick: () => {
+                              appState.simulatorPrefill = {
+                                src_ip: ev.src_ip,
+                                dst_ip: ev.dst_ip,
+                                dst_port: ev.dst_port ?? undefined,
+                                proto: ev.proto === 17 ? "udp" : ev.proto === 1 ? "icmp" : ev.proto === 58 ? "icmpv6" : "tcp",
+                              };
+                              actions.navigate("diag", "simulator");
+                            },
+                          },
+                          "Simulate",
+                        ),
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "btn btn-xs btn-secondary mutating-btn",
+                            onClick: () => {
+                              const cfgCur = appState.workingConfig;
+                              const baseId = `staged_${ev.src_ip.replace(/[^a-zA-Z0-9]/g, "_")}_${ev.dst_port ?? "any"}`;
+                              let ruleId = baseId;
+                              let suffix = 2;
+                              while (cfgCur.cluster_shared.rules.some((r) => r.id === ruleId)) {
+                                ruleId = `${baseId}_${suffix}`;
+                                suffix += 1;
+                              }
+                              const proto = osIpProtoToL4(ev.proto);
+                              const inZone = osInferZoneForIp(cfgCur, ev.src_ip, "internal");
+                              const outZone = osInferZoneForIp(cfgCur, ev.dst_ip, "external");
+                              mutateConfig((c) => {
+                                const rule = makeDefaultRule(ruleId);
+                                rule.family = ev.src_ip.includes(":") ? "ipv6" : "ipv4";
+                                rule.ingress_zone = inZone;
+                                rule.egress_zone = outZone;
+                                rule.source = { cidr: srcCidr };
+                                rule.destination = { cidr: ev.dst_ip.includes(":") ? `${ev.dst_ip}/128` : `${ev.dst_ip}/32` };
+                                rule.protocol = proto;
+                                rule.destination_ports =
+                                  ev.dst_port && (proto === "tcp" || proto === "udp" || proto === "sctp")
+                                    ? [{ start: ev.dst_port, end: ev.dst_port }]
+                                    : [];
+                                rule.action = isAllow ? "deny" : "allow";
+                                c.cluster_shared.rules.push(rule);
+                              }, { renderWorkspace: false });
+                              showToast(`Rule "${ruleId}" (${inZone} → ${outZone}) added to candidate (unapplied)`, "Review and apply via Staging → Commit-Confirm", "info");
+                            },
+                          },
+                          "Rule → Draft",
+                        ),
+                        el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "btn btn-xs btn-danger-outline mutating-btn",
+                            onClick: () => actions.openEmergencyRevoke(srcCidr),
+                          },
+                          "Revoke",
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              ),
             ),
           ),
+          { searchPlaceholder: "Quick search loaded events…" },
         ),
       );
       syncMutatingControls(isUiReadOnly(), canEmergencyPromoteHa());
@@ -1138,10 +1226,16 @@ export function renderMonitorView(root: HTMLElement, actions: OpsSystemActions):
           el(
             "div",
             null,
-            el("div", { className: "card-title" }, svgIcon("filter"), "Firewall, IPS & Protective DNS Decisions (Server-Side Filter AST)"),
+            el(
+              "div",
+              { className: "card-title" },
+              svgIcon("filter"),
+              "Unified Live Log Tail (ACL NFLOG · DAI · IPS · Protective DNS)",
+              badge(appState.sseStatus === "connected" && !appState.decisionsPaused ? "LIVE SSE" : "PAUSED", appState.sseStatus === "connected" && !appState.decisionsPaused ? "success" : "neutral"),
+            ),
             subtitleEl,
           ),
-          el("div", { className: "row-actions" }, pauseBtn, clearFilterBtn, applyFilterBtn),
+          el("div", { className: "row-actions" }, pauseBtn, exportCsvBtn, exportJsonBtn, clearFilterBtn, applyFilterBtn),
         ),
         el(
           "div",
@@ -1150,6 +1244,8 @@ export function renderMonitorView(root: HTMLElement, actions: OpsSystemActions):
           fieldWrap("Dst CIDR", astDst),
           fieldWrap("Dst Port", astPort),
           fieldWrap("SNI Suffix", astSni),
+          fieldWrap("Verdict", astVerdict),
+          fieldWrap("Rule ID / Reason", astRuleId),
         ),
         decisionsTableSlot,
       ),
@@ -1529,30 +1625,33 @@ export function renderMonitorView(root: HTMLElement, actions: OpsSystemActions):
           ? emptyState("Audit log not loaded", "Requires superadmin / security_admin / security_auditor role (and an up-to-date firewall-api).")
           : au.entries.length === 0
             ? emptyState("No audit entries", "Events will appear after management actions are performed.")
-            : el(
-                "div",
-                { className: "table-wrap" },
+            : enhanceInteractiveTable(
                 el(
-                  "table",
-                  { className: "data-table" },
-                  el("thead", null, el("tr", null, el("th", null, "Epoch / Seq"), el("th", null, "Time (UTC)"), el("th", null, "Actor"), el("th", null, "Event"), el("th", null, "Hash"), el("th", null, "Details"))),
+                  "div",
+                  { className: "table-wrap" },
                   el(
-                    "tbody",
-                    null,
-                    ...au.entries.map((entry) =>
-                      el(
-                        "tr",
-                        null,
-                        el("td", { className: "mono" }, `E${entry.boot_epoch} #${entry.seq}`),
-                        el("td", { className: "mono" }, new Date(entry.timestamp_utc_ms).toISOString().replace("T", " ").slice(0, 19)),
-                        el("td", null, badge(entry.actor, "primary")),
-                        el("td", null, badge(entry.event_kind, entry.event_kind.includes("revoke") || entry.event_kind.includes("force") ? "danger" : "neutral")),
-                        el("td", { className: "mono" }, entry.entry_hash_prefix),
-                        el("td", { className: "mono" }, JSON.stringify(entry.payload)),
+                    "table",
+                    { className: "data-table" },
+                    el("thead", null, el("tr", null, el("th", null, "Epoch / Seq"), el("th", null, "Time (UTC)"), el("th", null, "Actor"), el("th", null, "Event"), el("th", null, "Hash"), el("th", null, "Details"))),
+                    el(
+                      "tbody",
+                      null,
+                      ...au.entries.map((entry) =>
+                        el(
+                          "tr",
+                          null,
+                          el("td", { className: "mono" }, `E${entry.boot_epoch} #${entry.seq}`),
+                          el("td", { className: "mono" }, new Date(entry.timestamp_utc_ms).toISOString().replace("T", " ").slice(0, 19)),
+                          el("td", null, badge(entry.actor, "primary")),
+                          el("td", null, badge(entry.event_kind, entry.event_kind.includes("revoke") || entry.event_kind.includes("force") ? "danger" : "neutral")),
+                          el("td", { className: "mono" }, entry.entry_hash_prefix),
+                          el("td", { className: "mono" }, JSON.stringify(entry.payload)),
+                        ),
                       ),
                     ),
                   ),
                 ),
+                { searchPlaceholder: "Search audit trail by actor, event, payload…" },
               ),
       ),
     );
@@ -1583,6 +1682,7 @@ export function renderDiagView(root: HTMLElement, actions: OpsSystemActions): vo
     subtabBar(
       [
         { id: "simulator", label: "Packet Simulator" },
+        { id: "looking_glass", label: "Looking Glass (MTR / DNS / Routes / BIRD)" },
         { id: "probes_selfcheck", label: "Ping / TCPing Probes & Self-Check" },
         { id: "pcap", label: "RAM PCAPNG & Filter AST" },
         { id: "pwru_bundle", label: "nftrace, pwru & Support Bundle" },
@@ -1627,6 +1727,7 @@ export function renderDiagView(root: HTMLElement, actions: OpsSystemActions): vo
       })),
     ];
     const targetSel = selectInput(targetOpts, "working");
+    const evalTimeIn = textInput("", "Leave blank for now, or e.g. 2026-12-07T23:30:00Z");
     const traceHost = el("div", { className: "form-stack" });
 
     const renderTraceCard = (title: string, traceObj: EvaluationTraceDto | null): HTMLElement => {
@@ -1697,6 +1798,7 @@ export function renderDiagView(root: HTMLElement, actions: OpsSystemActions): vo
           fieldWrap("Src Port", sportIn),
           fieldWrap("Dst IP *", dstIn),
           fieldWrap("Dst Port", dportIn),
+          fieldWrap("Evaluation Time (Schedules, UTC)", evalTimeIn, "ISO-8601 UTC timestamp or Unix seconds for time-window testing"),
         ),
         el(
           "div",
@@ -1712,6 +1814,19 @@ export function renderDiagView(root: HTMLElement, actions: OpsSystemActions): vo
                 ingress_iface: iifIn.value.trim(),
                 proto: protoSel.value,
               };
+              const rawTime = evalTimeIn.value.trim();
+              if (rawTime) {
+                if (/^\d+$/.test(rawTime)) {
+                  payload.eval_unix_sec = Number.parseInt(rawTime, 10);
+                } else {
+                  const parsedMs = Date.parse(rawTime);
+                  if (!Number.isFinite(parsedMs)) {
+                    showToast("Invalid evaluation timestamp", "Use ISO-8601 UTC (e.g. 2026-12-07T14:00:00Z) or Unix seconds.", "error");
+                    return;
+                  }
+                  payload.eval_unix_sec = Math.floor(parsedMs / 1000);
+                }
+              }
               if (protoSel.value === "tcp" || protoSel.value === "udp" || protoSel.value === "sctp") {
                 if (sportIn.value.trim()) payload.src_port = parseIntOr(sportIn.value, 45000);
                 if (dportIn.value.trim()) payload.dst_port = parseIntOr(dportIn.value, 443);
@@ -1764,6 +1879,421 @@ export function renderDiagView(root: HTMLElement, actions: OpsSystemActions): vo
           ),
         ),
         traceHost,
+      ),
+    );
+  } else if (activeTab === "looking_glass") {
+    // 1. 0-Shell Traceroute / MTR
+    const trTargetIn = textInput("1.1.1.1", "Public IP or hostname (Anti-SSRF enforced)");
+    const trHopsIn = numberInput(16, 1, 32);
+    const trProbesIn = numberInput(3, 1, 5);
+    const trTimeoutIn = numberInput(800, 100, 3000);
+    const trOut = el("div", { className: "form-stack" });
+
+    root.appendChild(
+      el(
+        "section",
+        { className: "card form-stack" },
+        el(
+          "div",
+          { className: "card-head" },
+          el(
+            "div",
+            null,
+            el("div", { className: "card-title" }, svgIcon("radar"), "0-Shell Traceroute / MTR (ICMP / ICMPv6)"),
+            el("div", { className: "card-sub" }, "Pure-Rust socket probes with per-hop packet loss and Min / Avg / Max RTT under Anti-SSRF protection"),
+          ),
+        ),
+        el(
+          "div",
+          { className: "form-grid" },
+          fieldWrap("Target Host / IP *", trTargetIn),
+          fieldWrap("Max Hops (1..32)", trHopsIn),
+          fieldWrap("Probes per Hop (1..5)", trProbesIn),
+          fieldWrap("Per-Probe Timeout (ms)", trTimeoutIn),
+        ),
+        el(
+          "div",
+          null,
+          bindAsyncButton(
+            el("button", { type: "button", className: "btn btn-sm btn-primary" }, svgIcon("play"), "Run Traceroute / MTR"),
+            async () => {
+              clearEl(trOut);
+              const res = await apiFetch("/api/v1/diag/looking-glass/traceroute", "POST", {
+                target: trTargetIn.value.trim(),
+                max_hops: parseIntOr(trHopsIn.value, 16),
+                probes_per_hop: parseIntOr(trProbesIn.value, 3),
+                timeout_ms: parseIntOr(trTimeoutIn.value, 800),
+              });
+              const txt = await res.text();
+              if (!res.ok) {
+                trOut.appendChild(el("div", { className: "alert-row alert-row-danger" }, res.status === 403 ? `Blocked by Anti-SSRF: ${txt}` : txt));
+                return;
+              }
+              const rep = JSON.parse(txt) as TracerouteReportDto;
+              trOut.appendChild(
+                el(
+                  "div",
+                  { className: rep.reached ? "alert-row alert-row-ok" : "alert-row alert-row-warn" },
+                  el("strong", null, `Target ${rep.target} (${rep.resolved_ip}) — ${rep.reached ? "Reached" : "Max hops reached / partial path"}`),
+                  badge(`Mode: ${rep.mode}`, "mono"),
+                  badge(`${rep.hops.length} hops`, "primary"),
+                ),
+              );
+              if (rep.hops.length > 0) {
+                trOut.appendChild(
+                  el(
+                    "div",
+                    { className: "table-wrap" },
+                    el(
+                      "table",
+                      { className: "data-table" },
+                      el("thead", null, el("tr", null, el("th", null, "TTL"), el("th", null, "Responder IP"), el("th", null, "Loss %"), el("th", null, "Sent / Recv"), el("th", null, "Min / Avg / Max RTT (ms)"))),
+                      el(
+                        "tbody",
+                        null,
+                        ...rep.hops.map((h) =>
+                          el(
+                            "tr",
+                            null,
+                            el("td", { className: "mono" }, String(h.ttl)),
+                            el("td", { className: "mono" }, h.responder_ip ?? "* * *"),
+                            el("td", null, badge(`${h.loss_percent.toFixed(0)}%`, h.loss_percent === 0 ? "success" : h.loss_percent >= 100 ? "danger" : "warn")),
+                            el("td", { className: "mono" }, `${h.probes_sent} / ${h.probes_received}`),
+                            el(
+                              "td",
+                              { className: "mono" },
+                              h.avg_rtt_ms !== null
+                                ? `${h.min_rtt_ms?.toFixed(2) ?? "—"} / ${h.avg_rtt_ms.toFixed(2)} / ${h.max_rtt_ms?.toFixed(2) ?? "—"}`
+                                : "—",
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }
+            },
+          ),
+        ),
+        trOut,
+      ),
+    );
+
+    // 2. DNS & DNSSEC Recursor Probe
+    const dnsNameIn = textInput("cloudflare.com", "FQDN (e.g. cloudflare.com)");
+    const dnsTypeSel = selectInput(
+      ["A", "AAAA", "TXT", "MX", "NS", "CAA", "HTTPS", "DNSKEY", "DS", "SOA"].map((t) => ({ value: t, label: t })),
+      "A",
+    );
+    const dnsModeSel = selectInput(
+      [
+        { value: "recursor", label: "Built-In Safe-Rust DNSSEC Recursor" },
+        { value: "proxy_upstream", label: "Upstream / Custom Resolver (UDP/TCP)" },
+      ],
+      "recursor",
+    );
+    const dnsServerIn = textInput("", "Optional public DNS server IP:port (for Upstream mode)");
+    const dnsOut = el("div", { className: "form-stack" });
+
+    root.appendChild(
+      el(
+        "section",
+        { className: "card form-stack" },
+        el(
+          "div",
+          { className: "card-head" },
+          el(
+            "div",
+            null,
+            el("div", { className: "card-title" }, svgIcon("search"), "DNS & DNSSEC Recursor Probe"),
+            el("div", { className: "card-sub" }, "Inspects RCODE, DNSSEC validation status (AD/DO/EDE), iterative query stats, and returned RRsets"),
+          ),
+        ),
+        el(
+          "div",
+          { className: "form-grid" },
+          fieldWrap("Domain (QNAME) *", dnsNameIn),
+          fieldWrap("Record Type", dnsTypeSel),
+          fieldWrap("Resolver Mode", dnsModeSel),
+          fieldWrap("Custom Server (opt.)", dnsServerIn),
+        ),
+        el(
+          "div",
+          null,
+          bindAsyncButton(
+            el("button", { type: "button", className: "btn btn-sm btn-primary" }, svgIcon("play"), "Run DNS Probe"),
+            async () => {
+              clearEl(dnsOut);
+              const payload: Record<string, unknown> = {
+                qname: dnsNameIn.value.trim(),
+                qtype: dnsTypeSel.value,
+                mode: dnsModeSel.value,
+              };
+              if (dnsServerIn.value.trim()) payload.server = dnsServerIn.value.trim();
+              const res = await apiFetch("/api/v1/diag/looking-glass/dns", "POST", payload);
+              const txt = await res.text();
+              if (!res.ok) {
+                dnsOut.appendChild(el("div", { className: "alert-row alert-row-danger" }, txt));
+                return;
+              }
+              const rep = JSON.parse(txt) as DnsLookingGlassDto;
+              const secTone = rep.dnssec_status.toLowerCase().includes("secure") && !rep.dnssec_status.toLowerCase().includes("insecure")
+                ? "success"
+                : rep.dnssec_status.toLowerCase().includes("bogus")
+                  ? "danger"
+                  : "neutral";
+              dnsOut.appendChild(
+                el(
+                  "div",
+                  { className: "alert-row alert-row-info" },
+                  el("strong", { className: "mono" }, `${rep.qname} ${rep.qtype} → ${rep.rcode_name}`),
+                  badge(`DNSSEC: ${rep.dnssec_status}`, secTone),
+                  badge(`${rep.latency_ms} ms`, "mono"),
+                  rep.flags.ad ? badge("AD=1", "success") : null,
+                  rep.flags.do_dnssec_ok ? badge("DO=1", "primary") : null,
+                  rep.ede ? badge(`EDE ${rep.ede.code}: ${rep.ede.text}`, "warn") : null,
+                ),
+              );
+              const allRrs = [
+                ...rep.answers.map((r) => ({ sec: "ANSWER", rr: r })),
+                ...rep.authorities.map((r) => ({ sec: "AUTHORITY", rr: r })),
+                ...rep.additionals.map((r) => ({ sec: "ADDITIONAL", rr: r })),
+              ];
+              if (allRrs.length > 0) {
+                dnsOut.appendChild(
+                  el(
+                    "div",
+                    { className: "table-wrap" },
+                    el(
+                      "table",
+                      { className: "data-table" },
+                      el("thead", null, el("tr", null, el("th", null, "Section"), el("th", null, "Name"), el("th", null, "Type"), el("th", null, "TTL"), el("th", null, "RDATA"))),
+                      el(
+                        "tbody",
+                        null,
+                        ...allRrs.map(({ sec, rr }) =>
+                          el(
+                            "tr",
+                            null,
+                            el("td", null, badge(sec, sec === "ANSWER" ? "primary" : "neutral")),
+                            el("td", { className: "mono" }, rr.name),
+                            el("td", { className: "mono" }, rr.type),
+                            el("td", { className: "mono" }, `${rr.ttl}s`),
+                            el("td", { className: "mono" }, rr.data),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              } else {
+                dnsOut.appendChild(el("p", { className: "muted" }, "No resource records returned."));
+              }
+            },
+          ),
+        ),
+        dnsOut,
+      ),
+    );
+
+    // 3. Kernel Routes & RPDB Rules Viewer
+    const routesOut = el("div", { className: "form-stack" }, el("p", { className: "muted" }, "Loading live kernel routes and RPDB policy rules…"));
+    const loadKernelRoutes = async () => {
+      clearEl(routesOut);
+      const res = await apiFetch("/api/v1/diag/looking-glass/routes", "GET");
+      const txt = await res.text();
+      if (!res.ok) {
+        routesOut.appendChild(el("div", { className: "alert-row alert-row-danger" }, txt));
+        return;
+      }
+      const snap = JSON.parse(txt) as KernelRoutingSnapshotDto;
+      routesOut.appendChild(
+        el(
+          "div",
+          { className: "inline-status-row" },
+          badge(`Kernel Routes: ${snap.routes.length}`, "primary"),
+          badge(`RPDB Policy Rules: ${snap.rpdb_rules.length}`, "purple"),
+        ),
+      );
+      if (snap.routes.length > 0) {
+        routesOut.appendChild(
+          enhanceInteractiveTable(
+            el(
+              "div",
+              { className: "table-wrap" },
+              el(
+                "table",
+                { className: "data-table" },
+                el("thead", null, el("tr", null, el("th", null, "Table"), el("th", null, "Family"), el("th", null, "Destination"), el("th", null, "Gateway"), el("th", null, "Interface"), el("th", null, "Protocol / Metric"))),
+                el(
+                  "tbody",
+                  null,
+                  ...snap.routes.map((r) =>
+                    el(
+                      "tr",
+                      null,
+                      el("td", { className: "mono" }, String(r.table)),
+                      el("td", null, badge(r.family, r.family === "ipv6" ? "purple" : "primary")),
+                      el("td", { className: "mono" }, r.destination),
+                      el("td", { className: "mono" }, r.gateway ?? "—"),
+                      el("td", { className: "mono" }, r.interface ?? (r.oif_index !== null ? `if#${r.oif_index}` : "—")),
+                      el("td", { className: "cell-sub mono" }, `${r.protocol} · ${r.scope}${r.priority !== null ? ` · metric ${r.priority}` : ""}`),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            { searchPlaceholder: "Filter kernel routes by prefix, table, gateway, interface…" },
+          ),
+        );
+      }
+      if (snap.rpdb_rules.length > 0) {
+        routesOut.appendChild(
+          enhanceInteractiveTable(
+            el(
+              "div",
+              { className: "table-wrap" },
+              el(
+                "table",
+                { className: "data-table" },
+                el("thead", null, el("tr", null, el("th", null, "Priority"), el("th", null, "Family"), el("th", null, "Selectors"), el("th", null, "Action / Table"))),
+                el(
+                  "tbody",
+                  null,
+                  ...snap.rpdb_rules.map((pr) => {
+                    const sels: string[] = [];
+                    if (pr.src) sels.push(`from ${pr.src}`);
+                    if (pr.dst) sels.push(`to ${pr.dst}`);
+                    if (pr.iif) sels.push(`iif ${pr.iif}`);
+                    if (pr.oif) sels.push(`oif ${pr.oif}`);
+                    if (pr.fwmark !== null) sels.push(`fwmark 0x${pr.fwmark.toString(16)}${pr.fwmask !== null ? `/0x${pr.fwmask.toString(16)}` : ""}`);
+                    return el(
+                      "tr",
+                      null,
+                      el("td", { className: "mono" }, String(pr.priority)),
+                      el("td", null, badge(pr.family, pr.family === "ipv6" ? "purple" : "primary")),
+                      el("td", { className: "mono" }, sels.join(" ") || "from all"),
+                      el("td", { className: "mono" }, `${pr.action} table ${pr.table}`),
+                    );
+                  }),
+                ),
+              ),
+            ),
+            { searchPlaceholder: "Filter RPDB policy rules…" },
+          ),
+        );
+      }
+    };
+    const refreshRoutesBtn = bindAsyncButton(
+      el("button", { type: "button", className: "btn btn-sm btn-secondary" }, svgIcon("refresh"), "Refresh Kernel Routes"),
+      loadKernelRoutes,
+    );
+    root.appendChild(
+      el(
+        "section",
+        { className: "card form-stack" },
+        el(
+          "div",
+          { className: "card-head" },
+          el(
+            "div",
+            null,
+            el("div", { className: "card-title" }, svgIcon("route"), "Kernel Routing Tables & RPDB Policy Rules"),
+            el("div", { className: "card-sub" }, "Direct rtnetlink RTM_GETROUTE and RTM_GETRULE dump across main, Multi-WAN, and VRF tables"),
+          ),
+          refreshRoutesBtn,
+        ),
+        routesOut,
+      ),
+    );
+    void loadKernelRoutes();
+
+    // 4. Safe Typed BIRD 2 Looking Glass
+    const birdQuerySel = selectInput(
+      [
+        { value: "status", label: "Daemon Status (show status)" },
+        { value: "protocols_all", label: "All Protocols & Sessions (show protocols all)" },
+        { value: "routes_summary", label: "Route Count Summary (show route count)" },
+        { value: "route_for_ip", label: "Best Route Lookup for IP (show route for <ip> all)" },
+        { value: "bfd_sessions", label: "BFD Sessions (show bfd sessions)" },
+      ],
+      "status",
+    );
+    const birdTargetIn = textInput("", "e.g. 1.1.1.1 or 2606:4700::1111");
+    const birdTableIn = textInput("", "master4 / master6 (opt., [A-Za-z0-9_])");
+    const birdTargetWrap = fieldWrap("Target IP (for route_for_ip) *", birdTargetIn);
+    const birdTableWrap = fieldWrap("BIRD Table (opt.)", birdTableIn);
+    const syncBirdFields = () => {
+      const showIp = birdQuerySel.value === "route_for_ip";
+      birdTargetWrap.classList.toggle("hidden", !showIp);
+      birdTableWrap.classList.toggle("hidden", !showIp);
+    };
+    birdQuerySel.addEventListener("change", syncBirdFields);
+    syncBirdFields();
+    const birdOut = el("div", { className: "form-stack" });
+
+    root.appendChild(
+      el(
+        "section",
+        { className: "card form-stack" },
+        el(
+          "div",
+          { className: "card-head" },
+          el(
+            "div",
+            null,
+            el("div", { className: "card-title" }, svgIcon("terminal"), "Safe Typed BIRD 2 Looking Glass (Read-Only)"),
+            el("div", { className: "card-sub" }, "Queries bird.ctl over Unix socket using strictly typed commands — zero shell or arbitrary CLI input"),
+          ),
+        ),
+        el(
+          "div",
+          { className: "form-grid" },
+          fieldWrap("Looking Glass Command", birdQuerySel),
+          birdTargetWrap,
+          birdTableWrap,
+        ),
+        el(
+          "div",
+          null,
+          bindAsyncButton(
+            el("button", { type: "button", className: "btn btn-sm btn-primary" }, svgIcon("play"), "Query BIRD 2"),
+            async () => {
+              clearEl(birdOut);
+              const body: Record<string, unknown> = { query: birdQuerySel.value };
+              if (birdQuerySel.value === "route_for_ip") {
+                const ip = birdTargetIn.value.trim();
+                if (!ip) {
+                  showToast("Target IP required", "Enter an IPv4 or IPv6 address to look up in BIRD 2.", "error");
+                  return;
+                }
+                body.target = ip;
+                if (birdTableIn.value.trim()) body.table = birdTableIn.value.trim();
+              }
+              const res = await apiFetch("/api/v1/diag/looking-glass/bird", "POST", body);
+              const txt = await res.text();
+              if (!res.ok) {
+                birdOut.appendChild(el("div", { className: "alert-row alert-row-danger" }, txt));
+                return;
+              }
+              const rep = JSON.parse(txt) as BirdLookingGlassDto;
+              birdOut.appendChild(
+                el(
+                  "div",
+                  { className: rep.available ? "alert-row alert-row-ok" : "alert-row alert-row-warn" },
+                  el("strong", { className: "mono" }, rep.command || birdQuerySel.value),
+                  badge(rep.available ? `BIRD ONLINE (code ${rep.code})` : "BIRD OFFLINE", rep.available ? "success" : "warn"),
+                  rep.detail ? el("span", { className: "cell-sub" }, rep.detail) : null,
+                ),
+              );
+              if (rep.lines.length > 0) {
+                birdOut.appendChild(el("pre", { className: "code-block mono" }, rep.lines.join("\n")));
+              }
+            },
+          ),
+        ),
+        birdOut,
       ),
     );
   } else if (activeTab === "probes_selfcheck") {
@@ -2466,7 +2996,7 @@ function osOpenNtpServerModal(
   const addrIn = textInput(existing?.address ?? "time.cloudflare.com", "FQDN or IP address");
   const ntsSw = toggleSwitch("Use NTS (Network Time Security)", existing?.nts ?? true);
   const ibSw = toggleSwitch("Enable iburst (fast initial sync)", existing?.iburst ?? true);
-  openModal({
+  openDrawer({
     title: existing ? `Edit NTP / NTS Server (${existing.address})` : "Add NTP / NTS Server",
     renderBody: (box) => {
       box.appendChild(

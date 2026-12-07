@@ -7,10 +7,10 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::p1_schema::{
-    BondConfig, DhcpRelayConfig, DynamicRoutingConfig, ErspanConfig, FlowtableConfig,
-    HaClusterConfig, IpsConfig, IpsecConfig, MirroringConfig, MultiWanRoutingConfig, NtpConfig,
-    ProxyNeighborConfig, QosConfig, StormControlConfig, TelemetryAnalyticsConfig, TiDnsConfig,
-    WireguardConfig, XdrPostureConfig,
+    BondConfig, DhcpRelayConfig, DhcpServerConfig, DynamicRoutingConfig, ErspanConfig,
+    FlowtableConfig, HaClusterConfig, IpsConfig, IpsecConfig, MirroringConfig,
+    MultiWanRoutingConfig, NtpConfig, ProxyNeighborConfig, QosConfig, StormControlConfig,
+    TelemetryAnalyticsConfig, TiDnsConfig, WireguardConfig, XdrPostureConfig,
 };
 use crate::p2_schema::{
     BridgeProfileConfig, EbpfAccelerationConfig, FlowSpecRuleConfig, InterVrfLeakRouteConfig,
@@ -135,6 +135,8 @@ pub struct ClusterSharedConfig {
     pub ntp: NtpConfig,
     #[serde(default)]
     pub dhcp_relay: DhcpRelayConfig,
+    #[serde(default)]
+    pub dhcp_server: DhcpServerConfig,
     // ---- Расширения P2 ----
     #[serde(default)]
     pub bridge_profiles: Vec<BridgeProfileConfig>,
@@ -458,13 +460,140 @@ pub struct IdentityObjectConfig {
     pub spiffe_ids: Vec<String>,
 }
 
+/// День недели для полноценного расписания (`ScheduleObjectConfig`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl Weekday {
+    /// Преобразует индекс `0..=6` (`Mon=0 .. Sun=6`) в `Weekday`.
+    #[must_use]
+    pub const fn from_monday_index(idx: i64) -> Self {
+        match idx.rem_euclid(7) {
+            0 => Self::Mon,
+            1 => Self::Tue,
+            2 => Self::Wed,
+            3 => Self::Thu,
+            4 => Self::Fri,
+            5 => Self::Sat,
+            _ => Self::Sun,
+        }
+    }
+}
+
+/// Разбирает время в формате `"HH:MM"` в количество минут с начала суток (`0..=1440`).
+#[must_use]
+pub fn parse_hhmm_minutes(raw: &str, allow_2400: bool) -> Option<u16> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    if h_str.len() != 2 || m_str.len() != 2 {
+        return None;
+    }
+    let h: u16 = h_str.parse().ok()?;
+    let m: u16 = m_str.parse().ok()?;
+    if allow_2400 && h == 24 && m == 0 {
+        return Some(1440);
+    }
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleObjectConfig {
     pub id: String,
+    #[serde(default = "default_true")]
     pub active: bool,
     #[serde(default = "default_revoke_mode_immediate")]
     pub on_expire: RevokeMode,
+    /// Дни недели действия расписания (пустой список = ежедневно).
+    #[serde(default)]
+    pub days_of_week: Vec<Weekday>,
+    /// Начало временного окна (`"HH:MM"`, `00:00..=23:59`).
+    #[serde(default)]
+    pub start_time: Option<String>,
+    /// Конец временного окна (`"HH:MM"`, `00:01..=24:00`; допускается ночное окно `start > end`).
+    #[serde(default)]
+    pub end_time: Option<String>,
+    /// Смещение часового пояса от UTC в минутах (`-720..=840`, по умолчанию `0` = UTC).
+    #[serde(default)]
+    pub utc_offset_minutes: i16,
+    /// Человекочитаемая метка часового пояса (например `"UTC"`, `"UTC+04:00"`).
+    #[serde(default)]
+    pub timezone_label: Option<String>,
+}
+
+impl Default for ScheduleObjectConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            active: true,
+            on_expire: RevokeMode::Immediate,
+            days_of_week: Vec::new(),
+            start_time: None,
+            end_time: None,
+            utc_offset_minutes: 0,
+            timezone_label: None,
+        }
+    }
+}
+
+impl ScheduleObjectConfig {
+    /// Детерминированно проверяет, активно ли расписание в заданную секунду `unix_sec` (UTC)
+    /// с учётом `active`, `days_of_week`, `start_time..end_time` (включая ночной переход) и `utc_offset_minutes`.
+    #[must_use]
+    pub fn is_active_at_unix(&self, unix_sec: u64) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.days_of_week.is_empty() && self.start_time.is_none() && self.end_time.is_none() {
+            return true;
+        }
+        let offset_sec = i64::from(self.utc_offset_minutes.clamp(-720, 840)) * 60;
+        let local_sec = i64::try_from(unix_sec)
+            .unwrap_or(i64::MAX / 2)
+            .saturating_add(offset_sec);
+        let day_num = local_sec.div_euclid(86_400);
+        let min_of_day = u16::try_from(local_sec.rem_euclid(86_400) / 60).unwrap_or(0);
+        // 1970-01-01 was Thursday (index 3 when Mon=0)
+        let today = Weekday::from_monday_index(day_num + 3);
+        let yesterday = Weekday::from_monday_index(day_num + 2);
+        let day_ok = |d: Weekday| self.days_of_week.is_empty() || self.days_of_week.contains(&d);
+
+        match (self.start_time.as_deref(), self.end_time.as_deref()) {
+            (Some(s_raw), Some(e_raw)) => {
+                let (Some(start_min), Some(end_min)) = (
+                    parse_hhmm_minutes(s_raw, false),
+                    parse_hhmm_minutes(e_raw, true),
+                ) else {
+                    return false;
+                };
+                if start_min == end_min {
+                    return false;
+                }
+                if start_min < end_min {
+                    day_ok(today) && min_of_day >= start_min && min_of_day < end_min
+                } else {
+                    // Overnight window (e.g. 22:00 -> 06:00)
+                    (day_ok(today) && min_of_day >= start_min)
+                        || (day_ok(yesterday) && min_of_day < end_min)
+                }
+            }
+            (None, None) => day_ok(today),
+            _ => false,
+        }
+    }
 }
 
 const fn default_revoke_mode_immediate() -> RevokeMode {
@@ -1017,6 +1146,7 @@ pub fn empty_test_config(node_id: &str, cluster_id: &str) -> FirewallConfig {
             ipsec: IpsecConfig::default(),
             ntp: NtpConfig::default(),
             dhcp_relay: DhcpRelayConfig::default(),
+            dhcp_server: DhcpServerConfig::default(),
             bridge_profiles: Vec::new(),
             tenant_vrfs: Vec::new(),
             inter_vrf_leaks: Vec::new(),
@@ -1182,6 +1312,12 @@ pub fn apply_dr_nic_remap(cfg: &mut FirewallConfig, spec: &DrNicRemapSpec) {
     }
     map_name(&mut cfg.cluster_shared.ntp.vrf);
     map_vec(&mut cfg.cluster_shared.dhcp_relay.downstream_interfaces);
+    for sub4 in &mut cfg.cluster_shared.dhcp_server.subnets4 {
+        map_name(&mut sub4.interface);
+    }
+    for sub6 in &mut cfg.cluster_shared.dhcp_server.subnets6 {
+        map_name(&mut sub6.interface);
+    }
     for bp in &mut cfg.cluster_shared.bridge_profiles {
         map_name(&mut bp.bridge);
         for port in &mut bp.ports {
@@ -1379,5 +1515,52 @@ mod dr_remap_tests {
         assert_eq!(cfg.cluster_shared.flowtable.devices[0], "enp3s0f0");
         assert_eq!(cfg.cluster_shared.ha.sync_interface, "enp3s0f0");
         assert_eq!(cfg.cluster_shared.ebpf.xdp_interfaces[0], "enp3s0f0");
+    }
+
+    #[test]
+    fn schedule_evaluator_supports_weekdays_timezones_and_overnight_windows() {
+        // 2026-12-07 00:00:00 UTC is Monday (unix = 1796601600)
+        // Verify: 1796601600 / 86400 = 20794; (20794 + 3) % 7 = 20797 % 7 = 0 (Mon)
+        let mon_0000_utc: u64 = 1_796_601_600;
+        let business = ScheduleObjectConfig {
+            id: "sch-business".to_owned(),
+            active: true,
+            on_expire: RevokeMode::Immediate,
+            days_of_week: vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+            ],
+            start_time: Some("09:00".to_owned()),
+            end_time: Some("18:00".to_owned()),
+            utc_offset_minutes: 240, // UTC+04:00
+            timezone_label: Some("UTC+04:00".to_owned()),
+        };
+        // Mon 05:00 UTC == Mon 09:00 UTC+4 -> active
+        assert!(business.is_active_at_unix(mon_0000_utc + 5 * 3600));
+        // Mon 04:59 UTC == Mon 08:59 UTC+4 -> inactive
+        assert!(!business.is_active_at_unix(mon_0000_utc + 5 * 3600 - 60));
+        // Mon 14:00 UTC == Mon 18:00 UTC+4 -> end boundary exclusive -> inactive
+        assert!(!business.is_active_at_unix(mon_0000_utc + 14 * 3600));
+        // Sun 06:00 UTC == Sun 10:00 UTC+4 -> weekend -> inactive
+        assert!(!business.is_active_at_unix(mon_0000_utc - 18 * 3600));
+
+        // Overnight window: Mon 22:00 .. Tue 06:00 UTC
+        let overnight = ScheduleObjectConfig {
+            id: "sch-night".to_owned(),
+            active: true,
+            on_expire: RevokeMode::Graceful,
+            days_of_week: vec![Weekday::Mon],
+            start_time: Some("22:00".to_owned()),
+            end_time: Some("06:00".to_owned()),
+            utc_offset_minutes: 0,
+            timezone_label: Some("UTC".to_owned()),
+        };
+        assert!(overnight.is_active_at_unix(mon_0000_utc + 22 * 3600));
+        assert!(overnight.is_active_at_unix(mon_0000_utc + 26 * 3600)); // Tue 02:00 UTC
+        assert!(!overnight.is_active_at_unix(mon_0000_utc + 30 * 3600)); // Tue 06:00 UTC
+        assert!(!overnight.is_active_at_unix(mon_0000_utc + 2 * 3600)); // Mon 02:00 UTC (Sun not in days)
     }
 }

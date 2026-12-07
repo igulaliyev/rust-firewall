@@ -13,6 +13,7 @@ import {
   bindAsyncButton,
   byId,
   clearEl,
+  closeDrawer,
   closeModal,
   el,
   fieldWrap,
@@ -57,12 +58,15 @@ import type {
   InterfacesTelemetryPayload,
   LiveTelemetryPayload,
   NavSectionId,
+  NeighborEntryDto,
   NftraceStatusPayload,
   P2EnforcementMode,
   PcapBannerPayload,
   RevisionRingSummaryPayload,
+  RuleCountersResponseDto,
   RuntimeStatusPayload,
   SecretMetadataDto,
+  SecurityDecisionEventDto,
   SelfCheckReportPayload,
   StatusPayload,
   ValidationReportPayload,
@@ -169,7 +173,9 @@ function appParseHash(): { section: NavSectionId; subTab?: string } | null {
   const parts = raw.split("/").filter(Boolean);
   const sec = parts[0] as NavSectionId;
   if (!APP_VALID_SECTIONS.has(sec)) return null;
-  return { section: sec, subTab: parts[1] || undefined };
+  const rawSub = parts[1] || undefined;
+  const subTab = rawSub === "looking-glass" ? "looking_glass" : rawSub;
+  return { section: sec, subTab };
 }
 
 function appSyncHash(): void {
@@ -194,6 +200,9 @@ function navigate(section: NavSectionId, subTab?: string, syncUrl = true): void 
   } else if (section === "network") {
     void refreshHostInterfaces();
     void refreshRuntimeStatus();
+    if (appState.subTabs.network === "neighbors") void refreshNeighbors();
+  } else if (section === "policy") {
+    void refreshRuleCounters();
   } else if (section === "monitor") {
     void refreshMetrics();
     void refreshInterfaceTelemetry();
@@ -215,6 +224,9 @@ function navigate(section: NavSectionId, subTab?: string, syncUrl = true): void 
     if (appState.subTabs.system === "backup") void refreshHostInterfaces();
   } else if (section === "routing" || section === "security") {
     void refreshRuntimeStatus();
+    if (section === "routing" && appState.subTabs.routing === "pbr") {
+      void refreshRuleCounters();
+    }
   } else if (section === "vpn_ha") {
     void refreshRuntimeStatus();
     void refreshVpnRuntime();
@@ -346,6 +358,8 @@ async function refreshSelfCheck(): Promise<void> {
 async function refreshDecisions(filter?: unknown): Promise<void> {
   const res = await apiFetch("/api/v1/logs/decisions", "POST", {
     filter: filter !== undefined ? filter : buildDecisionsFilterAst(appState.decisionsFilter),
+    verdict: appState.decisionsFilter.verdict?.trim() || null,
+    rule_id: appState.decisionsFilter.ruleId?.trim() || null,
     limit: 150,
   });
   if (!res.ok) return;
@@ -354,6 +368,21 @@ async function refreshDecisions(filter?: unknown): Promise<void> {
   appState.decisionsTotal = data.total_events ?? 0;
   appState.decisionsMatched = data.matched ?? 0;
   notifyState("decisions");
+}
+
+async function refreshRuleCounters(): Promise<void> {
+  const res = await apiFetch("/api/v1/runtime/rule-counters", "GET");
+  if (!res.ok) return;
+  appState.ruleCounters = (await res.json()) as RuleCountersResponseDto;
+  notifyState("rule_counters");
+}
+
+async function refreshNeighbors(): Promise<void> {
+  const res = await apiFetch("/api/v1/runtime/neighbors", "GET");
+  if (!res.ok) return;
+  const data = (await res.json()) as { neighbors?: NeighborEntryDto[] };
+  appState.neighbors = data.neighbors ?? [];
+  notifyState("neighbors");
 }
 
 async function refreshConntrack(): Promise<void> {
@@ -900,8 +929,23 @@ function openEmergencyRevokeModal(prefillCidr?: string): void {
 }
 
 function openCommandPalette(): void {
-  const searchIn = textInput("", "Jump to section, interface, rule, zone, or object…");
+  const searchIn = textInput("", "Jump to section, interface, rule, zone, object, or Looking Glass…");
+  searchIn.setAttribute("aria-label", "Command palette search");
   const listEl = el("div", { className: "cmd-results" });
+  listEl.setAttribute("role", "listbox");
+
+  let activeIndex = 0;
+  let currentMatches: Array<{ label: string; tag: string; run: () => void }> = [];
+  let currentButtons: HTMLButtonElement[] = [];
+
+  const syncActiveHighlight = () => {
+    currentButtons.forEach((btn, i) => {
+      const isActive = i === activeIndex;
+      btn.classList.toggle("cmd-item-active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      if (isActive) btn.scrollIntoView({ block: "nearest" });
+    });
+  };
 
   const renderMatches = () => {
     clearEl(listEl);
@@ -917,15 +961,24 @@ function openCommandPalette(): void {
     items.push({ label: "Validate & apply configuration (Commit-Confirm)", tag: "Action", run: () => openReviewApplyModal() });
     items.push({ label: "Emergency revocation (CIDR / Subject / CtRuleLabel)", tag: "Action", run: () => openEmergencyRevokeModal() });
     items.push({ label: "Save current edits to a server draft", tag: "Action", run: () => openSaveDraftModal() });
-    items.push({ label: "Revision ring, LKG & Golden", tag: "System", run: () => navigate("system", "revisions") });
-    items.push({ label: "Ping / TCPing probes & Sysctl Self-Check", tag: "Diagnostics", run: () => navigate("diag", "probes_selfcheck") });
-    items.push({ label: "Policy simulator (Before / After)", tag: "Diagnostics", run: () => navigate("diag", "simulator") });
-    items.push({ label: "Firewall decisions (Live Decisions)", tag: "Monitoring", run: () => navigate("monitor", "decisions") });
+    items.push({ label: "Looking Glass (Traceroute/MTR, DNSSEC, Kernel Routes, BIRD 2)", tag: "Diagnostics", run: () => navigate("diag", "looking_glass") });
+    items.push({ label: "Interactive Network & Security Zone Topology Map (SVG)", tag: "Network", run: () => navigate("network", "topology") });
+    items.push({ label: "Live ARP / NDP Neighbors & Bridge FDB Table", tag: "Network", run: () => navigate("network", "neighbors") });
+    items.push({ label: "Local Kea DHCPv4 / DHCPv6 Server & Leases", tag: "Network", run: () => navigate("network", "dhcp_leases") });
+    items.push({ label: "Inter-Zone Policy Matrix, ACL Rules & Hit Counters", tag: "Policy", run: () => navigate("policy", "rules") });
+    items.push({ label: "NAT Rules (DNAT, 1:1 NAT, SNAT) & Hit Counters", tag: "Policy", run: () => navigate("policy", "nat") });
+    items.push({ label: "Multi-WAN Gateways & Failover Groups", tag: "Routing", run: () => navigate("routing", "multiwan") });
+    items.push({ label: "Policy-Based Routing (PBR) & Hit Counters", tag: "Routing", run: () => navigate("routing", "pbr") });
+    items.push({ label: "BIRD 2 Dynamic Routing (BGP / OSPF / BFD / RPKI)", tag: "Routing", run: () => navigate("routing", "bird2") });
+    items.push({ label: "Unified Live Log Tail (ACL NFLOG / DAI / IPS / DNS)", tag: "Monitoring", run: () => navigate("monitor", "decisions") });
     items.push({ label: "Active sessions (Conntrack Explorer & Kill)", tag: "Monitoring", run: () => navigate("monitor", "conntrack") });
-    items.push({ label: "Live nftrace rule tracer & Support Bundle", tag: "Diagnostics", run: () => navigate("diag", "pwru_bundle") });
+    items.push({ label: "Policy simulator (Before / After & Schedules)", tag: "Diagnostics", run: () => navigate("diag", "simulator") });
+    items.push({ label: "Ping / TCPing probes & Sysctl Self-Check", tag: "Diagnostics", run: () => navigate("diag", "probes_selfcheck") });
+    items.push({ label: "Live nftrace rule tracer, pwru & Support Bundle", tag: "Diagnostics", run: () => navigate("diag", "pwru_bundle") });
+    items.push({ label: "WireGuard & IPsec VPN Tunnels", tag: "VPN", run: () => navigate("vpn_ha", "wireguard") });
+    items.push({ label: "Revision ring, LKG & Golden", tag: "System", run: () => navigate("system", "revisions") });
     items.push({ label: "Firmware UKI A/B slots & Crypto-Shred", tag: "System", run: () => navigate("system", "node") });
     items.push({ label: "DR Backup verify, RMA NIC remap & restore", tag: "System", run: () => navigate("system", "backup") });
-    items.push({ label: "Kea DHCP leases (static IP/MAC reservations)", tag: "Network", run: () => navigate("network", "dhcp_leases") });
     items.push({ label: "Toggle theme (Light / Dark)", tag: "View", run: () => toggleUiTheme() });
 
     for (const iface of cfg.node_local.interfaces) {
@@ -937,39 +990,97 @@ function openCommandPalette(): void {
     for (const r of cfg.cluster_shared.rules) {
       items.push({ label: `Rule ${r.id} (${r.ingress_zone} → ${r.egress_zone} ${r.action.toUpperCase()})`, tag: "ACL", run: () => navigate("policy", "rules") });
     }
+    for (const d of cfg.cluster_shared.nat.dnat) {
+      items.push({ label: `DNAT ${d.id} (${d.protocol}:${d.original_port} → ${d.translate_to}:${d.translate_port})`, tag: "NAT", run: () => navigate("policy", "nat") });
+    }
+    for (const gw of cfg.cluster_shared.routing.gateways) {
+      items.push({ label: `WAN Gateway ${gw.id} (${gw.interface})`, tag: "Routing", run: () => navigate("routing", "multiwan") });
+    }
     for (const a of cfg.cluster_shared.objects.addresses) {
       items.push({ label: `Address object @${a.id} (${a.cidrs.join(", ")})`, tag: "Object", run: () => navigate("objects", "addresses") });
     }
     for (const s of cfg.cluster_shared.objects.services) {
       items.push({ label: `Service @${s.id} (${s.protocol})`, tag: "Object", run: () => navigate("objects", "services") });
     }
-
-    const filtered = q ? items.filter((it) => `${it.label} ${it.tag}`.toLowerCase().includes(q)) : items.slice(0, 14);
-    for (const it of filtered.slice(0, 20)) {
-      listEl.appendChild(
-        el(
-          "button",
-          {
-            type: "button",
-            className: "cmd-item",
-            onClick: () => {
-              closeModal();
-              it.run();
-            },
-          },
-          el("span", null, it.label),
-          badge(it.tag, "neutral"),
-        ),
-      );
+    for (const dom of cfg.cluster_shared.objects.domains) {
+      items.push({ label: `Domain object @${dom.id} (${dom.domains.slice(0, 2).join(", ")})`, tag: "Domain", run: () => navigate("objects", "domains_urls") });
     }
+    for (const u of cfg.cluster_shared.objects.urls) {
+      items.push({ label: `URL object @${u.id} (${u.patterns.slice(0, 2).join(", ")})`, tag: "URL", run: () => navigate("objects", "domains_urls") });
+    }
+    for (const sc of cfg.cluster_shared.objects.schedules) {
+      items.push({ label: `Schedule @${sc.id} (${sc.active ? "active" : "disabled"})`, tag: "Schedule", run: () => navigate("objects", "identities_schedules") });
+    }
+    for (const grp of cfg.cluster_shared.groups) {
+      items.push({ label: `Object Group @${grp.id} (${grp.kind})`, tag: "Group", run: () => navigate("objects", "groups") });
+    }
+
+    const filtered = q ? items.filter((it) => `${it.label} ${it.tag}`.toLowerCase().includes(q)) : items.slice(0, 16);
+    currentMatches = filtered.slice(0, 24);
+    activeIndex = 0;
+    currentButtons = [];
+
+    if (currentMatches.length === 0) {
+      listEl.appendChild(el("div", { className: "muted" }, "No matching commands or objects."));
+      return;
+    }
+
+    currentMatches.forEach((it, idx) => {
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          className: idx === 0 ? "cmd-item cmd-item-active" : "cmd-item",
+          onClick: () => {
+            closeModal();
+            it.run();
+          },
+        },
+        el("span", null, it.label),
+        badge(it.tag, "neutral"),
+      );
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
+      btn.addEventListener("mouseenter", () => {
+        activeIndex = idx;
+        syncActiveHighlight();
+      });
+      currentButtons.push(btn);
+      listEl.appendChild(btn);
+    });
   };
 
   searchIn.addEventListener("input", renderMatches);
+  searchIn.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      if (currentMatches.length > 0) {
+        activeIndex = (activeIndex + 1) % currentMatches.length;
+        syncActiveHighlight();
+      }
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      if (currentMatches.length > 0) {
+        activeIndex = (activeIndex - 1 + currentMatches.length) % currentMatches.length;
+        syncActiveHighlight();
+      }
+    } else if (ev.key === "Enter") {
+      const chosen = currentMatches[activeIndex];
+      if (chosen) {
+        ev.preventDefault();
+        closeModal();
+        chosen.run();
+      }
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeModal();
+    }
+  });
   renderMatches();
 
   openModal({
     title: "Quick Jump (Command Palette)",
-    subtitle: "Search sections, interfaces, zones, rules, and actions",
+    subtitle: "Use ↑/↓ to navigate, Enter to jump, Esc to close",
     hideFooter: true,
     renderBody: (box) => {
       box.appendChild(searchIn);
@@ -1152,7 +1263,12 @@ function renderActiveWorkspace(): void {
       });
       break;
     case "network":
-      renderNetworkView(root, { refreshHostInterfaces });
+      renderNetworkView(root, {
+        refreshHostInterfaces,
+        refreshRuntimeStatus,
+        refreshNeighbors,
+        navigate,
+      });
       break;
     case "objects":
       renderObjectsView(root);
@@ -1231,7 +1347,36 @@ function startLiveStreams(): void {
         if (appState.sseEvents.length > 100) appState.sseEvents.shift();
         notifyState("sse");
       }
-      void refreshStatus(false);
+      let handledSecurityDecision = false;
+      try {
+        const parsed = JSON.parse(payload) as { event?: string; decision?: SecurityDecisionEventDto };
+        if (parsed && parsed.event === "security_decision" && parsed.decision) {
+          handledSecurityDecision = true;
+          if (!appState.decisionsPaused) {
+            const dec = parsed.decision;
+            const dup = appState.decisions.some(
+              (d) =>
+                d.timestamp_utc_ms === dec.timestamp_utc_ms &&
+                d.src_ip === dec.src_ip &&
+                d.dst_ip === dec.dst_ip &&
+                d.verdict === dec.verdict &&
+                d.rule_id === dec.rule_id,
+            );
+            if (!dup) {
+              appState.decisions.unshift(dec);
+              if (appState.decisions.length > 200) appState.decisions.pop();
+              appState.decisionsTotal += 1;
+              appState.decisionsMatched += 1;
+              notifyState("decisions");
+            }
+          }
+        }
+      } catch {
+        // Non-JSON keepalive or control event
+      }
+      if (!handledSecurityDecision) {
+        void refreshStatus(false);
+      }
     },
     () => {
       void refreshStatus(false);
@@ -1274,6 +1419,12 @@ function startTimers(): void {
     if (appState.activeNav === "vpn_ha") {
       void refreshRuntimeStatus();
       void refreshVpnRuntime();
+    }
+    if (appState.activeNav === "policy" || (appState.activeNav === "routing" && appState.subTabs.routing === "pbr")) {
+      void refreshRuleCounters();
+    }
+    if (appState.activeNav === "network" && appState.subTabs.network === "neighbors") {
+      void refreshNeighbors();
     }
   }, 5000);
   countdownTimer = window.setInterval(() => {
@@ -1389,6 +1540,12 @@ function showConsole(username: string): void {
       void refreshVpnRuntime();
       void refreshSecrets();
     }
+    if (appState.activeNav === "policy" || (appState.activeNav === "routing" && appState.subTabs.routing === "pbr")) {
+      void refreshRuleCounters();
+    }
+    if (appState.activeNav === "network" && appState.subTabs.network === "neighbors") {
+      void refreshNeighbors();
+    }
   })();
   startLiveStreams();
   startTimers();
@@ -1398,6 +1555,7 @@ function hideConsole(): void {
   closeEventStream();
   stopTimers();
   closeModal();
+  closeDrawer();
   setWorkspaceLiveUpdater(null);
   setSessionState("", "disabled", "disabled");
   appState.authenticated = false;
@@ -1423,6 +1581,8 @@ function hideConsole(): void {
   appState.vpnRuntime = null;
   appState.secretsList = [];
   appState.nftraceStatus = null;
+  appState.ruleCounters = null;
+  appState.neighbors = [];
   appState.lastDraftDiffText = "";
   appState.lastHaPromoteText = "";
   clearLoginFields();

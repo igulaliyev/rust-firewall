@@ -168,10 +168,17 @@ export interface IdentityObjectConfig {
   spiffe_ids: string[];
 }
 
+export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+
 export interface ScheduleObjectConfig {
   id: string;
   active: boolean;
   on_expire: RevokeMode;
+  days_of_week: Weekday[];
+  start_time: string | null;
+  end_time: string | null;
+  utc_offset_minutes: number;
+  timezone_label: string | null;
 }
 
 export interface ObjectsCatalog {
@@ -629,6 +636,10 @@ export interface IpsProfileConfig {
   enforce_protocol_on_port: boolean;
   block_tls_ech: boolean;
   force_no_fastpath: boolean;
+  blocked_domain_objects: string[];
+  allowed_domain_objects: string[];
+  blocked_url_objects: string[];
+  allowed_url_objects: string[];
 }
 
 export interface IpsConfig {
@@ -697,6 +708,9 @@ export interface DnsProfileConfig {
   blocked_answer_cidrs: string[];
   strip_ech_svcb: boolean;
   enable_dns_snoop_ip: boolean;
+  blocked_domain_objects: string[];
+  allowed_domain_objects: string[];
+  blocked_url_objects: string[];
 }
 
 export interface DnsProxyConfig {
@@ -804,6 +818,51 @@ export interface DhcpRelayConfig {
   upstream_servers: string[];
   insert_option82: boolean;
   circuit_id_prefix: string;
+}
+
+export interface Dhcpv4ReservationConfig {
+  mac: string;
+  ip: string;
+  hostname: string | null;
+}
+
+export interface Dhcpv4SubnetConfig {
+  id: number;
+  interface: string;
+  subnet: string;
+  pool_start: string;
+  pool_end: string;
+  gateway: string | null;
+  dns_servers: string[];
+  domain_name: string | null;
+  valid_lifetime_sec: number;
+  reservations: Dhcpv4ReservationConfig[];
+}
+
+export interface Dhcpv6ReservationConfig {
+  duid_or_mac: string;
+  ip: string;
+  hostname: string | null;
+}
+
+export interface Dhcpv6SubnetConfig {
+  id: number;
+  interface: string;
+  subnet: string;
+  pool_start: string;
+  pool_end: string;
+  dns_servers: string[];
+  valid_lifetime_sec: number;
+  reservations: Dhcpv6ReservationConfig[];
+}
+
+export interface DhcpServerConfig {
+  enabled: boolean;
+  authoritative: boolean;
+  max_packets_per_client_per_sec: number;
+  max_leases_per_subnet: number;
+  subnets4: Dhcpv4SubnetConfig[];
+  subnets6: Dhcpv6SubnetConfig[];
 }
 
 // ---- P2 Extensions ----
@@ -926,6 +985,7 @@ export interface ClusterSharedConfig {
   ipsec: IpsecConfig;
   ntp: NtpConfig;
   dhcp_relay: DhcpRelayConfig;
+  dhcp_server: DhcpServerConfig;
   bridge_profiles: BridgeProfileConfig[];
   tenant_vrfs: TenantVrfConfig[];
   inter_vrf_leaks: InterVrfLeakRouteConfig[];
@@ -1204,6 +1264,8 @@ export interface RuntimeStatusPayload {
     bird_reachable?: boolean;
     bird_protocols?: string[];
     kea_leases?: DhcpLeaseRecordDto[];
+    kea6_leases?: DhcpLeaseRecordDto[];
+    recent_security_events?: SecurityDecisionEventDto[];
     dai_bindings_v4_count?: number;
     ndp_bindings_v6_count?: number;
     xdp_active_gen?: number | null;
@@ -1648,6 +1710,135 @@ export interface SecretMetadataDto {
   name: string;
   size_bytes: number;
   modified_unix: number;
+}
+
+export interface RuleHitCounterDto {
+  table: string;
+  chain: string;
+  handle: number;
+  comment: string;
+  kind: "acl" | "nat" | "pbr" | "other";
+  rule_id: string;
+  packets: number;
+  bytes: number;
+}
+
+export interface RuleCountersResponseDto {
+  counters: RuleHitCounterDto[];
+  unused_acl_rule_ids: string[];
+}
+
+export interface NeighborEntryDto {
+  table: "arp" | "ndp" | "fdb";
+  family: string;
+  interface: string;
+  ifindex: number;
+  ip: string | null;
+  mac: string | null;
+  state: string;
+  vlan: number | null;
+  is_router: boolean;
+  is_permanent: boolean;
+}
+
+export interface TracerouteHopDto {
+  ttl: number;
+  responder_ip: string | null;
+  probes_sent: number;
+  probes_received: number;
+  loss_percent: number;
+  min_rtt_ms: number | null;
+  avg_rtt_ms: number | null;
+  max_rtt_ms: number | null;
+  reached_target: boolean;
+}
+
+export interface TracerouteReportDto {
+  target: string;
+  resolved_ip: string;
+  mode: string;
+  max_hops: number;
+  probes_per_hop: number;
+  reached: boolean;
+  hops: TracerouteHopDto[];
+}
+
+export interface DnsLookingGlassRrDto {
+  name: string;
+  type: string;
+  rtype: number;
+  ttl: number;
+  data: string;
+}
+
+export interface DnsLookingGlassDto {
+  qname: string;
+  qtype: string;
+  mode: string;
+  server: string;
+  latency_ms: number;
+  truncated_tcp_fallback: boolean;
+  rcode: number;
+  rcode_name: string;
+  flags: {
+    aa: boolean;
+    tc: boolean;
+    rd: boolean;
+    ra: boolean;
+    ad: boolean;
+    cd: boolean;
+    do_dnssec_ok: boolean;
+  };
+  dnssec_status: string;
+  ede: { code: number; text: string } | null;
+  answers: DnsLookingGlassRrDto[];
+  authorities: DnsLookingGlassRrDto[];
+  additionals: DnsLookingGlassRrDto[];
+  recursor_stats?: {
+    total_queries_sent: number;
+    dnssec_validated: boolean;
+    blocked_by_rpz_ns: boolean;
+    rejected_out_of_bailiwick_glue: number;
+  } | null;
+}
+
+export interface KernelRouteEntryDto {
+  family: string;
+  table: number;
+  destination: string;
+  gateway: string | null;
+  interface: string | null;
+  oif_index: number | null;
+  priority: number | null;
+  protocol: string;
+  scope: string;
+  route_type: string;
+}
+
+export interface KernelRpdbRuleDto {
+  family: string;
+  priority: number;
+  table: number;
+  fwmark: number | null;
+  fwmask: number | null;
+  iif: string | null;
+  oif: string | null;
+  src: string | null;
+  dst: string | null;
+  action: string;
+}
+
+export interface KernelRoutingSnapshotDto {
+  routes: KernelRouteEntryDto[];
+  rpdb_rules: KernelRpdbRuleDto[];
+}
+
+export interface BirdLookingGlassDto {
+  available: boolean;
+  command: string;
+  code: number;
+  lines: string[];
+  detail: string;
 }
 
 export type NavSectionId =

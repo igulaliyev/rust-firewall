@@ -278,6 +278,14 @@ function makeEmptyClusterShared(clusterId: string): ClusterSharedConfig {
       insert_option82: false,
       circuit_id_prefix: "",
     },
+    dhcp_server: {
+      enabled: false,
+      authoritative: true,
+      max_packets_per_client_per_sec: 15,
+      max_leases_per_subnet: 4096,
+      subnets4: [],
+      subnets6: [],
+    },
     bridge_profiles: [],
     tenant_vrfs: [],
     inter_vrf_leaks: [],
@@ -515,6 +523,10 @@ export function createEnterprisePerimeterPreset(): FirewallConfig {
       enforce_protocol_on_port: true,
       block_tls_ech: false,
       force_no_fastpath: false,
+      blocked_domain_objects: [],
+      allowed_domain_objects: [],
+      blocked_url_objects: [],
+      allowed_url_objects: [],
     },
   ];
   if (cfg.cluster_shared.rules.length > 0) {
@@ -533,6 +545,9 @@ export function createEnterprisePerimeterPreset(): FirewallConfig {
       blocked_answer_cidrs: [],
       strip_ech_svcb: false,
       enable_dns_snoop_ip: true,
+      blocked_domain_objects: [],
+      allowed_domain_objects: [],
+      blocked_url_objects: [],
     },
   ];
   return cfg;
@@ -631,6 +646,9 @@ export function createDatacenterP2Preset(): FirewallConfig {
       blocked_answer_cidrs: [],
       strip_ech_svcb: false,
       enable_dns_snoop_ip: true,
+      blocked_domain_objects: [],
+      allowed_domain_objects: [],
+      blocked_url_objects: [],
     },
   ];
 
@@ -769,6 +787,14 @@ export function normalizeConfig(raw: Partial<FirewallConfig>): FirewallConfig {
       objects: {
         ...emptyCs.objects,
         ...(csIn.objects ?? {}),
+        schedules: (csIn.objects?.schedules ?? []).map((s) => ({
+          ...s,
+          days_of_week: s.days_of_week ?? [],
+          start_time: s.start_time ?? null,
+          end_time: s.end_time ?? null,
+          utc_offset_minutes: s.utc_offset_minutes ?? 0,
+          timezone_label: s.timezone_label ?? null,
+        })),
       },
       nat: {
         ...emptyCs.nat,
@@ -801,13 +827,29 @@ export function normalizeConfig(raw: Partial<FirewallConfig>): FirewallConfig {
       mirroring: { ...emptyCs.mirroring, ...(csIn.mirroring ?? {}) },
       l2_storm_control: { ...emptyCs.l2_storm_control, ...(csIn.l2_storm_control ?? {}) },
       flowtable: { ...emptyCs.flowtable, ...(csIn.flowtable ?? {}) },
-      ips: { ...emptyCs.ips, ...(csIn.ips ?? {}) },
+      ips: {
+        ...emptyCs.ips,
+        ...(csIn.ips ?? {}),
+        profiles: (csIn.ips?.profiles ?? []).map((p) => ({
+          ...p,
+          blocked_domain_objects: p.blocked_domain_objects ?? [],
+          allowed_domain_objects: p.allowed_domain_objects ?? [],
+          blocked_url_objects: p.blocked_url_objects ?? [],
+          allowed_url_objects: p.allowed_url_objects ?? [],
+        })),
+      },
       ti_and_dns: {
         ...emptyCs.ti_and_dns,
         ...(csIn.ti_and_dns ?? {}),
         dns_proxy: {
           ...emptyCs.ti_and_dns.dns_proxy,
           ...(csIn.ti_and_dns?.dns_proxy ?? {}),
+          profiles: (csIn.ti_and_dns?.dns_proxy?.profiles ?? []).map((p) => ({
+            ...p,
+            blocked_domain_objects: p.blocked_domain_objects ?? [],
+            allowed_domain_objects: p.allowed_domain_objects ?? [],
+            blocked_url_objects: p.blocked_url_objects ?? [],
+          })),
           rust_recursor: {
             ...emptyCs.ti_and_dns.dns_proxy.rust_recursor,
             ...(csIn.ti_and_dns?.dns_proxy?.rust_recursor ?? {}),
@@ -827,6 +869,20 @@ export function normalizeConfig(raw: Partial<FirewallConfig>): FirewallConfig {
       ipsec: { ...emptyCs.ipsec, ...(csIn.ipsec ?? {}) },
       ntp: { ...emptyCs.ntp, ...(csIn.ntp ?? {}) },
       dhcp_relay: { ...emptyCs.dhcp_relay, ...(csIn.dhcp_relay ?? {}) },
+      dhcp_server: {
+        ...emptyCs.dhcp_server,
+        ...(csIn.dhcp_server ?? {}),
+        subnets4: (csIn.dhcp_server?.subnets4 ?? []).map((s) => ({
+          ...s,
+          dns_servers: s.dns_servers ?? [],
+          reservations: s.reservations ?? [],
+        })),
+        subnets6: (csIn.dhcp_server?.subnets6 ?? []).map((s) => ({
+          ...s,
+          dns_servers: s.dns_servers ?? [],
+          reservations: s.reservations ?? [],
+        })),
+      },
       ebpf: { ...emptyCs.ebpf, ...(csIn.ebpf ?? {}) },
     },
   };
@@ -859,7 +915,7 @@ export function diffConfigSections(base: FirewallConfig | null, working: Firewal
   const cmp = (label: string, a: unknown, b: unknown) => {
     if (presetStableJson(a) !== presetStableJson(b)) changed.push(label);
   };
-  cmp("network", [ref.node_local.interfaces, ref.node_local.static_routes, ref.cluster_shared.zones, ref.cluster_shared.bridge_profiles, ref.cluster_shared.tenant_vrfs, ref.cluster_shared.inter_vrf_leaks, ref.cluster_shared.dhcp_relay, ref.cluster_shared.l2_storm_control, ref.cluster_shared.flowtable], [working.node_local.interfaces, working.node_local.static_routes, working.cluster_shared.zones, working.cluster_shared.bridge_profiles, working.cluster_shared.tenant_vrfs, working.cluster_shared.inter_vrf_leaks, working.cluster_shared.dhcp_relay, working.cluster_shared.l2_storm_control, working.cluster_shared.flowtable]);
+  cmp("network", [ref.node_local.interfaces, ref.node_local.static_routes, ref.cluster_shared.zones, ref.cluster_shared.bridge_profiles, ref.cluster_shared.tenant_vrfs, ref.cluster_shared.inter_vrf_leaks, ref.cluster_shared.dhcp_relay, ref.cluster_shared.dhcp_server, ref.cluster_shared.l2_storm_control, ref.cluster_shared.flowtable], [working.node_local.interfaces, working.node_local.static_routes, working.cluster_shared.zones, working.cluster_shared.bridge_profiles, working.cluster_shared.tenant_vrfs, working.cluster_shared.inter_vrf_leaks, working.cluster_shared.dhcp_relay, working.cluster_shared.dhcp_server, working.cluster_shared.l2_storm_control, working.cluster_shared.flowtable]);
   cmp("objects", [ref.cluster_shared.objects, ref.cluster_shared.groups], [working.cluster_shared.objects, working.cluster_shared.groups]);
   cmp("policy", [ref.cluster_shared.default_action, ref.cluster_shared.rules, ref.cluster_shared.nat, ref.cluster_shared.routed_nat_pools], [working.cluster_shared.default_action, working.cluster_shared.rules, working.cluster_shared.nat, working.cluster_shared.routed_nat_pools]);
   cmp("routing", [ref.cluster_shared.routing, ref.cluster_shared.dynamic_routing, ref.cluster_shared.qos, ref.cluster_shared.mirroring, ref.cluster_shared.flowspec_rx_rules], [working.cluster_shared.routing, working.cluster_shared.dynamic_routing, working.cluster_shared.qos, working.cluster_shared.mirroring, working.cluster_shared.flowspec_rx_rules]);
@@ -889,6 +945,17 @@ export function computeObjectReferences(cfg: FirewallConfig): Map<string, number
     }
     bump(r.service_ref);
     bump(r.schedule_ref);
+  }
+  for (const p of cfg.cluster_shared.ips.profiles) {
+    for (const id of p.blocked_domain_objects ?? []) bump(id);
+    for (const id of p.allowed_domain_objects ?? []) bump(id);
+    for (const id of p.blocked_url_objects ?? []) bump(id);
+    for (const id of p.allowed_url_objects ?? []) bump(id);
+  }
+  for (const dp of cfg.cluster_shared.ti_and_dns.dns_proxy.profiles) {
+    for (const id of dp.blocked_domain_objects ?? []) bump(id);
+    for (const id of dp.allowed_domain_objects ?? []) bump(id);
+    for (const id of dp.blocked_url_objects ?? []) bump(id);
   }
   return counts;
 }
@@ -1013,6 +1080,12 @@ export function renameInterfaceAcrossConfig(
     t.xfrm_interface = repStr(t.xfrm_interface);
   }
   cs.dhcp_relay.downstream_interfaces = repArr(cs.dhcp_relay.downstream_interfaces);
+  for (const s4 of cs.dhcp_server.subnets4) {
+    s4.interface = repStr(s4.interface);
+  }
+  for (const s6 of cs.dhcp_server.subnets6) {
+    s6.interface = repStr(s6.interface);
+  }
   for (const bp of cs.bridge_profiles) {
     bp.bridge = repStr(bp.bridge);
     for (const port of bp.ports) {
@@ -1063,6 +1136,17 @@ export function computeObjectRefDetails(cfg: FirewallConfig): Map<string, string
     }
     addRefMapEntry(map, r.service_ref, `rule:${r.id}`);
     addRefMapEntry(map, r.schedule_ref, `rule:${r.id}`);
+  }
+  for (const p of cfg.cluster_shared.ips.profiles) {
+    for (const id of p.blocked_domain_objects ?? []) addRefMapEntry(map, id, `ips:${p.id}(block-dom)`);
+    for (const id of p.allowed_domain_objects ?? []) addRefMapEntry(map, id, `ips:${p.id}(allow-dom)`);
+    for (const id of p.blocked_url_objects ?? []) addRefMapEntry(map, id, `ips:${p.id}(block-url)`);
+    for (const id of p.allowed_url_objects ?? []) addRefMapEntry(map, id, `ips:${p.id}(allow-url)`);
+  }
+  for (const dp of cfg.cluster_shared.ti_and_dns.dns_proxy.profiles) {
+    for (const id of dp.blocked_domain_objects ?? []) addRefMapEntry(map, id, `dns:${dp.id}(block-dom)`);
+    for (const id of dp.allowed_domain_objects ?? []) addRefMapEntry(map, id, `dns:${dp.id}(allow-dom)`);
+    for (const id of dp.blocked_url_objects ?? []) addRefMapEntry(map, id, `dns:${dp.id}(block-url)`);
   }
   return map;
 }
@@ -1222,6 +1306,17 @@ export function renameObjectAcrossConfig(cfg: FirewallConfig, oldId: string, new
     }
     if (r.service_ref === oldId) r.service_ref = newId;
     if (r.schedule_ref === oldId) r.schedule_ref = newId;
+  }
+  for (const p of cs.ips.profiles) {
+    p.blocked_domain_objects = (p.blocked_domain_objects ?? []).map((x) => (x === oldId ? newId : x));
+    p.allowed_domain_objects = (p.allowed_domain_objects ?? []).map((x) => (x === oldId ? newId : x));
+    p.blocked_url_objects = (p.blocked_url_objects ?? []).map((x) => (x === oldId ? newId : x));
+    p.allowed_url_objects = (p.allowed_url_objects ?? []).map((x) => (x === oldId ? newId : x));
+  }
+  for (const dp of cs.ti_and_dns.dns_proxy.profiles) {
+    dp.blocked_domain_objects = (dp.blocked_domain_objects ?? []).map((x) => (x === oldId ? newId : x));
+    dp.allowed_domain_objects = (dp.allowed_domain_objects ?? []).map((x) => (x === oldId ? newId : x));
+    dp.blocked_url_objects = (dp.blocked_url_objects ?? []).map((x) => (x === oldId ? newId : x));
   }
 }
 

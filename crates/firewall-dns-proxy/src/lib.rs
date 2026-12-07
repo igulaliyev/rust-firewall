@@ -145,6 +145,8 @@ mod tests {
             strip_ech: true,
             snoop_domains: vec!["api.partner.example".to_owned()],
             blocked_answer_cidrs: vec![],
+            custom_allowed_domains: vec![],
+            custom_blocked_domains: vec![],
         };
         let guest_policy = DnsClientPolicy {
             profile_id: "vlan-guest".to_owned(),
@@ -153,6 +155,8 @@ mod tests {
             strip_ech: false,
             snoop_domains: vec![],
             blocked_answer_cidrs: vec![],
+            custom_allowed_domains: vec![],
+            custom_blocked_domains: vec![],
         };
         let client_ip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 50));
 
@@ -2125,6 +2129,8 @@ mod tests {
             strip_ech: false,
             snoop_domains: vec![],
             blocked_answer_cidrs: vec![],
+            custom_allowed_domains: vec![],
+            custom_blocked_domains: vec![],
         };
         let client_ip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 5));
 
@@ -2614,6 +2620,8 @@ mod tests {
             strip_ech: false,
             snoop_domains: vec!["api.partner.example".to_owned()],
             blocked_answer_cidrs: vec![],
+            custom_allowed_domains: vec![],
+            custom_blocked_domains: vec![],
         };
         let outcome = engine
             .handle_query(&q_partner, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 5)), &pol)
@@ -2679,6 +2687,7 @@ mod tests {
                 blocked_answer_cidrs: vec![],
                 strip_ech_svcb: true,
                 enable_dns_snoop_ip: true,
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -2716,5 +2725,104 @@ mod tests {
         let ede = extract_ede_option(&out_bad.response_wire)
             .unwrap_or_else(|| panic!("expected EDE_BLOCKED"));
         assert_eq!(ede.info_code, EDE_BLOCKED);
+    }
+
+    #[tokio::test]
+    async fn enforces_bound_domain_and_url_objects_before_ti_with_allow_override() {
+        let mock_up = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind mock up: {e}"));
+        let mock_up_addr = mock_up
+            .local_addr()
+            .unwrap_or_else(|e| panic!("local_addr: {e}"));
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = mock_up.recv_from(&mut buf).await {
+                let resp = build_a_response(&buf[..n], Ipv4Addr::new(93, 184, 216, 34), 60);
+                let _ = mock_up.send_to(&resp, peer).await;
+            }
+        });
+
+        let snap = SuffixRadixSnapshot::compile(
+            &[DomainEntry {
+                domain: "ti-blocked.example".to_owned(),
+                feed_id: "ti-1".to_owned(),
+                category: "malware".to_owned(),
+            }],
+            &[],
+        );
+        let filter = Arc::new(HotDomainFilter::new(snap));
+        let engine =
+            ProtectiveDnsEngine::new(DnsProxyConfig::default(), mock_up_addr, filter, None);
+
+        engine.swap_config(DnsProxyConfig {
+            unbound_upstream: mock_up_addr.to_string(),
+            profiles: vec![firewall_config::DnsProfileConfig {
+                id: "corp-dns".to_owned(),
+                source_cidrs: vec![],
+                block_categories: vec!["malware".to_owned()],
+                blocked_domain_objects: vec!["social-domains".to_owned()],
+                allowed_domain_objects: vec!["allow-exceptions".to_owned()],
+                blocked_url_objects: vec!["blocked-urls".to_owned()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut dom_objs = std::collections::BTreeMap::new();
+        dom_objs.insert(
+            "social-domains".to_owned(),
+            vec!["*.social.example".to_owned()],
+        );
+        dom_objs.insert(
+            "allow-exceptions".to_owned(),
+            vec![
+                "safe.social.example".to_owned(),
+                "ti-blocked.example".to_owned(),
+            ],
+        );
+        let mut url_objs = std::collections::BTreeMap::new();
+        url_objs.insert(
+            "blocked-urls".to_owned(),
+            vec!["https://downloads.badcdn.example/payload.exe".to_owned()],
+        );
+        engine.swap_l7_objects(dom_objs, url_objs);
+
+        let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 10, 22));
+        let eff = engine.policy_for_client(client_ip, &DnsClientPolicy::default());
+
+        // 1. Blocked by Domain object -> NXDOMAIN + EDE 15
+        let q1 = build_test_dns_query(0x7101, "video.social.example", DNS_TYPE_A);
+        let r1 = engine
+            .handle_query(&q1, client_ip, &eff)
+            .await
+            .unwrap_or_else(|e| panic!("q1: {e}"));
+        assert_eq!(r1.event.action, "blocked_custom_object");
+        assert_eq!(
+            extract_ede_option(&r1.response_wire).map(|e| e.info_code),
+            Some(EDE_BLOCKED)
+        );
+
+        // 2. Blocked by URL object host extraction -> NXDOMAIN + EDE 15
+        let q2 = build_test_dns_query(0x7102, "downloads.badcdn.example", DNS_TYPE_A);
+        let r2 = engine
+            .handle_query(&q2, client_ip, &eff)
+            .await
+            .unwrap_or_else(|e| panic!("q2: {e}"));
+        assert_eq!(r2.event.action, "blocked_custom_object");
+
+        // 3. Allowed Domain object overrides both custom blocklist and TI blocklist
+        let q3 = build_test_dns_query(0x7103, "safe.social.example", DNS_TYPE_A);
+        let r3 = engine
+            .handle_query(&q3, client_ip, &eff)
+            .await
+            .unwrap_or_else(|e| panic!("q3: {e}"));
+        assert_eq!(r3.event.action, "allowed");
+
+        let q4 = build_test_dns_query(0x7104, "ti-blocked.example", DNS_TYPE_A);
+        let r4 = engine
+            .handle_query(&q4, client_ip, &eff)
+            .await
+            .unwrap_or_else(|e| panic!("q4: {e}"));
+        assert_eq!(r4.event.action, "allowed");
     }
 }

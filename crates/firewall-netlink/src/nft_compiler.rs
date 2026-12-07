@@ -1117,6 +1117,7 @@ pub fn compile_policy_to_nft(
                         &dnat.original_port.to_be_bytes(),
                     ));
                     if let IpAddr::V4(t4) = dnat.translate_to {
+                        exprs.push(NftExpr::Counter);
                         push_dnat_v4(&mut exprs, t4, Some(dnat.translate_port));
                         rules.push(NftRuleSpec {
                             chain: "nat_prerouting".to_owned(),
@@ -1135,6 +1136,7 @@ pub fn compile_policy_to_nft(
                         &dnat.original_port.to_be_bytes(),
                     ));
                     if let IpAddr::V6(t6) = dnat.translate_to {
+                        exprs.push(NftExpr::Counter);
                         push_dnat_v6(&mut exprs, t6, Some(dnat.translate_port));
                         rules.push(NftRuleSpec {
                             chain: "nat_prerouting".to_owned(),
@@ -1153,6 +1155,7 @@ pub fn compile_policy_to_nft(
             let mut exprs = meta_eq_str(MetaKey::IifName, &nat11.external_interface);
             exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
             exprs.extend(payload_eq(PayloadBase::Network, 16, &ext4.octets()));
+            exprs.push(NftExpr::Counter);
             push_dnat_v4(&mut exprs, int4, None);
             rules.push(NftRuleSpec {
                 chain: "nat_prerouting".to_owned(),
@@ -1164,6 +1167,7 @@ pub fn compile_policy_to_nft(
             let mut exprs = meta_eq_str(MetaKey::IifName, &nat11.external_interface);
             exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
             exprs.extend(payload_eq(PayloadBase::Network, 24, &ext6.octets()));
+            exprs.push(NftExpr::Counter);
             push_dnat_v6(&mut exprs, int6, None);
             rules.push(NftRuleSpec {
                 chain: "nat_prerouting".to_owned(),
@@ -1349,6 +1353,42 @@ pub fn compile_policy_to_nft(
                 comment: format!("input-dhcp6-client-{}", iface.name),
                 exprs,
             });
+        }
+    }
+
+    // 7b. Локальный сервер Kea DHCPv4 (UDP dport 67) и DHCPv6 (UDP dport 547) на настроенных интерфейсах
+    if ir.dhcp_server.enabled {
+        let mut seen_v4_if = BTreeSet::new();
+        for sub4 in &ir.dhcp_server.subnets4 {
+            if seen_v4_if.insert(sub4.interface.as_str()) {
+                let mut exprs = meta_eq_str(MetaKey::IifName, &sub4.interface);
+                exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+                exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+                exprs.extend(payload_eq(PayloadBase::Transport, 2, &67u16.to_be_bytes()));
+                exprs.push(NftExpr::Counter);
+                exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+                rules.push(NftRuleSpec {
+                    chain: "filter_input".to_owned(),
+                    comment: format!("input-dhcp4-server-{}", sub4.interface),
+                    exprs,
+                });
+            }
+        }
+        let mut seen_v6_if = BTreeSet::new();
+        for sub6 in &ir.dhcp_server.subnets6 {
+            if seen_v6_if.insert(sub6.interface.as_str()) {
+                let mut exprs = meta_eq_str(MetaKey::IifName, &sub6.interface);
+                exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
+                exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+                exprs.extend(payload_eq(PayloadBase::Transport, 2, &547u16.to_be_bytes()));
+                exprs.push(NftExpr::Counter);
+                exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+                rules.push(NftRuleSpec {
+                    chain: "filter_input".to_owned(),
+                    comment: format!("input-dhcp6-server-{}", sub6.interface),
+                    exprs,
+                });
+            }
         }
     }
 
@@ -1930,6 +1970,7 @@ pub fn compile_policy_to_nft(
             (IpAddr::V4(int4), IpAddr::V4(ext4)) => {
                 exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
                 exprs.extend(payload_eq(PayloadBase::Network, 12, &int4.octets()));
+                exprs.push(NftExpr::Counter);
                 push_snat_v4(&mut exprs, ext4, None);
                 rules.push(NftRuleSpec {
                     chain: "nat_postrouting".to_owned(),
@@ -1940,6 +1981,7 @@ pub fn compile_policy_to_nft(
             (IpAddr::V6(int6), IpAddr::V6(ext6)) => {
                 exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV6));
                 exprs.extend(payload_eq(PayloadBase::Network, 8, &int6.octets()));
+                exprs.push(NftExpr::Counter);
                 push_snat_v6(&mut exprs, ext6, None);
                 rules.push(NftRuleSpec {
                     chain: "nat_postrouting".to_owned(),
@@ -1995,9 +2037,18 @@ pub fn compile_policy_to_nft(
                             })
                     });
                     match matching_vip {
-                        Some(IpAddr::V4(v4)) => push_snat_v4(&mut exprs, v4, None),
-                        Some(IpAddr::V6(v6)) => push_snat_v6(&mut exprs, v6, None),
-                        None => exprs.push(NftExpr::Masquerade),
+                        Some(IpAddr::V4(v4)) => {
+                            exprs.push(NftExpr::Counter);
+                            push_snat_v4(&mut exprs, v4, None);
+                        }
+                        Some(IpAddr::V6(v6)) => {
+                            exprs.push(NftExpr::Counter);
+                            push_snat_v6(&mut exprs, v6, None);
+                        }
+                        None => {
+                            exprs.push(NftExpr::Counter);
+                            exprs.push(NftExpr::Masquerade);
+                        }
                     }
                 }
                 SnatMode::StaticIp | SnatMode::StaticPool => {
@@ -2007,12 +2058,14 @@ pub fn compile_policy_to_nft(
                                 let min = v4.network();
                                 let max =
                                     (snat.mode == SnatMode::StaticPool).then_some(v4.broadcast());
+                                exprs.push(NftExpr::Counter);
                                 push_snat_v4(&mut exprs, min, max);
                             }
                             IpNet::V6(v6) if snat.family == AddressFamily::Ipv6 => {
                                 let min = v6.network();
                                 let max =
                                     (snat.mode == SnatMode::StaticPool).then_some(v6.broadcast());
+                                exprs.push(NftExpr::Counter);
                                 push_snat_v6(&mut exprs, min, max);
                             }
                             _ => continue,

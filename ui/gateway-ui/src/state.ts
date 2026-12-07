@@ -17,9 +17,11 @@ import type {
   InterfacesTelemetryPayload,
   LiveTelemetryPayload,
   NavSectionId,
+  NeighborEntryDto,
   NftraceStatusPayload,
   PcapBannerPayload,
   RevisionRingSummaryPayload,
+  RuleCountersResponseDto,
   RuntimeStatusPayload,
   SecretMetadataDto,
   SecurityDecisionEventDto,
@@ -50,13 +52,17 @@ export type StateTopic =
   | "boot_slots"
   | "vpn_runtime"
   | "secrets"
-  | "nftrace";
+  | "nftrace"
+  | "rule_counters"
+  | "neighbors";
 
 export interface DecisionsFilterState {
   srcCidr: string;
   dstCidr: string;
   dstPort: string;
   sniSuffix: string;
+  verdict?: string;
+  ruleId?: string;
 }
 
 export interface PcapFilterState {
@@ -111,7 +117,9 @@ export interface AppState {
   vpnRuntime: VpnRuntimePayload | null;
   secretsList: SecretMetadataDto[];
   nftraceStatus: NftraceStatusPayload | null;
-  simulatorPrefill: { src_ip: string; dst_ip: string; dst_port?: number; proto?: string } | null;
+  ruleCounters: RuleCountersResponseDto | null;
+  neighbors: NeighborEntryDto[];
+  simulatorPrefill: { src_ip: string; dst_ip: string; src_port?: number; dst_port?: number; proto?: string; ingress_iface?: string } | null;
   drafts: DraftSummaryDto[];
   proposals: FourEyesProposalDto[];
   users: AdminUserSummary[];
@@ -127,6 +135,9 @@ export interface AppState {
   ruleFilterChain: string;
   ruleFilterFamily: string;
   ruleFilterQuery: string;
+  ruleFilterIngressZone: string;
+  ruleFilterEgressZone: string;
+  ruleFilterUnusedOnly: boolean;
   decisionsFilter: DecisionsFilterState;
   pcapFilter: PcapFilterState;
   lastDraftDiffText: string;
@@ -198,6 +209,8 @@ export const appState: AppState = {
   vpnRuntime: null,
   secretsList: [],
   nftraceStatus: null,
+  ruleCounters: null,
+  neighbors: [],
   simulatorPrefill: null,
   drafts: [],
   proposals: [],
@@ -212,7 +225,10 @@ export const appState: AppState = {
   ruleFilterChain: "all",
   ruleFilterFamily: "all",
   ruleFilterQuery: "",
-  decisionsFilter: { srcCidr: "", dstCidr: "", dstPort: "", sniSuffix: "" },
+  ruleFilterIngressZone: "",
+  ruleFilterEgressZone: "",
+  ruleFilterUnusedOnly: false,
+  decisionsFilter: { srcCidr: "", dstCidr: "", dstPort: "", sniSuffix: "", verdict: "", ruleId: "" },
   pcapFilter: { srcCidr: "", dstCidr: "", l4Proto: "", srcPort: "", dstPort: "", sniSuffix: "" },
   lastDraftDiffText: "",
   lastHaPromoteText: "",

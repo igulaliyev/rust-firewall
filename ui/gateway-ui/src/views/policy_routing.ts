@@ -1,14 +1,18 @@
+import { apiFetch } from "../crypto_api.js";
 import {
   badge,
+  bindAsyncButton,
+  buildStructuredRowsEditor,
   clearEl,
   el,
   emptyState,
+  enhanceInteractiveTable,
   fieldWrap,
   formatEndpointMatch,
   formatPortRanges,
   numberInput,
   openConfirmModal,
-  openModal,
+  openDrawer,
   parseCsvList,
   parseIntOr,
   parsePortRangesStrict,
@@ -43,6 +47,7 @@ import {
   canEmergencyPromoteHa,
   isUiReadOnly,
   mutateConfig,
+  notifyState,
   setSubTab,
   setWorkspaceLiveUpdater,
 } from "../state.js";
@@ -113,6 +118,184 @@ function prActionBadge(action: RuleAction): HTMLSpanElement {
   if (action === "allow") return badge("ALLOW", "success");
   if (action === "reject") return badge("REJECT", "warn");
   return badge(action.toUpperCase(), "danger");
+}
+
+function prFormatBytesShort(bytes: number): string {
+  if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(1)} GB`;
+  if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function prLookupRuleHits(kind: "acl" | "nat" | "pbr", ruleId: string): { packets: number; bytes: number } {
+  let packets = 0;
+  let bytes = 0;
+  for (const c of appState.ruleCounters?.counters ?? []) {
+    if (c.kind === kind && c.rule_id === ruleId) {
+      packets += c.packets;
+      bytes += c.bytes;
+    }
+  }
+  return { packets, bytes };
+}
+
+function prBuildHitCell(kind: "acl" | "nat" | "pbr", ruleId: string): HTMLTableCellElement {
+  if (!appState.ruleCounters) {
+    return el("td", { className: "mono muted" }, "—");
+  }
+  const { packets, bytes } = prLookupRuleHits(kind, ruleId);
+  if (packets === 0) {
+    return el("td", { className: "mono" }, badge("0 hits", "neutral"));
+  }
+  return el(
+    "td",
+    { className: "mono" },
+    el(
+      "div",
+      { className: "cell-stack" },
+      el("span", null, `${packets.toLocaleString("en-US")} pkts`),
+      el("span", { className: "cell-sub" }, prFormatBytesShort(bytes)),
+    ),
+  );
+}
+
+async function prRefreshRuleCounters(): Promise<void> {
+  const res = await apiFetch("/api/v1/runtime/rule-counters", "GET");
+  if (!res.ok) {
+    showToast("Failed to fetch hit counters", await res.text(), "error");
+    return;
+  }
+  appState.ruleCounters = await res.json();
+  notifyState("rule_counters");
+}
+
+function prBuildZonePolicyMatrix(
+  onSelectionChange: () => void,
+  onQuickAdd: (inZone: string, outZone: string) => void,
+): HTMLElement {
+  const cfg = appState.workingConfig;
+  const zones = cfg.cluster_shared.zones.map((z) => z.name);
+  if (zones.length === 0) {
+    return el("div");
+  }
+  const rules = cfg.cluster_shared.rules;
+  const hasFilter = Boolean(appState.ruleFilterIngressZone || appState.ruleFilterEgressZone);
+
+  const headCells: HTMLElement[] = [el("th", null, "Ingress \\ Egress")];
+  for (const ez of zones) {
+    headCells.push(el("th", { className: "mono" }, ez));
+  }
+
+  const bodyRows: HTMLElement[] = [];
+  for (const iz of zones) {
+    const rowCells: HTMLElement[] = [el("th", { className: "mono" }, iz)];
+    for (const ez of zones) {
+      const pairRules = rules.filter((r) => r.enabled !== false && r.ingress_zone === iz && r.egress_zone === ez);
+      const allows = pairRules.filter((r) => r.action === "allow").length;
+      const denies = pairRules.length - allows;
+      let cellCls = "zm-cell zm-cell-empty";
+      let summary = "0";
+      if (pairRules.length > 0) {
+        if (allows > 0 && denies > 0) {
+          cellCls = "zm-cell zm-cell-mixed";
+          summary = `${allows}A / ${denies}D`;
+        } else if (allows > 0) {
+          cellCls = "zm-cell zm-cell-allow";
+          summary = `${allows} Allow`;
+        } else {
+          cellCls = "zm-cell zm-cell-deny";
+          summary = `${denies} Deny`;
+        }
+      }
+      const isSelected = appState.ruleFilterIngressZone === iz && appState.ruleFilterEgressZone === ez;
+      if (isSelected) cellCls += " zm-cell-selected";
+
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          className: cellCls,
+          title: `Filter rules: ${iz} -> ${ez} (${pairRules.length} active rule(s))`,
+          ariaLabel: `Filter firewall rules from zone ${iz} to zone ${ez}, ${pairRules.length} active rules`,
+          onClick: () => {
+            if (isSelected) {
+              appState.ruleFilterIngressZone = "";
+              appState.ruleFilterEgressZone = "";
+            } else {
+              appState.ruleFilterIngressZone = iz;
+              appState.ruleFilterEgressZone = ez;
+            }
+            onSelectionChange();
+          },
+        },
+        el("strong", null, summary),
+      );
+      rowCells.push(el("td", null, btn));
+    }
+    bodyRows.push(el("tr", null, ...rowCells));
+  }
+
+  return el(
+    "section",
+    { className: "card" },
+    el(
+      "div",
+      { className: "card-head" },
+      el(
+        "div",
+        null,
+        el("div", { className: "card-title" }, svgIcon("layers"), "Inter-Zone Policy Matrix (Ingress × Egress)"),
+        el(
+          "div",
+          { className: "card-sub" },
+          hasFilter
+            ? `Active matrix filter: ${appState.ruleFilterIngressZone} → ${appState.ruleFilterEgressZone}`
+            : "Click any zone pair cell to filter the ACL table below or add a rule directly for that zone pair",
+        ),
+      ),
+      el(
+        "div",
+        { className: "row-actions" },
+        hasFilter
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-xs btn-primary mutating-btn",
+                onClick: () => onQuickAdd(appState.ruleFilterIngressZone, appState.ruleFilterEgressZone),
+              },
+              svgIcon("plus"),
+              `Rule ${appState.ruleFilterIngressZone} → ${appState.ruleFilterEgressZone}`,
+            )
+          : null,
+        hasFilter
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-xs btn-ghost",
+                onClick: () => {
+                  appState.ruleFilterIngressZone = "";
+                  appState.ruleFilterEgressZone = "";
+                  onSelectionChange();
+                },
+              },
+              "Clear Matrix Filter",
+            )
+          : null,
+      ),
+    ),
+    el(
+      "div",
+      { className: "zone-matrix-wrap" },
+      el(
+        "table",
+        { className: "zone-matrix-table" },
+        el("thead", null, el("tr", null, ...headCells)),
+        el("tbody", null, ...bodyRows),
+      ),
+    ),
+  );
 }
 
 function prParseIpv4ToUint32(ip: string): number | null {
@@ -217,11 +400,19 @@ function prResolveEgressForIp(ip: string): { zone: string; iface: string | null 
   return { zone: fallbackZone, iface: bestIface };
 }
 
-function prOpenRuleModal(existing: RuleConfig | null, index: number | null): void {
+function prOpenRuleModal(
+  existing: RuleConfig | null,
+  index: number | null,
+  prefill?: { ingress_zone?: string; egress_zone?: string },
+): void {
   const cfg = appState.workingConfig;
   const draft = existing
     ? (JSON.parse(JSON.stringify(existing)) as RuleConfig)
-    : makeDefaultRule(`rule_${cfg.cluster_shared.rules.length + 1}`);
+    : {
+        ...makeDefaultRule(`rule_${cfg.cluster_shared.rules.length + 1}`),
+        ...(prefill?.ingress_zone ? { ingress_zone: prefill.ingress_zone } : {}),
+        ...(prefill?.egress_zone ? { egress_zone: prefill.egress_zone } : {}),
+      };
 
   const zoneOpts =
     cfg.cluster_shared.zones.length > 0
@@ -351,62 +542,60 @@ function prOpenRuleModal(existing: RuleConfig | null, index: number | null): voi
   const synMaxIn = numberInput(draft.syn_protection.max_concurrent_conns, 1, 1000000, "max connections");
   const logSw = toggleSwitch("Log new connections / drops (ct state new / DROP)", draft.log_enabled);
 
-  openModal({
+  const basicPane = el(
+    "div",
+    { className: "form-stack" },
+    el(
+      "div",
+      { className: "form-grid" },
+      fieldWrap("Rule ID *", idIn),
+      fieldWrap("Action", actionSel),
+      fieldWrap("Chain", chainSel),
+      fieldWrap("IP Family", famSel),
+      fieldWrap("Ingress Zone *", inZoneSel),
+      fieldWrap("Egress Zone *", outZoneSel),
+      fieldWrap("Source (type)", srcModeSel),
+      fieldWrap("Source (CIDR or Object ID)", srcValIn),
+      fieldWrap("Destination (type)", dstModeSel),
+      fieldWrap("Destination (CIDR or Object ID)", dstValIn),
+      fieldWrap("Service Object (service_ref)", svcSel),
+      fieldWrap("Protocol (if no service_ref)", protoSel),
+      fieldWrap("Destination Ports", portsIn),
+    ),
+    el("div", { className: "form-grid-2" }, enabledSw.root, logSw.root),
+  );
+
+  const advancedPane = el(
+    "div",
+    { className: "form-stack" },
+    el(
+      "div",
+      { className: "form-grid" },
+      fieldWrap("Rule UID (opt., > 0)", uidIn),
+      fieldWrap("Ingress Interface (opt.)", inIfaceSel),
+      fieldWrap("Egress Interface (opt.)", outIfaceSel),
+      fieldWrap("IPv6 Destination Suffix (opt.)", dstV6SuffixIn),
+      fieldWrap("Dynamic IPv6 Prefix From Interface", prefixIfaceSel),
+      fieldWrap("NAT Mode", natModeSel),
+      fieldWrap("DNAT / 1:1 Ref (dnat_ref)", dnatSel),
+      fieldWrap("L7 IPS Profile", ipsSel),
+      fieldWrap("Schedule (schedule_ref)", schedSel),
+      fieldWrap("Revoke Mode (ct label)", revokeSel),
+      fieldWrap("SYN Protection", synModeSel),
+      fieldWrap("Per-Source SYN Rate", synRateIn),
+      fieldWrap("Max Concurrent Sessions", synMaxIn),
+    ),
+  );
+
+  openDrawer({
     title: existing ? `Firewall Rule "${existing.id}"` : "New Firewall Rule",
     subtitle: "First-match semantics: rules are evaluated strictly top to bottom",
     wide: true,
-    renderBody: (box) => {
-      box.appendChild(
-        el(
-          "div",
-          { className: "form-grid" },
-          fieldWrap("Rule ID *", idIn),
-          fieldWrap("Rule UID (opt., > 0)", uidIn),
-          fieldWrap("Chain", chainSel),
-          fieldWrap("IP Family", famSel),
-          fieldWrap("Action", actionSel),
-          fieldWrap("Ingress Zone *", inZoneSel),
-          fieldWrap("Egress Zone *", outZoneSel),
-          fieldWrap("Ingress Interface (opt.)", inIfaceSel),
-          fieldWrap("Egress Interface (opt.)", outIfaceSel),
-        ),
-      );
-      box.appendChild(
-        el(
-          "div",
-          { className: "form-grid" },
-          fieldWrap("Source (type)", srcModeSel),
-          fieldWrap("Source (CIDR or Object ID)", srcValIn),
-          fieldWrap("Destination (type)", dstModeSel),
-          fieldWrap("Destination (CIDR or Object ID)", dstValIn),
-          fieldWrap("IPv6 Destination Suffix (opt.)", dstV6SuffixIn),
-          fieldWrap("Dynamic IPv6 Prefix From Interface", prefixIfaceSel),
-        ),
-      );
-      box.appendChild(
-        el(
-          "div",
-          { className: "form-grid" },
-          fieldWrap("Service Object (service_ref)", svcSel),
-          fieldWrap("Protocol (if no service_ref)", protoSel),
-          fieldWrap("Destination Ports", portsIn),
-          fieldWrap("NAT Mode", natModeSel),
-          fieldWrap("DNAT / 1:1 Ref (dnat_ref)", dnatSel),
-          fieldWrap("L7 IPS Profile", ipsSel),
-          fieldWrap("Schedule (schedule_ref)", schedSel),
-          fieldWrap("Revoke Mode (ct label)", revokeSel),
-        ),
-      );
-      box.appendChild(
-        el(
-          "div",
-          { className: "form-grid" },
-          fieldWrap("SYN Protection", synModeSel),
-          fieldWrap("Per-Source SYN Rate", synRateIn),
-          fieldWrap("Max Concurrent Sessions", synMaxIn),
-        ),
-      );
-      box.appendChild(el("div", { className: "form-grid-2" }, enabledSw.root, logSw.root));
+    sections: {
+      basic: basicPane,
+      advanced: advancedPane,
+      basicLabel: "Basic (Zones, Endpoints & Service)",
+      advancedLabel: "Advanced (NAT, IPS, Schedule & SYN)",
     },
     onSubmit: () => {
       const id = idIn.value.trim();
@@ -541,7 +730,7 @@ function prOpenDnatModal(existing: DnatRuleConfig | null, index: number | null):
   );
   const enabledSw = toggleSwitch("DNAT rule enabled", existing?.enabled ?? true);
 
-  openModal({
+  openDrawer({
     title: existing ? `DNAT "${existing.id}"` : "New DNAT Rule (Port Forward)",
     subtitle: "To allow DNAT traffic, you also need an allowing FORWARD rule referencing dnat_ref",
     wide: true,
@@ -642,7 +831,7 @@ function prOpenSnatModal(existing: SnatRuleConfig | null, index: number | null):
   const staticSrcIn = textInput(existing?.static_source ?? "", "198.51.100.10/32 (for static_ip / static_pool)");
   const enabledSw = toggleSwitch("SNAT rule enabled", existing?.enabled ?? true);
 
-  openModal({
+  openDrawer({
     title: existing ? `SNAT "${existing.id}"` : "New SNAT / Masquerade Rule",
     renderBody: (box) => {
       box.appendChild(
@@ -695,6 +884,11 @@ function prOpenSnatModal(existing: SnatRuleConfig | null, index: number | null):
 }
 
 export function renderPolicyView(root: HTMLElement): void {
+  setWorkspaceLiveUpdater((topics) => {
+    if (topics.has("rule_counters")) {
+      renderPolicyView(root);
+    }
+  });
   clearEl(root);
   const cfg = appState.workingConfig;
   const activeTab = appState.subTabs.policy || "rules";
@@ -729,7 +923,23 @@ export function renderPolicyView(root: HTMLElement): void {
   );
 
   if (activeTab === "rules") {
+    const matrixHost = el("div");
     const rulesTableHost = el("div");
+    const unusedSet = new Set(appState.ruleCounters?.unused_acl_rule_ids ?? []);
+
+    const renderMatrixSlot = () => {
+      clearEl(matrixHost);
+      matrixHost.appendChild(
+        prBuildZonePolicyMatrix(
+          () => {
+            renderMatrixSlot();
+            renderRulesTableSlot();
+          },
+          (inZone, outZone) => prOpenRuleModal(null, null, { ingress_zone: inZone, egress_zone: outZone }),
+        ),
+      );
+    };
+
     const renderRulesTableSlot = () => {
       clearEl(rulesTableHost);
       const filtered = cfg.cluster_shared.rules
@@ -737,6 +947,12 @@ export function renderPolicyView(root: HTMLElement): void {
         .filter(({ rule }) => {
           if (appState.ruleFilterChain !== "all" && rule.chain !== appState.ruleFilterChain) return false;
           if (appState.ruleFilterFamily !== "all" && rule.family !== appState.ruleFilterFamily) return false;
+          if (appState.ruleFilterIngressZone && rule.ingress_zone !== appState.ruleFilterIngressZone) return false;
+          if (appState.ruleFilterEgressZone && rule.egress_zone !== appState.ruleFilterEgressZone) return false;
+          if (appState.ruleFilterUnusedOnly) {
+            const hits = prLookupRuleHits("acl", rule.id).packets;
+            if (hits > 0 && !unusedSet.has(rule.id)) return false;
+          }
           const q = appState.ruleFilterQuery.trim().toLowerCase();
           if (q) {
             const hay = `${rule.id} ${rule.ingress_zone} ${rule.egress_zone} ${formatEndpointMatch(rule.source)} ${formatEndpointMatch(rule.destination)} ${rule.service_ref ?? ""} ${rule.protocol ?? ""}`.toLowerCase();
@@ -746,7 +962,7 @@ export function renderPolicyView(root: HTMLElement): void {
         });
 
       if (filtered.length === 0) {
-        rulesTableHost.appendChild(emptyState("No rules found", "Add your first firewall rule or adjust the search filters."));
+        rulesTableHost.appendChild(emptyState("No rules found", "Add your first firewall rule or adjust the search / zone matrix filters."));
         return;
       }
       const tbody = el("tbody");
@@ -760,6 +976,7 @@ export function renderPolicyView(root: HTMLElement): void {
         if (!isEnabled) extras.push(badge("DISABLED", "neutral"));
         if (rule.dnat_ref) extras.push(badge(`dnat:${rule.dnat_ref}`, "purple"));
         if (rule.ips_profile) extras.push(badge(`ips:${rule.ips_profile}`, "primary"));
+        if (rule.schedule_ref) extras.push(badge(`sched:${rule.schedule_ref}`, "mono"));
         if (rule.log_enabled) extras.push(badge("LOG", "neutral"));
         if (isShadowed && isEnabled) extras.push(badge("SHADOWED", "warn"));
 
@@ -789,6 +1006,7 @@ export function renderPolicyView(root: HTMLElement): void {
             el("td", { className: "mono" }, formatEndpointMatch(rule.destination)),
             el("td", { className: "mono" }, svcSummary),
             el("td", null, prActionBadge(rule.action)),
+            prBuildHitCell("acl", rule.id),
             el("td", null, el("div", { className: "row-actions" }, ...extras)),
             el(
               "td",
@@ -886,22 +1104,21 @@ export function renderPolicyView(root: HTMLElement): void {
           ),
         );
       });
-      rulesTableHost.appendChild(
+      const rulesWrap = el(
+        "div",
+        { className: "table-wrap" },
         el(
-          "div",
-          { className: "table-wrap" },
+          "table",
+          { className: "data-table" },
           el(
-            "table",
-            { className: "data-table" },
-            el(
-              "thead",
-              null,
-              el("tr", null, el("th", null, "#"), el("th", null, "ID / Chain"), el("th", null, "Zones"), el("th", null, "Source"), el("th", null, "Destination"), el("th", null, "Service / Ports"), el("th", null, "Action"), el("th", null, "Flags"), el("th", null, "Actions")),
-            ),
-            tbody,
+            "thead",
+            null,
+            el("tr", null, el("th", null, "#"), el("th", null, "ID / Chain"), el("th", null, "Zones"), el("th", null, "Source"), el("th", null, "Destination"), el("th", null, "Service / Ports"), el("th", null, "Action"), el("th", null, "Hits"), el("th", null, "Flags"), el("th", null, "Actions")),
           ),
+          tbody,
         ),
       );
+      rulesTableHost.appendChild(enhanceInteractiveTable(rulesWrap, { searchable: false, sortable: true }));
       syncMutatingControls(isUiReadOnly(), canEmergencyPromoteHa());
     };
 
@@ -936,6 +1153,34 @@ export function renderPolicyView(root: HTMLElement): void {
       renderRulesTableSlot();
     });
 
+    const unusedBtn = el(
+      "button",
+      {
+        type: "button",
+        className: appState.ruleFilterUnusedOnly ? "btn btn-sm btn-warn" : "btn btn-sm btn-secondary",
+        title: "Show only enabled rules with 0 kernel packet hits",
+        onClick: () => {
+          appState.ruleFilterUnusedOnly = !appState.ruleFilterUnusedOnly;
+          unusedBtn.className = appState.ruleFilterUnusedOnly ? "btn btn-sm btn-warn" : "btn btn-sm btn-secondary";
+          unusedBtn.textContent = appState.ruleFilterUnusedOnly
+            ? `Unused Only: ON (${unusedSet.size})`
+            : `Unused Rules (${unusedSet.size})`;
+          renderRulesTableSlot();
+        },
+      },
+      appState.ruleFilterUnusedOnly ? `Unused Only: ON (${unusedSet.size})` : `Unused Rules (${unusedSet.size})`,
+    );
+
+    const refreshHitsBtn = bindAsyncButton(
+      el("button", { type: "button", className: "btn btn-sm btn-secondary", title: "Refresh live nftables rule hit counters" }, svgIcon("refresh"), "Refresh Hits"),
+      async () => {
+        await prRefreshRuleCounters();
+      },
+    );
+
+    renderMatrixSlot();
+    root.appendChild(matrixHost);
+
     const card = el(
       "section",
       { className: "card" },
@@ -945,6 +1190,8 @@ export function renderPolicyView(root: HTMLElement): void {
         el("div", { className: "toolbar-grow" }, searchIn),
         chainFilter,
         famFilter,
+        unusedBtn,
+        refreshHitsBtn,
         el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenRuleModal(null, null) }, svgIcon("plus"), "Add Rule"),
       ),
       rulesTableHost,
@@ -964,29 +1211,31 @@ export function renderPolicyView(root: HTMLElement): void {
       ),
       cfg.cluster_shared.nat.dnat.length === 0
         ? emptyState("No DNAT rules configured", "Publish internal DMZ/LAN services via DNAT with an explicit dnat_ref link in ACL.")
-        : el(
-            "div",
-            { className: "table-wrap" },
+        : enhanceInteractiveTable(
             el(
-              "table",
-              { className: "data-table" },
-              el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID"), el("th", null, "Zone / External Address"), el("th", null, "Port"), el("th", null, "Translate To"), el("th", null, "Hairpin / Refs"), el("th", null, "Actions"))),
+              "div",
+              { className: "table-wrap" },
               el(
-                "tbody",
-                null,
-                ...cfg.cluster_shared.nat.dnat.map((d, idx) => {
-                  const origStr = "cidr" in d.original_destination ? d.original_destination.cidr : `iface:${d.original_destination.interface_ip}`;
-                  const isEnabled = d.enabled !== false;
-                  const usedBy = dnatRefs.get(d.id) ?? [];
-                  const useCount = usedBy.length;
-                  return el(
-                    "tr",
-                    { className: isEnabled ? undefined : "row-disabled" },
-                    el("td", { className: "mono" }, `#${idx + 1}`),
-                    el("td", { className: "mono" }, el("strong", null, d.id), !isEnabled ? badge("DISABLED", "neutral") : null),
-                    el("td", { className: "mono" }, `${d.ingress_zone} · ${origStr}`),
-                    el("td", { className: "mono" }, `${d.protocol.toUpperCase()} :${d.original_port}`),
-                    el("td", { className: "mono" }, `${d.translate_to}:${d.translate_port}`),
+                "table",
+                { className: "data-table" },
+                el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID"), el("th", null, "Zone / External Address"), el("th", null, "Port"), el("th", null, "Translate To"), el("th", null, "Hits"), el("th", null, "Hairpin / Refs"), el("th", null, "Actions"))),
+                el(
+                  "tbody",
+                  null,
+                  ...cfg.cluster_shared.nat.dnat.map((d, idx) => {
+                    const origStr = "cidr" in d.original_destination ? d.original_destination.cidr : `iface:${d.original_destination.interface_ip}`;
+                    const isEnabled = d.enabled !== false;
+                    const usedBy = dnatRefs.get(d.id) ?? [];
+                    const useCount = usedBy.length;
+                    return el(
+                      "tr",
+                      { className: isEnabled ? undefined : "row-disabled" },
+                      el("td", { className: "mono" }, `#${idx + 1}`),
+                      el("td", { className: "mono" }, el("strong", null, d.id), !isEnabled ? badge("DISABLED", "neutral") : null),
+                      el("td", { className: "mono" }, `${d.ingress_zone} · ${origStr}`),
+                      el("td", { className: "mono" }, `${d.protocol.toUpperCase()} :${d.original_port}`),
+                      el("td", { className: "mono" }, `${d.translate_to}:${d.translate_port}`),
+                      prBuildHitCell("nat", d.id),
                     el(
                       "td",
                       null,
@@ -1144,6 +1393,8 @@ export function renderPolicyView(root: HTMLElement): void {
                 }),
               ),
             ),
+            ),
+            { searchPlaceholder: "Filter DNAT rules…" },
           ),
     );
     root.appendChild(card);
@@ -1159,27 +1410,29 @@ export function renderPolicyView(root: HTMLElement): void {
       ),
       cfg.cluster_shared.nat.snat.length === 0
         ? emptyState("No SNAT rules configured", "Add an interface_ip or static_ip SNAT rule for internal networks accessing WAN.")
-        : el(
-            "div",
-            { className: "table-wrap" },
+        : enhanceInteractiveTable(
             el(
-              "table",
-              { className: "data-table" },
-              el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID"), el("th", null, "Ingress Zones"), el("th", null, "Egress Zone / Interface"), el("th", null, "Mode"), el("th", null, "Static Source"), el("th", null, "Actions"))),
+              "div",
+              { className: "table-wrap" },
               el(
-                "tbody",
-                null,
-                ...cfg.cluster_shared.nat.snat.map((s, idx) => {
-                  const isEnabled = s.enabled !== false;
-                  return el(
-                    "tr",
-                    { className: isEnabled ? undefined : "row-disabled" },
-                    el("td", { className: "mono" }, `#${idx + 1}`),
-                    el("td", { className: "mono" }, el("strong", null, s.id), !isEnabled ? badge("DISABLED", "neutral") : null),
-                    el("td", { className: "mono" }, s.ingress_zones.join(", ") || "—"),
-                    el("td", { className: "mono" }, `${s.egress_zone}${s.egress_interface ? ` (${s.egress_interface})` : ""}`),
-                    el("td", null, badge(s.mode, "primary")),
-                    el("td", { className: "mono" }, s.static_source ?? "auto"),
+                "table",
+                { className: "data-table" },
+                el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID"), el("th", null, "Ingress Zones"), el("th", null, "Egress Zone / Interface"), el("th", null, "Mode"), el("th", null, "Static Source"), el("th", null, "Hits"), el("th", null, "Actions"))),
+                el(
+                  "tbody",
+                  null,
+                  ...cfg.cluster_shared.nat.snat.map((s, idx) => {
+                    const isEnabled = s.enabled !== false;
+                    return el(
+                      "tr",
+                      { className: isEnabled ? undefined : "row-disabled" },
+                      el("td", { className: "mono" }, `#${idx + 1}`),
+                      el("td", { className: "mono" }, el("strong", null, s.id), !isEnabled ? badge("DISABLED", "neutral") : null),
+                      el("td", { className: "mono" }, s.ingress_zones.join(", ") || "—"),
+                      el("td", { className: "mono" }, `${s.egress_zone}${s.egress_interface ? ` (${s.egress_interface})` : ""}`),
+                      el("td", null, badge(s.mode, "primary")),
+                      el("td", { className: "mono" }, s.static_source ?? "auto"),
+                      prBuildHitCell("nat", s.id),
                     el(
                       "td",
                       null,
@@ -1272,6 +1525,8 @@ export function renderPolicyView(root: HTMLElement): void {
                 }),
               ),
             ),
+            ),
+            { searchPlaceholder: "Filter SNAT rules…" },
           ),
     );
     root.appendChild(card);
@@ -1292,7 +1547,7 @@ export function renderPolicyView(root: HTMLElement): void {
         existing?.hairpin?.cross_vlan_snat ?? "preserve_client_ip",
       );
       const enabledSw = toggleSwitch("1:1 NAT enabled", existing?.enabled ?? true);
-      openModal({
+      openDrawer({
         title: existing ? `Edit 1:1 NAT "${existing.id}"` : "New 1:1 NAT (BINAT)",
         wide: true,
         renderBody: (box) => {
@@ -1342,7 +1597,7 @@ export function renderPolicyView(root: HTMLElement): void {
       const idIn = textInput(existing?.id ?? `pool_wan_${cfg.cluster_shared.routed_nat_pools.length + 1}`);
       const ifIn = textInput(existing?.interface ?? "wan0");
       const cidrIn = textInput(existing?.cidr ?? "198.51.100.64/28");
-      openModal({
+      openDrawer({
         title: existing ? `Edit Routed NAT Pool "${existing.id}"` : "Routed NAT Pool (routed_nat_pools)",
         renderBody: (box) => {
           box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Pool ID *", idIn), fieldWrap("WAN Interface *", ifIn), fieldWrap("CIDR Subnet *", cidrIn)));
@@ -1590,7 +1845,7 @@ function prOpenGatewayModal(existing: WanGatewayConfig | null, idx: number | nul
   const flDownSel = selectInput([{ value: "all", label: "All" }, { value: "udp", label: "UDP" }, { value: "none", label: "None" }], existing?.health_check.flush_states_on_down ?? "all");
   const flRecSel = selectInput([{ value: "none", label: "None" }, { value: "udp", label: "UDP" }, { value: "all", label: "All" }], existing?.health_check.flush_states_on_recover ?? "none");
 
-  openModal({
+  openDrawer({
     title: existing ? `WAN Gateway "${existing.id}"` : "New Multi-WAN Gateway",
     wide: true,
     renderBody: (box) => {
@@ -1665,14 +1920,52 @@ function prOpenGatewayGroupModal(existing: GatewayGroupConfig | null, idx: numbe
   const fbSel = selectInput([{ value: "auto", label: "Auto" }, { value: "manual", label: "Manual" }], existing?.failback ?? "auto");
   const stickySel = selectInput([{ value: "src_dst", label: "Src + Dst IP" }, { value: "five_tuple", label: "5-Tuple" }], existing?.sticky ?? "src_dst");
   const downSel = selectInput([{ value: "blackhole", label: "Blackhole (prevent leak)" }, { value: "main_fallback", label: "Main table fallback" }], existing?.on_all_down ?? "blackhole");
-  const membersIn = textInput(
-    (existing?.members ?? gws.map((g, i) => ({ gateway: g.id, tier: i + 1, weight: 50 }))).map((m) => `${m.gateway}:${m.tier}:${m.weight}`).join(", "),
-    "gw_isp1:1:100, gw_isp2:2:50",
-  );
   const crossSw = toggleSwitch("Allow cross-zone failover", existing?.allow_cross_zone_failover ?? false);
 
-  openModal({
+  const initialMembers: GatewayGroupMemberConfig[] = existing?.members?.length
+    ? existing.members
+    : gws.map((g, i) => ({ gateway: g.id, tier: i + 1, weight: 50 }));
+
+  const membersEditor = buildStructuredRowsEditor<GatewayGroupMemberConfig>({
+    items: initialMembers,
+    addLabel: "Add Member Gateway",
+    emptyText: "No gateways assigned to this group yet.",
+    makeDefault: () => ({ gateway: gws[0]?.id ?? "", tier: 1, weight: 50 }),
+    renderRow: (item, _idx, notifyChange) => {
+      const gwOpts = gws.length > 0
+        ? gws.map((g) => ({ value: g.id, label: `${g.id} (${g.interface})` }))
+        : [{ value: item.gateway, label: item.gateway || "— create WAN gateway first —" }];
+      if (item.gateway && !gwOpts.some((o) => o.value === item.gateway)) {
+        gwOpts.unshift({ value: item.gateway, label: item.gateway });
+      }
+      const gwSel = selectInput(gwOpts, item.gateway);
+      gwSel.addEventListener("change", () => {
+        item.gateway = gwSel.value;
+        notifyChange();
+      });
+      const tierIn = numberInput(item.tier, 1, 16, "Tier");
+      tierIn.addEventListener("input", () => {
+        item.tier = Math.max(1, parseIntOr(tierIn.value, 1));
+        notifyChange();
+      });
+      const weightIn = numberInput(item.weight, 1, 1000, "Weight");
+      weightIn.addEventListener("input", () => {
+        item.weight = Math.max(1, parseIntOr(weightIn.value, 50));
+        notifyChange();
+      });
+      return el(
+        "div",
+        { className: "form-grid" },
+        fieldWrap("Gateway *", gwSel),
+        fieldWrap("Tier (1 = primary)", tierIn),
+        fieldWrap("Weight", weightIn),
+      );
+    },
+  });
+
+  openDrawer({
     title: existing ? `Gateway Group "${existing.id}"` : "New Multi-WAN Gateway Group",
+    wide: true,
     renderBody: (box) => {
       box.appendChild(
         el(
@@ -1683,9 +1976,9 @@ function prOpenGatewayGroupModal(existing: GatewayGroupConfig | null, idx: numbe
           fieldWrap("Failback Policy", fbSel),
           fieldWrap("Sticky Mode", stickySel),
           fieldWrap("When All Gateways Down", downSel),
-          fieldWrap("Members (gw_id:tier:weight)", membersIn),
         ),
       );
+      box.appendChild(fieldWrap("Member Gateways (Structured Tier / Weight)", membersEditor.root));
       box.appendChild(crossSw.root);
     },
     onSubmit: () => {
@@ -1694,16 +1987,16 @@ function prOpenGatewayGroupModal(existing: GatewayGroupConfig | null, idx: numbe
         showModalError("Enter a Gateway Group ID.");
         return false;
       }
-      const members: GatewayGroupMemberConfig[] = parseCsvList(membersIn.value).map((s) => {
-        const [gateway, t, w] = s.split(":");
-        return {
-          gateway: (gateway ?? "").trim(),
-          tier: parseIntOr(t ?? "1", 1),
-          weight: parseIntOr(w ?? "50", 50),
-        };
-      }).filter((m) => m.gateway.length > 0);
+      const members = membersEditor
+        .getItems()
+        .map((m) => ({
+          gateway: m.gateway.trim(),
+          tier: Math.max(1, m.tier),
+          weight: Math.max(1, m.weight),
+        }))
+        .filter((m) => m.gateway.length > 0);
       if (members.length === 0) {
-        showModalError("Add at least one member in the format gw_id:tier:weight.");
+        showModalError("Add at least one member gateway.");
         return false;
       }
       const next: GatewayGroupConfig = {
@@ -1761,26 +2054,42 @@ function prOpenPbrModal(existing: PbrRuleConfig | null, idx: number | null): voi
   const bypassSw = toggleSwitch("Exclude local subnets (bypass_local_routes)", existing?.bypass_local_routes ?? true);
   const enabledSw = toggleSwitch("PBR rule enabled", existing?.enabled ?? true);
 
-  openModal({
+  const pbrBasic = el(
+    "div",
+    { className: "form-stack" },
+    el(
+      "div",
+      { className: "form-grid" },
+      fieldWrap("PBR Rule ID *", idIn),
+      fieldWrap("IP Family", famSel),
+      fieldWrap("Ingress Zone *", zoneSel),
+      fieldWrap("Target Gateway Group *", grpSel),
+      fieldWrap("Source CIDR", srcIn),
+      fieldWrap("Destination CIDR", dstIn),
+    ),
+    enabledSw.root,
+  );
+  const pbrAdvanced = el(
+    "div",
+    { className: "form-stack" },
+    el(
+      "div",
+      { className: "form-grid" },
+      fieldWrap("Protocol", protoSel),
+      fieldWrap("Destination Ports", portsIn),
+      fieldWrap("QoS Class ID (1..255)", qosIn),
+    ),
+    bypassSw.root,
+  );
+
+  openDrawer({
     title: existing ? `PBR Rule "${existing.id}"` : "New Policy-Based Routing Rule",
     wide: true,
-    renderBody: (box) => {
-      box.appendChild(
-        el(
-          "div",
-          { className: "form-grid" },
-          fieldWrap("PBR Rule ID *", idIn),
-          fieldWrap("IP Family", famSel),
-          fieldWrap("Ingress Zone *", zoneSel),
-          fieldWrap("Target Gateway Group *", grpSel),
-          fieldWrap("Source CIDR", srcIn),
-          fieldWrap("Destination CIDR", dstIn),
-          fieldWrap("Protocol", protoSel),
-          fieldWrap("Destination Ports", portsIn),
-          fieldWrap("QoS Class ID (1..255)", qosIn),
-        ),
-      );
-      box.appendChild(el("div", { className: "form-grid-2" }, enabledSw.root, bypassSw.root));
+    sections: {
+      basic: pbrBasic,
+      advanced: pbrAdvanced,
+      basicLabel: "Basic (Zone, CIDR & Gateway Group)",
+      advancedLabel: "Advanced (L4 Match, QoS & Bypass)",
     },
     onSubmit: () => {
       if (!idIn.value.trim()) {
@@ -1856,33 +2165,49 @@ function prOpenBgpNeighborModal(existing: BgpNeighborConfig | null, idx: number 
   const fsTxSw = toggleSwitch("FlowSpec TX (announce DDoS mitigation rules)", existing?.flowspec_tx ?? false);
   const fsRxSw = toggleSwitch("FlowSpec RX (accept under Policy Guard, P2)", existing?.flowspec_rx ?? false);
 
-  openModal({
+  const bgpBasic = el(
+    "div",
+    { className: "form-stack" },
+    el(
+      "div",
+      { className: "form-grid" },
+      fieldWrap("Neighbor ID *", idIn),
+      fieldWrap("Peer IP *", peerIn),
+      fieldWrap("Remote AS *", asnIn),
+      fieldWrap("Interface *", ifSel),
+      fieldWrap("RFC 9234 BGP Role", roleSel),
+      fieldWrap("Import Policy (Prefix List)", impIn),
+      fieldWrap("Export Policy (Prefix List)", expIn),
+      fieldWrap("Description", descIn),
+    ),
+    enabledSw.root,
+  );
+  const bgpAdvanced = el(
+    "div",
+    { className: "form-stack" },
+    el(
+      "div",
+      { className: "form-grid" },
+      fieldWrap("GTSM TTL Hops", gtsmIn),
+      fieldWrap("TCP-AO/MD5 Authentication", authModeSel),
+      fieldWrap("Key Reference (key_ref)", authKeyIn),
+      fieldWrap("BFD Profile", bfdIn),
+      fieldWrap("Max-Prefix Limit", maxPrefIn),
+      fieldWrap("Max-Prefix Warning (%)", maxPrefWarnIn),
+      fieldWrap("On Max-Prefix Exceeded", maxPrefActSel),
+      fieldWrap("RTBH Community (opt.)", rtbhCommIn),
+    ),
+    el("div", { className: "form-grid-2" }, fsTxSw.root, fsRxSw.root),
+  );
+
+  openDrawer({
     title: existing ? `BGP Neighbor "${existing.id}"` : "New BGP Neighbor (BIRD 2)",
     wide: true,
-    renderBody: (box) => {
-      box.appendChild(
-        el(
-          "div",
-          { className: "form-grid" },
-          fieldWrap("Neighbor ID *", idIn),
-          fieldWrap("Peer IP *", peerIn),
-          fieldWrap("Remote AS *", asnIn),
-          fieldWrap("Interface *", ifSel),
-          fieldWrap("RFC 9234 BGP Role", roleSel),
-          fieldWrap("GTSM TTL Hops", gtsmIn),
-          fieldWrap("TCP-AO/MD5 Authentication", authModeSel),
-          fieldWrap("Key Reference (key_ref)", authKeyIn),
-          fieldWrap("BFD Profile", bfdIn),
-          fieldWrap("Max-Prefix Limit", maxPrefIn),
-          fieldWrap("Max-Prefix Warning (%)", maxPrefWarnIn),
-          fieldWrap("On Max-Prefix Exceeded", maxPrefActSel),
-          fieldWrap("Import Policy (Prefix List)", impIn),
-          fieldWrap("Export Policy (Prefix List)", expIn),
-          fieldWrap("RTBH Community (opt.)", rtbhCommIn),
-          fieldWrap("Description", descIn),
-        ),
-      );
-      box.appendChild(el("div", { className: "form-grid-2" }, enabledSw.root, fsTxSw.root, fsRxSw.root));
+    sections: {
+      basic: bgpBasic,
+      advanced: bgpAdvanced,
+      basicLabel: "Basic (Peer, AS & RFC 8212 Policies)",
+      advancedLabel: "Advanced (TCP-AO, BFD, Max-Prefix & FlowSpec)",
     },
     onSubmit: () => {
       if (!idIn.value.trim() || !peerIn.value.trim()) {
@@ -1941,12 +2266,45 @@ function prOpenQosModal(existing: QosInterfaceConfig | null, idx: number | null)
   const ingIn = numberInput(existing?.ingress_kbps, 64, 100000000, "opt. (IFB / BPF policer)");
   const ovhIn = numberInput(existing?.overhead_bytes ?? 18, 0, 128);
   const vrfZoneIn = numberInput(existing?.vrf_ct_zone ?? 0, 0, 4095);
-  const slaIn = textInput(
-    (existing?.sla_classes ?? []).map((cl) => `${cl.class_id}:${cl.name}:${cl.cir_kbps}:${cl.pir_kbps}`).join(", "),
-    "1:voip:50000:100000, 2:corp:200000:400000 (for HTB)",
-  );
 
-  openModal({
+  const slaEditor = buildStructuredRowsEditor<QosSlaClassConfig>({
+    items: existing?.sla_classes ?? [],
+    addLabel: "Add HTB SLA Class",
+    emptyText: "No HTB SLA classes (optional for Fair-AQM / EDT).",
+    makeDefault: () => ({ class_id: 1, name: "voip", cir_kbps: 50000, pir_kbps: 100000 }),
+    renderRow: (item, _idx, notifyChange) => {
+      const cidIn = numberInput(item.class_id, 1, 255, "ID");
+      cidIn.addEventListener("input", () => {
+        item.class_id = Math.max(1, Math.min(255, parseIntOr(cidIn.value, 1)));
+        notifyChange();
+      });
+      const nameIn = textInput(item.name, "voip / corp");
+      nameIn.addEventListener("input", () => {
+        item.name = nameIn.value.trim();
+        notifyChange();
+      });
+      const cirIn = numberInput(item.cir_kbps, 64, 100000000, "CIR kbps");
+      cirIn.addEventListener("input", () => {
+        item.cir_kbps = Math.max(64, parseIntOr(cirIn.value, 10000));
+        notifyChange();
+      });
+      const pirIn = numberInput(item.pir_kbps, 64, 100000000, "PIR kbps");
+      pirIn.addEventListener("input", () => {
+        item.pir_kbps = Math.max(64, parseIntOr(pirIn.value, 50000));
+        notifyChange();
+      });
+      return el(
+        "div",
+        { className: "form-grid" },
+        fieldWrap("Class ID", cidIn),
+        fieldWrap("Class Name", nameIn),
+        fieldWrap("CIR (kbps)", cirIn),
+        fieldWrap("PIR (kbps)", pirIn),
+      );
+    },
+  });
+
+  openDrawer({
     title: existing ? `QoS on ${existing.interface}` : "New Interface QoS Profile",
     wide: true,
     renderBody: (box) => {
@@ -1960,9 +2318,9 @@ function prOpenQosModal(existing: QosInterfaceConfig | null, idx: number | null)
           fieldWrap("Ingress Bandwidth (kbps, opt.)", ingIn),
           fieldWrap("Overhead (bytes, 18/44)", ovhIn),
           fieldWrap("VRF Conntrack Zone (0 = main)", vrfZoneIn),
-          fieldWrap("HTB SLA Classes (id:name:cir:pir)", slaIn),
         ),
       );
+      box.appendChild(fieldWrap("HTB SLA Classes (Structured)", slaEditor.root));
     },
     onSubmit: () => {
       if (!ifSel.value) {
@@ -1974,16 +2332,14 @@ function prOpenQosModal(existing: QosInterfaceConfig | null, idx: number | null)
         showModalError("Egress bandwidth must be at least 64 kbps.");
         return false;
       }
-      const sla_classes: QosSlaClassConfig[] = parseCsvList(slaIn.value)
-        .map((s) => {
-          const [cid, name, cir, pir] = s.split(":");
-          return {
-            class_id: parseIntOr(cid ?? "1", 1),
-            name: (name ?? "class").trim(),
-            cir_kbps: parseIntOr(cir ?? "10000", 10000),
-            pir_kbps: parseIntOr(pir ?? "50000", 50000),
-          };
-        })
+      const sla_classes = slaEditor
+        .getItems()
+        .map((x) => ({
+          class_id: Math.max(1, x.class_id),
+          name: x.name.trim(),
+          cir_kbps: Math.max(64, x.cir_kbps),
+          pir_kbps: Math.max(x.cir_kbps, x.pir_kbps),
+        }))
         .filter((x) => x.name.length > 0);
       const next: QosInterfaceConfig = {
         interface: ifSel.value,
@@ -2071,7 +2427,7 @@ function prOpenOspfAreaModal(existing: OspfAreaConfig | null, idx: number | null
   };
   renderRows();
 
-  openModal({
+  openDrawer({
     title: existing ? `Edit OSPF Area ${existing.id}` : "Add OSPF Area",
     wide: true,
     renderBody: (box) => {
@@ -2133,7 +2489,7 @@ function prOpenBfdProfileModal(existing: BfdProfileConfig | null, idx: number | 
   const multIn = numberInput(existing?.detect_multiplier ?? 3, 2, 20);
   const gtsmSw = toggleSwitch("Enforce GTSM TTL=255 (RFC 5881 single-hop security)", existing?.gtsm_ttl_255 ?? true);
 
-  openModal({
+  openDrawer({
     title: existing ? `Edit BFD Profile "${existing.name}"` : "New BFD Profile",
     renderBody: (box) => {
       box.appendChild(
@@ -2185,7 +2541,7 @@ function prOpenRpkiValidatorModal(existing: RpkiValidatorConfig | null, idx: num
   const addrIn = textInput(existing?.address ?? "10.250.0.20");
   const portIn = numberInput(existing?.port ?? 8282, 1, 65535);
   const vrfIn = textInput(existing?.vrf ?? "vrf-mgmt", "vrf-mgmt (mandatory when RPKI enabled)");
-  openModal({
+  openDrawer({
     title: existing ? `Edit RPKI-RTR Validator (${existing.address})` : "Add RPKI-RTR Validator",
     renderBody: (box) => {
       box.appendChild(
@@ -2274,7 +2630,7 @@ function prOpenPrefixListModal(existing: PrefixListConfig | null, idx: number | 
   };
   renderEntries();
 
-  openModal({
+  openDrawer({
     title: existing ? `Edit Prefix List "${existing.name}"` : "New Prefix List (BGP Import/Export)",
     wide: true,
     renderBody: (box) => {
@@ -2362,7 +2718,7 @@ function prOpenFlowSpecModal(existing: FlowSpecRuleConfig | null, idx: number | 
   const actSel = selectInput([{ value: "drop", label: "DROP" }, { value: "rate", label: "Rate Limit (bps)" }], isRate ? "rate" : "drop");
   const bpsIn = numberInput(isRate && typeof existing.action === "object" ? existing.action.rate_limit_bps : 10000000, 1000, 10000000000);
 
-  openModal({
+  openDrawer({
     title: existing ? `Edit BGP FlowSpec RX Rule "${existing.id}"` : "Add BGP FlowSpec RX Rule",
     wide: true,
     renderBody: (box) => {
@@ -2538,13 +2894,14 @@ export function renderRoutingView(root: HTMLElement): void {
         el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Configured WAN Gateways"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenGatewayModal(null, null) }, svgIcon("plus"), "Add WAN Gateway")),
         cfg.cluster_shared.routing.gateways.length === 0
           ? emptyState("No Multi-WAN gateways configured", "Add 2 or more WAN links for failover and load balancing.")
-          : el(
-              "div",
-              { className: "table-wrap" },
+          : enhanceInteractiveTable(
               el(
-                "table",
-                { className: "data-table" },
-                el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Interface / Nexthop"), el("th", null, "Table / Mark"), el("th", null, "Health-Check"), el("th", null, "References"), el("th", null, "Actions"))),
+                "div",
+                { className: "table-wrap" },
+                el(
+                  "table",
+                  { className: "data-table" },
+                  el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Interface / Nexthop"), el("th", null, "Table / Mark"), el("th", null, "Health-Check"), el("th", null, "References"), el("th", null, "Actions"))),
                 el(
                   "tbody",
                   null,
@@ -2596,6 +2953,8 @@ export function renderRoutingView(root: HTMLElement): void {
                 ),
               ),
             ),
+            { searchPlaceholder: "Filter WAN gateways…" },
+          ),
       ),
     );
 
@@ -2606,13 +2965,14 @@ export function renderRoutingView(root: HTMLElement): void {
         el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Load-Balancing / Failover Groups"), el("button", { type: "button", className: "btn btn-sm btn-secondary mutating-btn", onClick: () => prOpenGatewayGroupModal(null, null) }, svgIcon("plus"), "Add Group")),
         cfg.cluster_shared.routing.gateway_groups.length === 0
           ? el("p", { className: "muted" }, "No gateway groups created.")
-          : el(
-              "div",
-              { className: "table-wrap" },
+          : enhanceInteractiveTable(
               el(
-                "table",
-                { className: "data-table" },
-                el("thead", null, el("tr", null, el("th", null, "Group ID"), el("th", null, "Mode"), el("th", null, "Members"), el("th", null, "All Down"), el("th", null, "References"), el("th", null, "Actions"))),
+                "div",
+                { className: "table-wrap" },
+                el(
+                  "table",
+                  { className: "data-table" },
+                  el("thead", null, el("tr", null, el("th", null, "Group ID"), el("th", null, "Mode"), el("th", null, "Members"), el("th", null, "All Down"), el("th", null, "References"), el("th", null, "Actions"))),
                 el(
                   "tbody",
                   null,
@@ -2664,56 +3024,75 @@ export function renderRoutingView(root: HTMLElement): void {
                 ),
               ),
             ),
+            { searchPlaceholder: "Filter gateway groups…" },
+          ),
       ),
     );
   } else if (activeTab === "pbr") {
+    setWorkspaceLiveUpdater((topics) => {
+      if (topics.has("rule_counters")) renderRoutingView(root);
+    });
     const pbrRules = cfg.cluster_shared.routing.pbr_rules;
+    const pbrRefreshHitsBtn = el("button", { type: "button", className: "btn btn-sm btn-secondary" }, svgIcon("refresh"), "Refresh Hits");
+    bindAsyncButton(pbrRefreshHitsBtn, prRefreshRuleCounters);
     root.appendChild(
       el(
         "section",
         { className: "card" },
-        el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Policy-Based Routing (PBR) Rules"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenPbrModal(null, null) }, svgIcon("plus"), "Add PBR")),
+        el(
+          "div",
+          { className: "card-head" },
+          el("div", { className: "card-title" }, "Policy-Based Routing (PBR) Rules"),
+          el(
+            "div",
+            { className: "row-actions" },
+            pbrRefreshHitsBtn,
+            el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenPbrModal(null, null) }, svgIcon("plus"), "Add PBR"),
+          ),
+        ),
         pbrRules.length === 0
           ? emptyState("No PBR rules configured", "Steer selected subnets, zones, or ports to a specific Multi-WAN gateway group.")
-          : el(
-              "div",
-              { className: "table-wrap" },
+          : enhanceInteractiveTable(
               el(
-                "table",
-                { className: "data-table" },
-                el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "Status"), el("th", null, "ID"), el("th", null, "Zone"), el("th", null, "Src → Dst"), el("th", null, "Gateway Group"), el("th", null, "QoS"), el("th", null, "Actions"))),
+                "div",
+                { className: "table-wrap" },
                 el(
-                  "tbody",
-                  null,
-                  ...pbrRules.map((p, i) => {
-                    const isOn = p.enabled !== false;
-                    return el(
-                      "tr",
-                      { className: isOn ? undefined : "row-disabled" },
-                      el("td", { className: "mono" }, `#${i + 1}`),
-                      el(
-                        "td",
-                        null,
+                  "table",
+                  { className: "data-table" },
+                  el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "Status"), el("th", null, "ID"), el("th", null, "Zone"), el("th", null, "Src → Dst"), el("th", null, "Gateway Group"), el("th", null, "QoS"), el("th", null, "Hits"), el("th", null, "Actions"))),
+                  el(
+                    "tbody",
+                    null,
+                    ...pbrRules.map((p, i) => {
+                      const isOn = p.enabled !== false;
+                      return el(
+                        "tr",
+                        { className: isOn ? undefined : "row-disabled" },
+                        el("td", { className: "mono" }, `#${i + 1}`),
                         el(
-                          "button",
-                          {
-                            type: "button",
-                            className: isOn ? "btn btn-xs btn-secondary mutating-btn" : "btn btn-xs btn-ghost mutating-btn",
-                            title: isOn ? "Disable PBR rule in PolicyIr" : "Enable PBR rule",
-                            onClick: () =>
-                              mutateConfig((c) => {
-                                const target = c.cluster_shared.routing.pbr_rules[i];
-                                if (target) target.enabled = !isOn;
-                              }),
-                          },
-                          isOn ? "On" : "Off",
+                          "td",
+                          null,
+                          el(
+                            "button",
+                            {
+                              type: "button",
+                              className: isOn ? "btn btn-xs btn-secondary mutating-btn" : "btn btn-xs btn-ghost mutating-btn",
+                              title: isOn ? "Disable PBR rule in PolicyIr" : "Enable PBR rule",
+                              onClick: () =>
+                                mutateConfig((c) => {
+                                  const target = c.cluster_shared.routing.pbr_rules[i];
+                                  if (target) target.enabled = !isOn;
+                                }),
+                            },
+                            isOn ? "On" : "Off",
+                          ),
                         ),
-                      ),
-                      el("td", { className: "mono" }, el("strong", null, p.id)),
-                      el("td", null, badge(p.ingress_zone, "success")),
-                      el("td", { className: "mono" }, `${p.source_cidr ?? "any"} → ${p.destination_cidr ?? "any"}${p.protocol ? ` (${p.protocol}${p.destination_ports.length > 0 ? `:${formatPortRanges(p.destination_ports)}` : ""})` : ""}`),
-                      el("td", null, badge(p.target_group, "primary")),
-                      el("td", { className: "mono" }, p.qos_class_id !== null ? String(p.qos_class_id) : "—"),
+                        el("td", { className: "mono" }, el("strong", null, p.id)),
+                        el("td", null, badge(p.ingress_zone, "success")),
+                        el("td", { className: "mono" }, `${p.source_cidr ?? "any"} → ${p.destination_cidr ?? "any"}${p.protocol ? ` (${p.protocol}${p.destination_ports.length > 0 ? `:${formatPortRanges(p.destination_ports)}` : ""})` : ""}`),
+                        el("td", null, badge(p.target_group, "primary")),
+                        el("td", { className: "mono" }, p.qos_class_id !== null ? String(p.qos_class_id) : "—"),
+                        prBuildHitCell("pbr", p.id),
                       el(
                         "td",
                         null,
@@ -2793,6 +3172,8 @@ export function renderRoutingView(root: HTMLElement): void {
                 ),
               ),
             ),
+            { searchPlaceholder: "Filter PBR rules…" },
+          ),
       ),
     );
   } else if (activeTab === "bird2") {
@@ -3616,7 +3997,7 @@ export function renderRoutingView(root: HTMLElement): void {
       kindSel.addEventListener("change", syncKindVis);
       syncKindVis();
 
-      openModal({
+      openDrawer({
         title: existing ? `Edit Mirror Destination "${existing.id}"` : "New Mirror Destination",
         wide: true,
         renderBody: (box) => {
@@ -3734,7 +4115,7 @@ export function renderRoutingView(root: HTMLElement): void {
       const sampIn = numberInput(existing?.sampling_ratio ?? 1, 1, 10000);
       const ttlIn = numberInput(existing?.ttl_secs, 1, 86400, "unlimited (empty)");
 
-      openModal({
+      openDrawer({
         title: existing ? `Edit Mirroring Session "${existing.id}"` : "New Port Mirroring Session (TC clsact pref 200)",
         wide: true,
         renderBody: (box) => {

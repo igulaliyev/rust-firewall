@@ -592,8 +592,12 @@ function el(tag, props, ...children) {
             node.id = props.id;
         if (props.title)
             node.title = props.title;
-        if (props.ariaLabel)
+        if (props.ariaLabel) {
             node.setAttribute("aria-label", props.ariaLabel);
+        }
+        else if (tag === "button" && props.title) {
+            node.setAttribute("aria-label", props.title);
+        }
         if (props.dataset) {
             for (const [k, v] of Object.entries(props.dataset)) {
                 node.dataset[k] = v;
@@ -810,30 +814,142 @@ function showToast(title, detail = "", variant = "info") {
 let activeModalCleanup = null;
 let activeModalErrorBox = null;
 let activeModalSubmitBtn = null;
+let activeDrawerCleanup = null;
+let activeDrawerErrorBox = null;
+let activeDrawerSubmitBtn = null;
+let domOverlaySeq = 0;
+function getTopOverlayErrorBox() {
+    if (activeModalErrorBox && activeModalErrorBox.isConnected)
+        return activeModalErrorBox;
+    if (activeDrawerErrorBox && activeDrawerErrorBox.isConnected)
+        return activeDrawerErrorBox;
+    return null;
+}
+function getTopOverlaySubmitBtn() {
+    if (activeModalSubmitBtn && activeModalSubmitBtn.isConnected)
+        return activeModalSubmitBtn;
+    if (activeDrawerSubmitBtn && activeDrawerSubmitBtn.isConnected)
+        return activeDrawerSubmitBtn;
+    return null;
+}
+function listFocusableElements(root) {
+    const selector = [
+        "a[href]",
+        "button:not([disabled])",
+        "input:not([disabled]):not([type='hidden'])",
+        "select:not([disabled])",
+        "textarea:not([disabled])",
+        "[tabindex]:not([tabindex='-1'])",
+    ].join(",");
+    return Array.from(root.querySelectorAll(selector)).filter((node) => !node.closest(".hidden") && node.offsetParent !== null);
+}
+function attachOverlayKeyboardTrap(backdropEl, panelEl, preventDismiss, onClose, submitBtn) {
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panelEl.tabIndex = -1;
+    window.setTimeout(() => {
+        if (!panelEl.isConnected)
+            return;
+        const focusables = listFocusableElements(panelEl);
+        const preferred = focusables.find((n) => (n instanceof HTMLInputElement && !n.readOnly) ||
+            n instanceof HTMLSelectElement ||
+            (n instanceof HTMLTextAreaElement && !n.readOnly)) ?? focusables[0];
+        if (preferred) {
+            preferred.focus();
+        }
+        else {
+            panelEl.focus();
+        }
+    }, 15);
+    const onKey = (ev) => {
+        // If a modal is stacked over a drawer, let only the topmost overlay handle keyboard events.
+        const modalBackdrop = byId("modal-backdrop");
+        if (backdropEl.id === "drawer-backdrop" &&
+            modalBackdrop &&
+            !modalBackdrop.classList.contains("hidden")) {
+            return;
+        }
+        if (ev.key === "Escape" && !preventDismiss) {
+            ev.preventDefault();
+            onClose();
+            return;
+        }
+        if (ev.key === "Tab") {
+            const focusables = listFocusableElements(panelEl);
+            if (focusables.length === 0) {
+                ev.preventDefault();
+                panelEl.focus();
+                return;
+            }
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const active = document.activeElement;
+            if (ev.shiftKey) {
+                if (active === first || !panelEl.contains(active)) {
+                    ev.preventDefault();
+                    last.focus();
+                }
+            }
+            else if (active === last || !panelEl.contains(active)) {
+                ev.preventDefault();
+                first.focus();
+            }
+            return;
+        }
+        if (ev.key === "Enter" &&
+            submitBtn &&
+            !submitBtn.disabled &&
+            ev.target instanceof HTMLElement &&
+            panelEl.contains(ev.target)) {
+            const t = ev.target;
+            if ((t instanceof HTMLInputElement &&
+                !["checkbox", "radio", "button", "submit", "file"].includes(t.type)) ||
+                t instanceof HTMLSelectElement) {
+                ev.preventDefault();
+                submitBtn.click();
+            }
+        }
+    };
+    const onBgClick = (ev) => {
+        if (ev.target === backdropEl && !preventDismiss)
+            onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    backdropEl.addEventListener("click", onBgClick);
+    return () => {
+        document.removeEventListener("keydown", onKey);
+        backdropEl.removeEventListener("click", onBgClick);
+        if (previouslyFocused && previouslyFocused.isConnected) {
+            previouslyFocused.focus();
+        }
+    };
+}
 function showModalError(msg) {
-    if (!activeModalErrorBox) {
+    const errBox = getTopOverlayErrorBox();
+    if (!errBox) {
         showToast("Validation error", msg, "error");
         return;
     }
-    activeModalErrorBox.textContent = msg;
-    activeModalErrorBox.classList.remove("hidden");
-    activeModalErrorBox.scrollIntoView({ block: "nearest" });
+    errBox.textContent = msg;
+    errBox.classList.remove("hidden");
+    errBox.scrollIntoView({ block: "nearest" });
 }
 function clearModalError() {
-    if (!activeModalErrorBox)
+    const errBox = getTopOverlayErrorBox();
+    if (!errBox)
         return;
-    activeModalErrorBox.textContent = "";
-    activeModalErrorBox.classList.add("hidden");
+    errBox.textContent = "";
+    errBox.classList.add("hidden");
 }
 function setModalSubmitDisabled(disabled) {
-    if (!activeModalSubmitBtn)
+    const submitBtn = getTopOverlaySubmitBtn();
+    if (!submitBtn)
         return;
-    activeModalSubmitBtn.disabled = disabled;
+    submitBtn.disabled = disabled;
     if (disabled) {
-        activeModalSubmitBtn.dataset.logicalDisabled = "1";
+        submitBtn.dataset.logicalDisabled = "1";
     }
     else {
-        delete activeModalSubmitBtn.dataset.logicalDisabled;
+        delete submitBtn.dataset.logicalDisabled;
     }
 }
 function closeModal() {
@@ -849,16 +965,35 @@ function closeModal() {
         clearEl(backdrop);
     }
 }
+function closeDrawer() {
+    if (activeDrawerCleanup) {
+        activeDrawerCleanup();
+        activeDrawerCleanup = null;
+    }
+    activeDrawerErrorBox = null;
+    activeDrawerSubmitBtn = null;
+    const backdrop = byId("drawer-backdrop");
+    if (backdrop) {
+        backdrop.classList.add("hidden");
+        clearEl(backdrop);
+    }
+}
 function openModal(opts) {
     closeModal();
     const backdrop = byId("modal-backdrop");
     if (!backdrop)
         return;
-    const errorBox = el("div", { id: "active-modal-error", className: "modal-error alert-row alert-row-danger hidden" });
+    domOverlaySeq += 1;
+    const titleId = `fw-modal-title-${domOverlaySeq}`;
+    const errorBox = el("div", {
+        id: `active-modal-error-${domOverlaySeq}`,
+        className: "modal-error alert-row alert-row-danger hidden",
+    });
+    errorBox.setAttribute("role", "alert");
     activeModalErrorBox = errorBox;
     const body = el("div", { className: "modal-body" }, errorBox);
     opts.renderBody(body);
-    const header = el("div", { className: "modal-header" }, el("div", { className: "modal-heading" }, el("h3", null, opts.title), opts.subtitle ? el("p", { className: "muted modal-sub" }, opts.subtitle) : null), opts.preventDismiss
+    const header = el("div", { className: "modal-header" }, el("div", { className: "modal-heading" }, el("h3", { id: titleId }, opts.title), opts.subtitle ? el("p", { className: "muted modal-sub" }, opts.subtitle) : null), opts.preventDismiss
         ? null
         : el("button", {
             type: "button",
@@ -903,22 +1038,127 @@ function openModal(opts) {
                 onClick: () => closeModal(),
             }, opts.cancelLabel ?? "Cancel"), submitBtn);
     const dialog = el("div", { className: opts.wide ? "modal-dialog modal-wide" : "modal-dialog" }, header, body, footer);
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-labelledby", titleId);
     backdrop.appendChild(dialog);
     backdrop.classList.remove("hidden");
-    const onKey = (ev) => {
-        if (ev.key === "Escape" && !opts.preventDismiss)
-            closeModal();
-    };
-    const onBgClick = (ev) => {
-        if (ev.target === backdrop && !opts.preventDismiss)
-            closeModal();
-    };
-    document.addEventListener("keydown", onKey);
-    backdrop.addEventListener("click", onBgClick);
-    activeModalCleanup = () => {
-        document.removeEventListener("keydown", onKey);
-        backdrop.removeEventListener("click", onBgClick);
-    };
+    activeModalCleanup = attachOverlayKeyboardTrap(backdrop, dialog, Boolean(opts.preventDismiss), closeModal, submitBtn);
+}
+function openDrawer(opts) {
+    closeDrawer();
+    const backdrop = byId("drawer-backdrop");
+    if (!backdrop) {
+        // Fallback to modal if drawer backdrop is absent
+        openModal({
+            title: opts.title,
+            subtitle: opts.subtitle,
+            wide: opts.wide,
+            submitLabel: opts.submitLabel,
+            cancelLabel: opts.cancelLabel,
+            danger: opts.danger,
+            hideFooter: opts.hideFooter,
+            preventDismiss: opts.preventDismiss,
+            renderBody: (box) => {
+                if (opts.sections) {
+                    box.appendChild(opts.sections.basic);
+                    box.appendChild(opts.sections.advanced);
+                }
+                if (opts.renderBody)
+                    opts.renderBody(box);
+            },
+            onSubmit: opts.onSubmit,
+        });
+        return;
+    }
+    domOverlaySeq += 1;
+    const titleId = `fw-drawer-title-${domOverlaySeq}`;
+    const errorBox = el("div", {
+        id: `active-drawer-error-${domOverlaySeq}`,
+        className: "modal-error alert-row alert-row-danger hidden",
+    });
+    errorBox.setAttribute("role", "alert");
+    activeDrawerErrorBox = errorBox;
+    const header = el("div", { className: "drawer-header" }, el("div", { className: "modal-heading" }, el("h3", { id: titleId }, opts.title), opts.subtitle ? el("p", { className: "muted modal-sub" }, opts.subtitle) : null), opts.preventDismiss
+        ? null
+        : el("button", {
+            type: "button",
+            className: "icon-btn",
+            title: "Close",
+            ariaLabel: "Close drawer",
+            onClick: () => closeDrawer(),
+        }, svgIcon("close")));
+    let tabsBar = null;
+    const body = el("div", { className: "drawer-body" }, errorBox);
+    if (opts.sections) {
+        const basicPane = opts.sections.basic;
+        const advPane = opts.sections.advanced;
+        advPane.classList.add("hidden");
+        const basicTabBtn = el("button", { type: "button", className: "drawer-tab drawer-tab-active" }, opts.sections.basicLabel ?? "Basic");
+        const advTabBtn = el("button", { type: "button", className: "drawer-tab" }, opts.sections.advancedLabel ?? "Advanced");
+        basicTabBtn.setAttribute("aria-selected", "true");
+        advTabBtn.setAttribute("aria-selected", "false");
+        const setTab = (tab) => {
+            const isBasic = tab === "basic";
+            basicPane.classList.toggle("hidden", !isBasic);
+            advPane.classList.toggle("hidden", isBasic);
+            basicTabBtn.classList.toggle("drawer-tab-active", isBasic);
+            advTabBtn.classList.toggle("drawer-tab-active", !isBasic);
+            basicTabBtn.setAttribute("aria-selected", isBasic ? "true" : "false");
+            advTabBtn.setAttribute("aria-selected", isBasic ? "false" : "true");
+        };
+        basicTabBtn.addEventListener("click", () => setTab("basic"));
+        advTabBtn.addEventListener("click", () => setTab("advanced"));
+        tabsBar = el("div", { className: "drawer-tabs" }, basicTabBtn, advTabBtn);
+        tabsBar.setAttribute("role", "tablist");
+        body.appendChild(basicPane);
+        body.appendChild(advPane);
+    }
+    if (opts.renderBody) {
+        opts.renderBody(body);
+    }
+    const submitBtn = opts.onSubmit
+        ? (() => {
+            const btn = el("button", {
+                type: "button",
+                className: opts.danger ? "btn btn-danger" : "btn btn-primary",
+                onClick: async () => {
+                    if (!opts.onSubmit || btn.disabled)
+                        return;
+                    clearModalError();
+                    btn.disabled = true;
+                    try {
+                        const res = await opts.onSubmit();
+                        if (res !== false)
+                            closeDrawer();
+                    }
+                    finally {
+                        if (btn.isConnected && btn.dataset.logicalDisabled !== "1") {
+                            btn.disabled = false;
+                        }
+                    }
+                },
+            }, opts.submitLabel ?? "Save");
+            return btn;
+        })()
+        : null;
+    activeDrawerSubmitBtn = submitBtn;
+    const footer = opts.hideFooter
+        ? null
+        : el("div", { className: "drawer-footer" }, opts.preventDismiss
+            ? null
+            : el("button", {
+                type: "button",
+                className: "btn btn-ghost",
+                onClick: () => closeDrawer(),
+            }, opts.cancelLabel ?? "Cancel"), submitBtn);
+    const panel = el("div", { className: opts.wide ? "drawer-panel drawer-wide" : "drawer-panel" }, header, tabsBar, body, footer);
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-labelledby", titleId);
+    backdrop.appendChild(panel);
+    backdrop.classList.remove("hidden");
+    activeDrawerCleanup = attachOverlayKeyboardTrap(backdrop, panel, Boolean(opts.preventDismiss), closeDrawer, submitBtn);
 }
 function openOneTimeSecretModal(opts) {
     const ackSw = toggleSwitch("I have securely saved or downloaded these one-time credentials", false, (checked) => {
@@ -961,8 +1201,176 @@ function openConfirmModal(title, message, confirmLabel, onConfirm) {
     });
 }
 // ---- Reusable Form Builders ----
+let domFieldSeq = 0;
 function fieldWrap(labelText, control, hint) {
-    return el("div", { className: "field" }, el("label", { className: "field-label" }, labelText), control, hint ? el("div", { className: "field-hint" }, hint) : null);
+    let forId;
+    if (control instanceof HTMLInputElement ||
+        control instanceof HTMLSelectElement ||
+        control instanceof HTMLTextAreaElement) {
+        if (!control.id) {
+            domFieldSeq += 1;
+            control.id = `fw-field-${domFieldSeq}`;
+        }
+        forId = control.id;
+    }
+    return el("div", { className: "field" }, el("label", { className: "field-label", forId }, labelText), control, hint ? el("div", { className: "field-hint" }, hint) : null);
+}
+function buildStructuredRowsEditor(opts) {
+    const rowsData = opts.items.map((x) => structuredClone(x));
+    const listHost = el("div", { className: "structured-list" });
+    const emitChange = () => {
+        if (opts.onChange)
+            opts.onChange(rowsData);
+    };
+    const renderRows = () => {
+        clearEl(listHost);
+        if (rowsData.length === 0) {
+            listHost.appendChild(el("div", { className: "structured-empty muted" }, opts.emptyText ?? "No entries configured."));
+            return;
+        }
+        rowsData.forEach((item, idx) => {
+            const content = opts.renderRow(item, idx, emitChange);
+            const rmBtn = el("button", {
+                type: "button",
+                className: "icon-btn icon-btn-danger",
+                title: "Remove entry",
+                ariaLabel: `Remove entry ${idx + 1}`,
+                onClick: () => {
+                    rowsData.splice(idx, 1);
+                    renderRows();
+                    emitChange();
+                },
+            }, svgIcon("trash"));
+            listHost.appendChild(el("div", { className: "structured-row" }, content, rmBtn));
+        });
+    };
+    renderRows();
+    const addBtn = el("button", {
+        type: "button",
+        className: "btn btn-xs btn-secondary",
+        onClick: () => {
+            rowsData.push(opts.makeDefault());
+            renderRows();
+            emitChange();
+        },
+    }, svgIcon("plus"), opts.addLabel);
+    const root = el("div", { className: "structured-editor" }, listHost, el("div", { className: "structured-actions" }, addBtn));
+    return {
+        root,
+        getItems: () => rowsData,
+    };
+}
+function domParseSortableKey(raw) {
+    const text = raw.trim();
+    const ipv4Match = text.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/\d+)?/);
+    if (ipv4Match) {
+        const a = Number(ipv4Match[1]);
+        const b = Number(ipv4Match[2]);
+        const c = Number(ipv4Match[3]);
+        const d = Number(ipv4Match[4]);
+        if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+            return { kind: 1, num: ((a * 256 + b) * 256 + c) * 256 + d, str: text.toLowerCase() };
+        }
+    }
+    const numMatch = text.replace(/,/g, "").match(/^-?\d+(?:\.\d+)?/);
+    if (numMatch && /^-?\d+(?:\.\d+)?(?:\s*(?:ms|s|us|%|bps|kbps|mbps|gbps|pkts|b|kb|mb|gb|tb|hops|\/s))?$/i.test(text.replace(/,/g, ""))) {
+        let val = Number.parseFloat(numMatch[0]);
+        if (/gbps|gb\b/i.test(text))
+            val *= 1e9;
+        else if (/mbps|mb\b/i.test(text))
+            val *= 1e6;
+        else if (/kbps|kb\b/i.test(text))
+            val *= 1e3;
+        return { kind: 2, num: val, str: text.toLowerCase() };
+    }
+    return { kind: 3, num: 0, str: text.toLowerCase() };
+}
+function enhanceInteractiveTable(tableWrap, opts) {
+    const table = tableWrap.querySelector("table");
+    if (!table)
+        return tableWrap;
+    const tbody = table.tBodies[0];
+    const theadRow = table.tHead?.rows[0];
+    if (!tbody || !theadRow)
+        return tableWrap;
+    const searchable = opts?.searchable ?? true;
+    const sortable = opts?.sortable ?? true;
+    if (sortable) {
+        const headers = Array.from(theadRow.cells);
+        let activeCol = -1;
+        let activeDir = "ascending";
+        headers.forEach((th, colIdx) => {
+            const lbl = (th.textContent ?? "").trim().toLowerCase();
+            if (!lbl || lbl === "actions" || lbl === "action" || lbl === "#")
+                return;
+            th.classList.add("th-sortable");
+            th.setAttribute("aria-sort", "none");
+            th.tabIndex = 0;
+            const doSort = () => {
+                if (activeCol === colIdx) {
+                    activeDir = activeDir === "ascending" ? "descending" : "ascending";
+                }
+                else {
+                    activeCol = colIdx;
+                    activeDir = "ascending";
+                }
+                headers.forEach((h, i) => {
+                    if (h.classList.contains("th-sortable")) {
+                        h.setAttribute("aria-sort", i === colIdx ? activeDir : "none");
+                    }
+                });
+                const rows = Array.from(tbody.rows).filter((r) => r.cells.length > 1);
+                rows.sort((ra, rb) => {
+                    const ka = domParseSortableKey(ra.cells[colIdx]?.textContent ?? "");
+                    const kb = domParseSortableKey(rb.cells[colIdx]?.textContent ?? "");
+                    let cmp = 0;
+                    if (ka.kind === kb.kind && ka.kind !== 3) {
+                        cmp = ka.num - kb.num;
+                    }
+                    else {
+                        cmp = ka.str.localeCompare(kb.str);
+                    }
+                    return activeDir === "ascending" ? cmp : -cmp;
+                });
+                for (const row of rows)
+                    tbody.appendChild(row);
+            };
+            th.addEventListener("click", doSort);
+            th.addEventListener("keydown", (ev) => {
+                if (ev.key === "Enter" || ev.key === " ") {
+                    ev.preventDefault();
+                    doSort();
+                }
+            });
+        });
+    }
+    if (!searchable)
+        return tableWrap;
+    const allDataRows = () => Array.from(tbody.rows).filter((r) => r.cells.length > 1);
+    if (allDataRows().length < 2)
+        return tableWrap;
+    const countBadge = el("span", { className: "table-search-count muted" }, `${allDataRows().length} rows`);
+    const searchIn = el("input", {
+        type: "search",
+        className: "input table-search-input",
+        placeholder: opts?.searchPlaceholder ?? "Filter rows…",
+        ariaLabel: opts?.searchPlaceholder ?? "Filter table rows",
+        onInput: () => {
+            const q = searchIn.value.trim().toLowerCase();
+            const rows = allDataRows();
+            let shown = 0;
+            for (const row of rows) {
+                const match = !q || (row.textContent ?? "").toLowerCase().includes(q);
+                row.classList.toggle("hidden", !match);
+                if (match)
+                    shown += 1;
+            }
+            countBadge.textContent = q ? `${shown} / ${rows.length} rows` : `${rows.length} rows`;
+        },
+    });
+    const bar = el("div", { className: "table-search-bar" }, searchIn, countBadge);
+    const container = el("div", { className: "interactive-table-shell" }, bar, tableWrap);
+    return container;
 }
 function textInput(value, placeholder = "") {
     return el("input", { type: "text", className: "input", value, placeholder });
@@ -1404,6 +1812,14 @@ function makeEmptyClusterShared(clusterId) {
             insert_option82: false,
             circuit_id_prefix: "",
         },
+        dhcp_server: {
+            enabled: false,
+            authoritative: true,
+            max_packets_per_client_per_sec: 15,
+            max_leases_per_subnet: 4096,
+            subnets4: [],
+            subnets6: [],
+        },
         bridge_profiles: [],
         tenant_vrfs: [],
         inter_vrf_leaks: [],
@@ -1630,6 +2046,10 @@ function createEnterprisePerimeterPreset() {
             enforce_protocol_on_port: true,
             block_tls_ech: false,
             force_no_fastpath: false,
+            blocked_domain_objects: [],
+            allowed_domain_objects: [],
+            blocked_url_objects: [],
+            allowed_url_objects: [],
         },
     ];
     if (cfg.cluster_shared.rules.length > 0) {
@@ -1647,6 +2067,9 @@ function createEnterprisePerimeterPreset() {
             blocked_answer_cidrs: [],
             strip_ech_svcb: false,
             enable_dns_snoop_ip: true,
+            blocked_domain_objects: [],
+            allowed_domain_objects: [],
+            blocked_url_objects: [],
         },
     ];
     return cfg;
@@ -1731,6 +2154,9 @@ function createDatacenterP2Preset() {
             blocked_answer_cidrs: [],
             strip_ech_svcb: false,
             enable_dns_snoop_ip: true,
+            blocked_domain_objects: [],
+            allowed_domain_objects: [],
+            blocked_url_objects: [],
         },
     ];
     cfg.cluster_shared.ebpf = {
@@ -1859,6 +2285,14 @@ function normalizeConfig(raw) {
             objects: {
                 ...emptyCs.objects,
                 ...(csIn.objects ?? {}),
+                schedules: (csIn.objects?.schedules ?? []).map((s) => ({
+                    ...s,
+                    days_of_week: s.days_of_week ?? [],
+                    start_time: s.start_time ?? null,
+                    end_time: s.end_time ?? null,
+                    utc_offset_minutes: s.utc_offset_minutes ?? 0,
+                    timezone_label: s.timezone_label ?? null,
+                })),
             },
             nat: {
                 ...emptyCs.nat,
@@ -1891,13 +2325,29 @@ function normalizeConfig(raw) {
             mirroring: { ...emptyCs.mirroring, ...(csIn.mirroring ?? {}) },
             l2_storm_control: { ...emptyCs.l2_storm_control, ...(csIn.l2_storm_control ?? {}) },
             flowtable: { ...emptyCs.flowtable, ...(csIn.flowtable ?? {}) },
-            ips: { ...emptyCs.ips, ...(csIn.ips ?? {}) },
+            ips: {
+                ...emptyCs.ips,
+                ...(csIn.ips ?? {}),
+                profiles: (csIn.ips?.profiles ?? []).map((p) => ({
+                    ...p,
+                    blocked_domain_objects: p.blocked_domain_objects ?? [],
+                    allowed_domain_objects: p.allowed_domain_objects ?? [],
+                    blocked_url_objects: p.blocked_url_objects ?? [],
+                    allowed_url_objects: p.allowed_url_objects ?? [],
+                })),
+            },
             ti_and_dns: {
                 ...emptyCs.ti_and_dns,
                 ...(csIn.ti_and_dns ?? {}),
                 dns_proxy: {
                     ...emptyCs.ti_and_dns.dns_proxy,
                     ...(csIn.ti_and_dns?.dns_proxy ?? {}),
+                    profiles: (csIn.ti_and_dns?.dns_proxy?.profiles ?? []).map((p) => ({
+                        ...p,
+                        blocked_domain_objects: p.blocked_domain_objects ?? [],
+                        allowed_domain_objects: p.allowed_domain_objects ?? [],
+                        blocked_url_objects: p.blocked_url_objects ?? [],
+                    })),
                     rust_recursor: {
                         ...emptyCs.ti_and_dns.dns_proxy.rust_recursor,
                         ...(csIn.ti_and_dns?.dns_proxy?.rust_recursor ?? {}),
@@ -1917,6 +2367,20 @@ function normalizeConfig(raw) {
             ipsec: { ...emptyCs.ipsec, ...(csIn.ipsec ?? {}) },
             ntp: { ...emptyCs.ntp, ...(csIn.ntp ?? {}) },
             dhcp_relay: { ...emptyCs.dhcp_relay, ...(csIn.dhcp_relay ?? {}) },
+            dhcp_server: {
+                ...emptyCs.dhcp_server,
+                ...(csIn.dhcp_server ?? {}),
+                subnets4: (csIn.dhcp_server?.subnets4 ?? []).map((s) => ({
+                    ...s,
+                    dns_servers: s.dns_servers ?? [],
+                    reservations: s.reservations ?? [],
+                })),
+                subnets6: (csIn.dhcp_server?.subnets6 ?? []).map((s) => ({
+                    ...s,
+                    dns_servers: s.dns_servers ?? [],
+                    reservations: s.reservations ?? [],
+                })),
+            },
             ebpf: { ...emptyCs.ebpf, ...(csIn.ebpf ?? {}) },
         },
     };
@@ -1946,7 +2410,7 @@ function diffConfigSections(base, working) {
         if (presetStableJson(a) !== presetStableJson(b))
             changed.push(label);
     };
-    cmp("network", [ref.node_local.interfaces, ref.node_local.static_routes, ref.cluster_shared.zones, ref.cluster_shared.bridge_profiles, ref.cluster_shared.tenant_vrfs, ref.cluster_shared.inter_vrf_leaks, ref.cluster_shared.dhcp_relay, ref.cluster_shared.l2_storm_control, ref.cluster_shared.flowtable], [working.node_local.interfaces, working.node_local.static_routes, working.cluster_shared.zones, working.cluster_shared.bridge_profiles, working.cluster_shared.tenant_vrfs, working.cluster_shared.inter_vrf_leaks, working.cluster_shared.dhcp_relay, working.cluster_shared.l2_storm_control, working.cluster_shared.flowtable]);
+    cmp("network", [ref.node_local.interfaces, ref.node_local.static_routes, ref.cluster_shared.zones, ref.cluster_shared.bridge_profiles, ref.cluster_shared.tenant_vrfs, ref.cluster_shared.inter_vrf_leaks, ref.cluster_shared.dhcp_relay, ref.cluster_shared.dhcp_server, ref.cluster_shared.l2_storm_control, ref.cluster_shared.flowtable], [working.node_local.interfaces, working.node_local.static_routes, working.cluster_shared.zones, working.cluster_shared.bridge_profiles, working.cluster_shared.tenant_vrfs, working.cluster_shared.inter_vrf_leaks, working.cluster_shared.dhcp_relay, working.cluster_shared.dhcp_server, working.cluster_shared.l2_storm_control, working.cluster_shared.flowtable]);
     cmp("objects", [ref.cluster_shared.objects, ref.cluster_shared.groups], [working.cluster_shared.objects, working.cluster_shared.groups]);
     cmp("policy", [ref.cluster_shared.default_action, ref.cluster_shared.rules, ref.cluster_shared.nat, ref.cluster_shared.routed_nat_pools], [working.cluster_shared.default_action, working.cluster_shared.rules, working.cluster_shared.nat, working.cluster_shared.routed_nat_pools]);
     cmp("routing", [ref.cluster_shared.routing, ref.cluster_shared.dynamic_routing, ref.cluster_shared.qos, ref.cluster_shared.mirroring, ref.cluster_shared.flowspec_rx_rules], [working.cluster_shared.routing, working.cluster_shared.dynamic_routing, working.cluster_shared.qos, working.cluster_shared.mirroring, working.cluster_shared.flowspec_rx_rules]);
@@ -1981,6 +2445,24 @@ function computeObjectReferences(cfg) {
         }
         bump(r.service_ref);
         bump(r.schedule_ref);
+    }
+    for (const p of cfg.cluster_shared.ips.profiles) {
+        for (const id of p.blocked_domain_objects ?? [])
+            bump(id);
+        for (const id of p.allowed_domain_objects ?? [])
+            bump(id);
+        for (const id of p.blocked_url_objects ?? [])
+            bump(id);
+        for (const id of p.allowed_url_objects ?? [])
+            bump(id);
+    }
+    for (const dp of cfg.cluster_shared.ti_and_dns.dns_proxy.profiles) {
+        for (const id of dp.blocked_domain_objects ?? [])
+            bump(id);
+        for (const id of dp.allowed_domain_objects ?? [])
+            bump(id);
+        for (const id of dp.blocked_url_objects ?? [])
+            bump(id);
     }
     return counts;
 }
@@ -2102,6 +2584,12 @@ function renameInterfaceAcrossConfig(cfg, oldName, newName) {
         t.xfrm_interface = repStr(t.xfrm_interface);
     }
     cs.dhcp_relay.downstream_interfaces = repArr(cs.dhcp_relay.downstream_interfaces);
+    for (const s4 of cs.dhcp_server.subnets4) {
+        s4.interface = repStr(s4.interface);
+    }
+    for (const s6 of cs.dhcp_server.subnets6) {
+        s6.interface = repStr(s6.interface);
+    }
     for (const bp of cs.bridge_profiles) {
         bp.bridge = repStr(bp.bridge);
         for (const port of bp.ports) {
@@ -2157,6 +2645,24 @@ function computeObjectRefDetails(cfg) {
         }
         addRefMapEntry(map, r.service_ref, `rule:${r.id}`);
         addRefMapEntry(map, r.schedule_ref, `rule:${r.id}`);
+    }
+    for (const p of cfg.cluster_shared.ips.profiles) {
+        for (const id of p.blocked_domain_objects ?? [])
+            addRefMapEntry(map, id, `ips:${p.id}(block-dom)`);
+        for (const id of p.allowed_domain_objects ?? [])
+            addRefMapEntry(map, id, `ips:${p.id}(allow-dom)`);
+        for (const id of p.blocked_url_objects ?? [])
+            addRefMapEntry(map, id, `ips:${p.id}(block-url)`);
+        for (const id of p.allowed_url_objects ?? [])
+            addRefMapEntry(map, id, `ips:${p.id}(allow-url)`);
+    }
+    for (const dp of cfg.cluster_shared.ti_and_dns.dns_proxy.profiles) {
+        for (const id of dp.blocked_domain_objects ?? [])
+            addRefMapEntry(map, id, `dns:${dp.id}(block-dom)`);
+        for (const id of dp.allowed_domain_objects ?? [])
+            addRefMapEntry(map, id, `dns:${dp.id}(allow-dom)`);
+        for (const id of dp.blocked_url_objects ?? [])
+            addRefMapEntry(map, id, `dns:${dp.id}(block-url)`);
     }
     return map;
 }
@@ -2319,6 +2825,17 @@ function renameObjectAcrossConfig(cfg, oldId, newId) {
         if (r.schedule_ref === oldId)
             r.schedule_ref = newId;
     }
+    for (const p of cs.ips.profiles) {
+        p.blocked_domain_objects = (p.blocked_domain_objects ?? []).map((x) => (x === oldId ? newId : x));
+        p.allowed_domain_objects = (p.allowed_domain_objects ?? []).map((x) => (x === oldId ? newId : x));
+        p.blocked_url_objects = (p.blocked_url_objects ?? []).map((x) => (x === oldId ? newId : x));
+        p.allowed_url_objects = (p.allowed_url_objects ?? []).map((x) => (x === oldId ? newId : x));
+    }
+    for (const dp of cs.ti_and_dns.dns_proxy.profiles) {
+        dp.blocked_domain_objects = (dp.blocked_domain_objects ?? []).map((x) => (x === oldId ? newId : x));
+        dp.allowed_domain_objects = (dp.allowed_domain_objects ?? []).map((x) => (x === oldId ? newId : x));
+        dp.blocked_url_objects = (dp.blocked_url_objects ?? []).map((x) => (x === oldId ? newId : x));
+    }
 }
 function renameDnatAcrossConfig(cfg, oldId, newId) {
     if (!oldId || !newId || oldId === newId)
@@ -2460,6 +2977,8 @@ const appState = {
     vpnRuntime: null,
     secretsList: [],
     nftraceStatus: null,
+    ruleCounters: null,
+    neighbors: [],
     simulatorPrefill: null,
     drafts: [],
     proposals: [],
@@ -2474,7 +2993,10 @@ const appState = {
     ruleFilterChain: "all",
     ruleFilterFamily: "all",
     ruleFilterQuery: "",
-    decisionsFilter: { srcCidr: "", dstCidr: "", dstPort: "", sniSuffix: "" },
+    ruleFilterIngressZone: "",
+    ruleFilterEgressZone: "",
+    ruleFilterUnusedOnly: false,
+    decisionsFilter: { srcCidr: "", dstCidr: "", dstPort: "", sniSuffix: "", verdict: "", ruleId: "" },
     pcapFilter: { srcCidr: "", dstCidr: "", l4Proto: "", srcPort: "", dstPort: "", sniSuffix: "" },
     lastDraftDiffText: "",
     lastHaPromoteText: "",
@@ -2586,6 +3108,257 @@ function applyTheme(theme) {
         delete document.documentElement.dataset.theme;
     }
     notifyState("chrome");
+}
+
+
+/* --- module: topology_svg.js --- */
+// Pure-SVG Interactive Network & Zone Topology Map (100% Air-Gapped, Strict CSP compliant).
+// Uses document.createElementNS("http://www.w3.org/2000/svg", ...) with CSS variables only.
+const TOPO_SVG_NS = "http://www.w3.org/2000/svg";
+function topoSvgEl(tag, attrs, text) {
+    const node = document.createElementNS(TOPO_SVG_NS, tag);
+    if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) {
+            node.setAttribute(k, String(v));
+        }
+    }
+    if (text !== undefined) {
+        node.textContent = text;
+    }
+    return node;
+}
+function topoTruncate(raw, maxLen) {
+    if (raw.length <= maxLen)
+        return raw;
+    return `${raw.slice(0, Math.max(1, maxLen - 1))}…`;
+}
+function topoDrawNode(svg, x, y, w, h, spec) {
+    const g = topoSvgEl("g", {
+        class: spec.isCore ? "topo-node topo-node-core" : "topo-node",
+        tabindex: "0",
+        role: "button",
+        "aria-label": spec.ariaLabel,
+    });
+    g.appendChild(topoSvgEl("rect", { x, y, width: w, height: h, class: "topo-node-rect" }));
+    const dotClass = spec.status === "up"
+        ? "topo-node-up"
+        : spec.status === "down"
+            ? "topo-node-down"
+            : spec.status === "warn"
+                ? "topo-node-warn"
+                : "topo-text-sub";
+    g.appendChild(topoSvgEl("circle", { cx: x + 13, cy: y + 17, r: 4.5, class: dotClass }));
+    g.appendChild(topoSvgEl("text", { x: x + 24, y: y + 21, class: "topo-text-title" }, topoTruncate(spec.title, spec.isCore ? 24 : 20)));
+    g.appendChild(topoSvgEl("text", { x: x + 12, y: y + 39, class: "topo-text-sub" }, topoTruncate(spec.subtitle, spec.isCore ? 28 : 24)));
+    g.addEventListener("click", spec.onActivate);
+    g.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            spec.onActivate();
+        }
+    });
+    svg.appendChild(g);
+}
+function topoDrawCurve(svg, x1, y1, x2, y2, extraClass = "") {
+    const midX = ((x1 + x2) / 2).toFixed(1);
+    const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${midX} ${y1.toFixed(1)}, ${midX} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    const cls = extraClass ? `topo-edge-line ${extraClass}` : "topo-edge-line";
+    svg.appendChild(topoSvgEl("path", { d, class: cls }));
+}
+function buildTopologySvgElement(cfg, runtime, onNavigate, compact = false) {
+    const cs = cfg.cluster_shared;
+    const ifaces = cfg.node_local.interfaces;
+    const gwStatusById = new Map();
+    for (const gw of runtime?.dataplane?.wan_gateways ?? []) {
+        gwStatusById.set(gw.id, gw.status.toLowerCase());
+    }
+    // Column 1: WAN Gateways & External Uplinks
+    const col1 = cs.routing.gateways.map((gw) => {
+        const st = gwStatusById.get(gw.id);
+        const status = st === "up" || st === "healthy" ? "up" : st === "down" ? "down" : "warn";
+        return {
+            id: `gw:${gw.id}`,
+            title: gw.id,
+            subtitle: `${gw.interface} · ${gw.nexthop ?? "dynamic"}`,
+            status,
+            ariaLabel: `WAN Gateway ${gw.id} on ${gw.interface}, inspect Multi-WAN routing`,
+            onActivate: () => onNavigate("routing", "multiwan"),
+        };
+    });
+    if (col1.length === 0) {
+        for (const iface of ifaces.filter((i) => i.zone && cs.zones.some((z) => z.name === i.zone && (z.role === "external" || z.role === "external_dedicated")))) {
+            col1.push({
+                id: `wan-if:${iface.name}`,
+                title: `Uplink ${iface.name}`,
+                subtitle: iface.node_addresses[0] ?? (iface.dhcp4_client ? "DHCPv4" : iface.kind),
+                status: "up",
+                ariaLabel: `External interface ${iface.name}, open Interfaces`,
+                onActivate: () => onNavigate("network", "interfaces"),
+            });
+        }
+    }
+    if (col1.length === 0) {
+        col1.push({
+            id: "gw:none",
+            title: "No WAN Gateways",
+            subtitle: "Click to configure Multi-WAN",
+            status: "warn",
+            ariaLabel: "Configure WAN Gateways",
+            onActivate: () => onNavigate("routing", "multiwan"),
+        });
+    }
+    // Column 2: Security Zones & Bound Interfaces
+    const col2 = cs.zones.map((z) => {
+        const boundIfs = ifaces.filter((i) => i.zone === z.name).map((i) => i.name);
+        const ruleCount = cs.rules.filter((r) => r.enabled && (r.ingress_zone === z.name || r.egress_zone === z.name)).length;
+        return {
+            id: `zone:${z.name}`,
+            title: `Zone: ${z.name}`,
+            subtitle: `${z.role} · ${boundIfs.length > 0 ? boundIfs.join(",") : "no NIC"} (${ruleCount} ACL)`,
+            status: boundIfs.length > 0 ? "up" : "warn",
+            ariaLabel: `Security zone ${z.name} (${z.role}), open Firewall Policy`,
+            onActivate: () => onNavigate("policy", "rules"),
+        };
+    });
+    if (col2.length === 0) {
+        col2.push({
+            id: "zone:none",
+            title: "No Security Zones",
+            subtitle: "Click to create Zones",
+            status: "warn",
+            ariaLabel: "Create security zones",
+            onActivate: () => onNavigate("network", "zones"),
+        });
+    }
+    // Column 3: NGFW Core (Dataplane, HA, IPS, DNS, XDP)
+    const haState = runtime?.ha_status?.state ?? (cfg.node_local.ha_enabled ? "active" : "standalone");
+    const ipsActive = Boolean(cs.ips.enabled);
+    const xdpActive = Boolean(cs.ebpf.xdp_enabled);
+    const dnsActive = Boolean(cs.ti_and_dns.dns_proxy.enabled);
+    const dhcpActive = Boolean(cs.dhcp_server?.enabled);
+    const coreNode = {
+        id: "core:ngfw",
+        title: cfg.node_local.node_id || "Rust NGFW Core",
+        subtitle: `HA:${haState} · ACL:${cs.rules.length} · ${ipsActive ? "IPS" : "L4"}${xdpActive ? "+XDP" : ""}${dnsActive ? "+DNS" : ""}${dhcpActive ? "+DHCP" : ""}`,
+        status: haState === "standby" || haState === "fenced_standby" ? "warn" : "up",
+        ariaLabel: "Inspect NGFW Core Policy and System Settings",
+        onActivate: () => onNavigate("policy", "rules"),
+        isCore: true,
+    };
+    // Column 4: VRFs, L2 Bridges, WireGuard & IPsec Tunnels
+    const col4 = [];
+    for (const vrf of cs.tenant_vrfs) {
+        col4.push({
+            id: `vrf:${vrf.name}`,
+            title: `VRF ${vrf.name}`,
+            subtitle: `tbl ${vrf.table_id} · ${vrf.interfaces.length} NIC(s)`,
+            status: "up",
+            ariaLabel: `Tenant VRF ${vrf.name}, open VRFs`,
+            onActivate: () => onNavigate("network", "vrfs"),
+        });
+    }
+    for (const bp of cs.bridge_profiles) {
+        col4.push({
+            id: `br:${bp.bridge}`,
+            title: `Bridge ${bp.bridge}`,
+            subtitle: `${bp.ports.length} port(s) · ${bp.transparent_mode ? "L2-Bridge" : "SVI"}`,
+            status: "up",
+            ariaLabel: `L2 Bridge ${bp.bridge}, open L2 Bridges`,
+            onActivate: () => onNavigate("network", "bridges"),
+        });
+    }
+    for (const wg of ifaces.filter((i) => i.kind === "wireguard")) {
+        col4.push({
+            id: `wg:${wg.name}`,
+            title: `WG ${wg.name}`,
+            subtitle: `UDP:${wg.wireguard?.listen_port ?? 51820} · ${wg.wireguard?.peers.length ?? 0} peer(s)`,
+            status: wg.wireguard?.rosenpass_enabled ? "up" : "warn",
+            ariaLabel: `WireGuard interface ${wg.name}, open VPN`,
+            onActivate: () => onNavigate("vpn_ha", "wireguard"),
+        });
+    }
+    for (const tun of cs.ipsec.tunnels) {
+        col4.push({
+            id: `ipsec:${tun.id}`,
+            title: `IPsec ${tun.id}`,
+            subtitle: `${tun.xfrm_interface} -> ${tun.remote_addrs[0] ?? "peer"}`,
+            status: "up",
+            ariaLabel: `IPsec tunnel ${tun.id}, open IPsec VPN`,
+            onActivate: () => onNavigate("vpn_ha", "ipsec"),
+        });
+    }
+    if (col4.length === 0) {
+        col4.push({
+            id: "seg:none",
+            title: "Direct L3 Routing",
+            subtitle: `${ifaces.length} NIC · ${cfg.node_local.static_routes.length} static route(s)`,
+            status: "neutral",
+            ariaLabel: "Inspect Network Interfaces and Static Routes",
+            onActivate: () => onNavigate("network", "interfaces"),
+        });
+    }
+    const maxItems = compact ? 5 : 10;
+    const c1 = col1.slice(0, maxItems);
+    const c2 = col2.slice(0, maxItems);
+    const c4 = col4.slice(0, maxItems);
+    const rowH = 52;
+    const rowGap = 12;
+    const headerH = 34;
+    const padBottom = 18;
+    const maxRows = Math.max(c1.length, c2.length, c4.length, 2);
+    const totalH = headerH + maxRows * (rowH + rowGap) + padBottom;
+    const totalW = 920;
+    const col1X = 16;
+    const col2X = 236;
+    const col3X = 468;
+    const col4X = 708;
+    const nodeW = 192;
+    const coreW = 208;
+    const coreH = 68;
+    const coreY = Math.round(headerH + (totalH - headerH - padBottom - coreH) / 2);
+    const svg = topoSvgEl("svg", {
+        viewBox: `0 0 ${totalW} ${totalH}`,
+        class: "topo-svg",
+        role: "img",
+        "aria-label": "Interactive NGFW Network, Zone, and VPN Topology Diagram",
+    });
+    // Column Headings
+    svg.appendChild(topoSvgEl("text", { x: col1X, y: 20, class: "topo-col-title" }, "1. WAN Uplinks / Gateways"));
+    svg.appendChild(topoSvgEl("text", { x: col2X, y: 20, class: "topo-col-title" }, "2. Security Zones"));
+    svg.appendChild(topoSvgEl("text", { x: col3X, y: 20, class: "topo-col-title" }, "3. NGFW Core"));
+    svg.appendChild(topoSvgEl("text", { x: col4X, y: 20, class: "topo-col-title" }, "4. VRFs / Bridges / VPN"));
+    const colY = (count, idx) => {
+        const stackH = count * rowH + Math.max(0, count - 1) * rowGap;
+        const availH = totalH - headerH - padBottom;
+        const startY = headerH + Math.max(0, (availH - stackH) / 2);
+        return Math.round(startY + idx * (rowH + rowGap));
+    };
+    // Draw curves first (underneath nodes)
+    const coreLeftX = col3X;
+    const coreRightX = col3X + coreW;
+    const coreMidY = coreY + coreH / 2;
+    c1.forEach((_, idx1) => {
+        const y1 = colY(c1.length, idx1) + rowH / 2;
+        const targetIdx = Math.min(idx1, c2.length - 1);
+        const y2 = colY(c2.length, targetIdx) + rowH / 2;
+        topoDrawCurve(svg, col1X + nodeW, y1, col2X, y2, "topo-edge-wan");
+    });
+    c2.forEach((_, idx2) => {
+        const y2 = colY(c2.length, idx2) + rowH / 2;
+        topoDrawCurve(svg, col2X + nodeW, y2, coreLeftX, coreMidY);
+    });
+    c4.forEach((node, idx4) => {
+        const y4 = colY(c4.length, idx4) + rowH / 2;
+        const isVpn = node.id.startsWith("wg:") || node.id.startsWith("ipsec:");
+        topoDrawCurve(svg, coreRightX, coreMidY, col4X, y4, isVpn ? "topo-edge-vpn" : "");
+    });
+    // Draw nodes
+    c1.forEach((n, idx) => topoDrawNode(svg, col1X, colY(c1.length, idx), nodeW, rowH, n));
+    c2.forEach((n, idx) => topoDrawNode(svg, col2X, colY(c2.length, idx), nodeW, rowH, n));
+    topoDrawNode(svg, col3X, coreY, coreW, coreH, coreNode);
+    c4.forEach((n, idx) => topoDrawNode(svg, col4X, colY(c4.length, idx), nodeW, rowH, n));
+    const legend = el("div", { className: "topo-legend" }, el("span", null, "Click or press Enter on any node to navigate to its configuration section."), el("span", null, `Showing ${c1.length}/${col1.length} uplinks · ${c2.length}/${col2.length} zones · ${c4.length}/${col4.length} segments/VPNs`));
+    return el("div", { className: "topo-wrap" }, svg, legend);
 }
 
 
@@ -2724,7 +3497,7 @@ function netViewOpenBindHostNicModal(ifaceIdx) {
     };
     hostSel.addEventListener("change", refreshSelectedSummary);
     refreshSelectedSummary();
-    openModal({
+    openDrawer({
         title: `Bind "${target.name}" to Physical Host NIC`,
         subtitle: "Connect a logical template interface to a real network adapter detected in /sys/class/net",
         wide: true,
@@ -2863,12 +3636,47 @@ function openInterfaceModal(existing, index, prefillHostNic = null) {
     const masterBridgeSel = selectInput(bridgeOptions, draft.master_bridge ?? "");
     const pciIn = textInput(draft.pci_or_mac_match ?? "", "aa:bb:cc:dd:ee:ff or 0000:01:00.0");
     const nodeAddrsIn = textInput(draft.node_addresses.join(", "), "10.0.10.1/24, fd00::1/64");
-    const vipsIn = textInput(draft.floating_vips.map((v) => `${v.address}:${v.input_policy}`).join(", "), "198.51.100.10/24:drop, 10.0.10.254/24:allow_service");
+    const vipsEditor = buildStructuredRowsEditor({
+        items: draft.floating_vips,
+        addLabel: "Add Floating VIP",
+        emptyText: "No Floating HA VIPs configured.",
+        makeDefault: () => ({ address: "", input_policy: "drop" }),
+        renderRow: (item) => {
+            const addrIn = textInput(item.address, "198.51.100.10/24");
+            addrIn.addEventListener("input", () => {
+                item.address = addrIn.value.trim();
+            });
+            const polSel = selectInput([
+                { value: "drop", label: "Drop Local Input" },
+                { value: "allow_service", label: "Allow Service" },
+            ], item.input_policy);
+            polSel.addEventListener("change", () => {
+                item.input_policy = polSel.value;
+            });
+            return el("div", { className: "form-grid-2 structured-row-fields" }, addrIn, polSel);
+        },
+    });
     const xfrmIdIn = numberInput(draft.xfrm_if_id, 1, 65535, "XFRM if_id");
-    const proxyNeighIn = textInput(draft.proxy_neighbors
-        .map((p) => (p.require_unicast_route ? p.ip : `${p.ip}:no_route`))
-        .join(", "), "198.51.100.50, 198.51.100.51:no_route");
-    const proxyReqRouteSw = toggleSwitch("Require unicast route for Proxy ARP/NDP (default for bare IPs)", draft.proxy_neighbors.length === 0 || draft.proxy_neighbors.some((p) => p.require_unicast_route));
+    const proxyNeighEditor = buildStructuredRowsEditor({
+        items: draft.proxy_neighbors,
+        addLabel: "Add Proxy ARP/NDP IP",
+        emptyText: "No selective Proxy ARP/NDP entries.",
+        makeDefault: () => ({ ip: "", require_unicast_route: true }),
+        renderRow: (item) => {
+            const ipIn = textInput(item.ip, "198.51.100.50");
+            ipIn.addEventListener("input", () => {
+                item.ip = ipIn.value.trim();
+            });
+            const routeSel = selectInput([
+                { value: "true", label: "Require Unicast Route (Strict)" },
+                { value: "false", label: "No Unicast Route Required" },
+            ], item.require_unicast_route ? "true" : "false");
+            routeSel.addEventListener("change", () => {
+                item.require_unicast_route = routeSel.value === "true";
+            });
+            return el("div", { className: "form-grid-2 structured-row-fields" }, ipIn, routeSel);
+        },
+    });
     // Sync host NIC dropdown selection -> Name / MTU / MAC-PCI / Live IPs
     let lastAutoName = draft.name;
     let lastAutoAddrs = draft.node_addresses.join(", ");
@@ -2985,13 +3793,13 @@ function openInterfaceModal(existing, index, prefillHostNic = null) {
     const masterVrfField = fieldWrap("Master VRF (binding)", masterVrfSel);
     const masterBridgeField = fieldWrap("Master Bridge (slave port)", masterBridgeSel);
     const pciField = fieldWrap("PCI / MAC Match", pciIn, "Unicast MAC (aa:bb:cc:dd:ee:ff) or PCI BDF (0000:01:00.0).");
-    const proxyNeighField = fieldWrap("Selective Proxy ARP/NDP IPs (ip[:strict|:no_route])", proxyNeighIn, "Comma-separated IPs (NTF_PROXY). Append :no_route to set require_unicast_route=false on a specific entry.");
+    const proxyNeighField = fieldWrap("Selective Proxy ARP/NDP Neighbors (NTF_PROXY)", proxyNeighEditor.root, "Each entry configures a specific IPv4/IPv6 proxy neighbor with explicit unicast route requirement.");
     const bondSection = el("div", { className: "card" }, el("div", { className: "card-title" }, "LAG / Bond Aggregation Settings"), slaveCandidates.length > 0
         ? fieldWrap("Select Physical Slave Ports (auto-registered in Interface DAG if unmanaged)", slaveChips)
         : null, el("div", { className: "form-grid" }, fieldWrap("Bond Mode", bondModeSel), fieldWrap("Transmit Hash Policy", bondHashSel), fieldWrap("LACP Rate", bondLacpSel), fieldWrap("Slave Ports (comma-separated)", bondSlavesIn), fieldWrap("Min Links (for HA Sync Group)", bondMinLinksIn), fieldWrap("MII Monitor (ms)", bondMiimonIn)));
     const erspanSection = el("div", { className: "card" }, el("div", { className: "card-title" }, "ERSPAN Settings"), el("div", { className: "form-grid" }, fieldWrap("ERSPAN Version", erspanVerSel), fieldWrap("Remote Collector IP", erspanRemoteIn), fieldWrap("Egress Interface", erspanEgressIn), fieldWrap("Session ID (0..1023)", erspanSessIn)));
     const wireguardSection = el("div", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "WireGuard Tunnel Settings"), badge(`Peers: ${draft.wireguard?.peers.length ?? 0}`, "mono")), el("div", { className: "form-grid" }, fieldWrap("UDP Listen Port *", wgPortIn), fieldWrap("FWMark", wgFwmarkIn), fieldWrap("Private Key Reference", wgKeyRefIn), fieldWrap("External SNAT VIP (HA)", wgSnatVipIn), fieldWrap("Egress WAN Interface", wgEgressIn)), wgRpSw.root, el("p", { className: "cell-sub" }, "Manage WireGuard peers under VPN & HA -> WireGuard."));
-    const l3Section = el("div", { className: "form-grid-2" }, fieldWrap("Node Addresses (comma-separated CIDR)", nodeAddrsIn, "e.g.: 10.0.10.1/24, 2001:db8::1/64"), fieldWrap("Floating HA VIPs (CIDR[:drop|:allow_service])", vipsIn, "Used for NAT/VPN in HA clusters"));
+    const l3Section = el("div", { className: "form-stack" }, fieldWrap("Node Addresses (comma-separated CIDR)", nodeAddrsIn, "e.g.: 10.0.10.1/24, 2001:db8::1/64"), fieldWrap("Floating HA VIPs (Used for NAT / VPN in HA Clusters)", vipsEditor.root));
     const toggleSection = el("div", { className: "form-grid-2" }, trunkSw.root, dhcpSw.root, slaacSw.root, raSw.root);
     const syncVisibility = () => {
         const k = kindSel.value;
@@ -3013,7 +3821,6 @@ function openInterfaceModal(existing, index, prefillHostNic = null) {
         masterVrfField.classList.toggle("hidden", isVrf || k === "bridge" || k === "erspan");
         masterBridgeField.classList.toggle("hidden", !canJoinBridge);
         proxyNeighField.classList.toggle("hidden", hideL3);
-        proxyReqRouteSw.root.classList.toggle("hidden", hideL3);
         l3Section.classList.toggle("hidden", hideL3);
         toggleSection.classList.toggle("hidden", isVrf || k === "bridge" || k === "erspan");
         bondSection.classList.toggle("hidden", k !== "bond");
@@ -3053,19 +3860,13 @@ function openInterfaceModal(existing, index, prefillHostNic = null) {
     trunkSw.input.addEventListener("change", syncVisibility);
     masterBridgeSel.addEventListener("change", syncVisibility);
     syncVisibility();
-    openModal({
+    const basicTab = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, kindField, hostNicField, nameField, zoneField, mtuField, parentField, vlanField), l3Section, toggleSection, bondSection, erspanSection, wireguardSection);
+    const advTab = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, vrfTblField, xfrmIdField, masterVrfField, masterBridgeField, pciField), proxyNeighField);
+    openDrawer({
         title: existing ? `Edit Interface ${existing.name}` : "New Network Interface",
         subtitle: "Declarative Interface DAG: Physical NIC -> Bond -> VLAN/QinQ -> Bridge/SVI / VRF / VPN",
         wide: true,
-        renderBody: (box) => {
-            box.appendChild(el("div", { className: "form-grid" }, kindField, hostNicField, nameField, zoneField, mtuField, parentField, vlanField, vrfTblField, xfrmIdField, masterVrfField, masterBridgeField, pciField, proxyNeighField));
-            box.appendChild(l3Section);
-            box.appendChild(proxyReqRouteSw.root);
-            box.appendChild(toggleSection);
-            box.appendChild(bondSection);
-            box.appendChild(erspanSection);
-            box.appendChild(wireguardSection);
-        },
+        sections: { basic: basicTab, advanced: advTab },
         onSubmit: () => {
             const name = nameIn.value.trim();
             if (!name) {
@@ -3082,19 +3883,10 @@ function openInterfaceModal(existing, index, prefillHostNic = null) {
                 showModalError(`Interface "${name}" already exists in candidate.`);
                 return false;
             }
-            const floating_vips = [];
-            for (const item of parseCsvList(vipsIn.value)) {
-                const lastColon = item.lastIndexOf(":");
-                if (lastColon > 0 && (item.endsWith(":drop") || item.endsWith(":allow_service"))) {
-                    floating_vips.push({
-                        address: item.slice(0, lastColon).trim(),
-                        input_policy: item.slice(lastColon + 1).trim(),
-                    });
-                }
-                else {
-                    floating_vips.push({ address: item, input_policy: "drop" });
-                }
-            }
+            const floating_vips = vipsEditor
+                .getItems()
+                .map((v) => ({ address: v.address.trim(), input_policy: v.input_policy }))
+                .filter((v) => v.address.length > 0);
             const isVrf = kind === "vrf_mgmt" || kind === "vrf_telemetry" || kind === "vrf_tenant";
             const canJoinBridge = kind === "physical" || kind === "bond" || kind === "vlan8021q";
             const needsParent = kind === "vlan8021q" || kind === "vlan8021ad" || kind === "bridge_svi" || kind === "pppoe" || kind === "xfrm";
@@ -3184,18 +3976,10 @@ function openInterfaceModal(existing, index, prefillHostNic = null) {
                 xfrm_if_id: kind === "xfrm" && xfrmIdIn.value.trim() ? parseIntOr(xfrmIdIn.value, 1) : null,
                 proxy_neighbors: hideL3
                     ? []
-                    : parseCsvList(proxyNeighIn.value).map((entry) => {
-                        const lower = entry.toLowerCase();
-                        if (lower.endsWith(":no_route") || lower.endsWith(":any") || lower.endsWith(":false")) {
-                            const idxColon = entry.lastIndexOf(":");
-                            return { ip: entry.slice(0, idxColon).trim(), require_unicast_route: false };
-                        }
-                        if (lower.endsWith(":strict") || lower.endsWith(":true")) {
-                            const idxColon = entry.lastIndexOf(":");
-                            return { ip: entry.slice(0, idxColon).trim(), require_unicast_route: true };
-                        }
-                        return { ip: entry, require_unicast_route: proxyReqRouteSw.input.checked };
-                    }),
+                    : proxyNeighEditor
+                        .getItems()
+                        .map((p) => ({ ip: p.ip.trim(), require_unicast_route: p.require_unicast_route }))
+                        .filter((p) => p.ip.length > 0),
                 bond: kind === "bond"
                     ? {
                         mode: bondModeSel.value,
@@ -3261,7 +4045,7 @@ function openZoneModal(existing, index) {
         { value: "strict", label: "Strict Fullbogons (strict — for WAN)" },
     ], existing?.bogons_filter ?? "none");
     const intraSw = toggleSwitch("Deny intra-zone traffic by default (Zero-Trust PolicyIr invariant)", true, undefined, "Required by PolicyIr: intra-zone traffic requires explicit allow rules.", { disabled: true });
-    openModal({
+    openDrawer({
         title: existing ? `Security Zone "${existing.name}"` : "New Security Zone",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Zone Name *", nameIn), fieldWrap("Zone Role *", roleSel), fieldWrap("Bogons Filter (RFC 1918/Fullbogons)", bogonsSel)));
@@ -3306,7 +4090,7 @@ function openStaticRouteModal(existing, index) {
         : [{ value: "wan0", label: "wan0" }], existing?.interface ?? ifaces[0]?.name ?? "wan0");
     const tblIn = numberInput(existing?.table_id, 1, 4000, "main (empty)");
     const metricIn = numberInput(existing?.metric ?? 100, 1, 65535);
-    openModal({
+    openDrawer({
         title: existing ? "Edit Static Route" : "New Static Route",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Destination Subnet (CIDR) *", dstIn), fieldWrap("Gateway IP", gwIn), fieldWrap("Egress Interface *", ifaceSel), fieldWrap("Routing Table (opt.)", tblIn), fieldWrap("Metric", metricIn)));
@@ -3351,7 +4135,7 @@ function openBridgeProfileModal(existing, index) {
     const stpSw = toggleSwitch("RSTP 802.1w (sandboxed mstpd)", existing?.stp.enabled ?? true);
     const dropFragSw = toggleSwitch("Drop IPv6 fragments at L2 (mandatory RFC 6980 PolicyIr invariant)", true, undefined, "Required by PolicyIr: fragmented IPv6 frames cannot bypass L2 RA/NDP guards.", { disabled: true });
     const transpSw = toggleSwitch("Transparent Bump-in-the-Wire Mode", existing?.transparent_mode ?? false);
-    openModal({
+    openDrawer({
         title: existing ? `Bridge Profile ${existing.bridge}` : "New VLAN-aware Bridge Profile (P2)",
         wide: true,
         renderBody: (box) => {
@@ -3446,7 +4230,7 @@ function openBridgePortModal(bridgeIdx, existing, portIdx) {
     const bcastFloodSw = toggleSwitch("Broadcast Flood", base.bcast_flood);
     const fastLeaveSw = toggleSwitch("IGMP/MLD Fast-Leave (single-host ports only)", base.fast_leave);
     const learnLockSw = toggleSwitch("Lock MAC Learning (static FDB only)", base.learning_locked);
-    openModal({
+    openDrawer({
         title: existing ? `Bridge Port ${existing.name}` : "Add Slave Port to Bridge Profile",
         wide: true,
         renderBody: (box) => {
@@ -3521,7 +4305,7 @@ function noOpenBridgeStaticBindingModal(bridgeIdx, existing, bindingIdx) {
     });
     const macIn = textInput(existing?.mac ?? "", "aa:bb:cc:dd:ee:ff");
     const ipIn = textInput(existing?.ip ?? "", "10.0.10.50 or 2001:db8::50");
-    openModal({
+    openDrawer({
         title: existing ? `Edit Static DAI / NDP Binding (${bp.bridge})` : `New Static DAI / NDP Binding (${bp.bridge})`,
         subtitle: "Static L2 (Port, MAC, IP) entry enforced by Dynamic ARP Inspection and IPv6 NDP Inspection.",
         renderBody: (box) => {
@@ -3563,7 +4347,7 @@ function noOpenStormControlModal(existing, idx) {
     const bcIn = numberInput(existing?.broadcast_pps ?? 2000, 10, 100000);
     const mcIn = numberInput(existing?.multicast_pps ?? 2000, 10, 100000);
     const uuIn = numberInput(existing?.unknown_unicast_pps ?? 2000, 10, 100000);
-    openModal({
+    openDrawer({
         title: existing ? `Edit L2 Storm Control (${existing.interface})` : "Add L2 Storm Control Profile",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Interface *", ifIn), fieldWrap("Broadcast (pps)", bcIn), fieldWrap("Multicast (pps)", mcIn), fieldWrap("Unknown Unicast (pps)", uuIn)));
@@ -3595,7 +4379,7 @@ function openTenantVrfModal(existing, index) {
     const tblIdIn = numberInput(existing?.table_id ?? 1010, 1000, 1999);
     const ifacesIn = textInput((existing?.interfaces ?? []).join(", "), "eth3, vlan100");
     const fcSw = toggleSwitch("Fail-Closed Unreachable Default (ROUTE-05 PolicyIr invariant)", true, undefined, "Required by PolicyIr: tenant VRF routing tables always install a fail-closed unreachable default.", { disabled: true });
-    openModal({
+    openDrawer({
         title: existing ? `VRF-Lite "${existing.name}"` : "New Tenant VRF-Lite (P2)",
         subtitle: "Automatically creates/synchronizes the paired kind=vrf_tenant interface in Node Interfaces.",
         renderBody: (box) => {
@@ -3694,7 +4478,7 @@ function openVrfLeakModal(existing, index) {
     const toIn = textInput(existing?.to_vrf ?? "", "vrf-tenant-b");
     const cidrIn = textInput(existing?.destination_cidr ?? "", "10.50.0.0/24");
     const ruleIn = textInput(existing?.required_forward_rule_id ?? "", "allow_vrf_a_to_b");
-    openModal({
+    openDrawer({
         title: "Controlled Inter-VRF Route Leak",
         subtitle: "Must reference an explicit allow rule in filter_forward",
         renderBody: (box) => {
@@ -3725,23 +4509,33 @@ function renderNetworkView(root, actions) {
     clearEl(root);
     const cfg = appState.workingConfig;
     const activeTab = appState.subTabs.network || "interfaces";
-    if (activeTab === "interfaces" || activeTab === "dhcp_leases") {
+    if (activeTab === "interfaces" || activeTab === "dhcp_leases" || activeTab === "neighbors" || activeTab === "topology") {
         setWorkspaceLiveUpdater((topics) => {
-            if (topics.has("runtime") || topics.has("host_ifaces")) {
+            if (topics.has("runtime") || topics.has("host_ifaces") || topics.has("neighbors")) {
                 renderNetworkView(root, actions);
             }
         });
     }
-    root.appendChild(el("div", { className: "page-header" }, el("div", null, el("h2", { className: "page-title" }, "Network, Interfaces & L2 / VRF-Lite"), el("p", { className: "page-sub" }, "Manage interface stack (DAG), real host NIC bindings, security zones, static routes, VLAN bridges, and VRF-Lite"))));
-    const liveLeases = appState.runtime?.dataplane?.kea_leases ?? [];
+    root.appendChild(el("div", { className: "page-header" }, el("div", null, el("h2", { className: "page-title" }, "Network, Interfaces & L2 / VRF-Lite"), el("p", { className: "page-sub" }, "Manage interface stack (DAG), host NIC bindings, security zones, static routes, Kea DHCPv4/v6 server, live ARP/NDP/FDB neighbors, and SVG topology"))));
+    const liveLeases4 = appState.runtime?.dataplane?.kea_leases ?? [];
+    const liveLeases6 = appState.runtime?.dataplane?.kea6_leases ?? [];
+    const totalLiveLeases = liveLeases4.length + liveLeases6.length;
     root.appendChild(subtabBar([
         { id: "interfaces", label: "Interfaces (DAG)", count: cfg.node_local.interfaces.length },
         { id: "zones", label: "Security Zones", count: cfg.cluster_shared.zones.length },
         { id: "routes", label: "Static Routes", count: cfg.node_local.static_routes.length },
         { id: "l2_bridge", label: "L2 Bridges, Relay & Flowtable", count: cfg.cluster_shared.bridge_profiles.length },
-        { id: "dhcp_leases", label: "Kea DHCP Leases", count: liveLeases.length },
+        { id: "dhcp_leases", label: "DHCP Server & Leases", count: totalLiveLeases },
+        { id: "neighbors", label: "ARP / NDP / FDB", count: appState.neighbors.length },
+        { id: "topology", label: "Topology Map" },
         { id: "vrf_lite", label: "VRF-Lite (P2)", count: cfg.cluster_shared.tenant_vrfs.length },
-    ], activeTab, (id) => setSubTab("network", id)));
+    ], activeTab, (id) => {
+        setSubTab("network", id);
+        if (id === "neighbors")
+            void actions?.refreshNeighbors?.();
+        if (id === "dhcp_leases")
+            void actions?.refreshRuntimeStatus?.();
+    }));
     if (activeTab === "interfaces") {
         const hostNics = netViewSelectableHostNics();
         const dpMode = appState.runtime?.dataplane_mode ?? "";
@@ -4088,16 +4882,195 @@ function renderNetworkView(root, actions) {
     }
     else if (activeTab === "dhcp_leases") {
         const dp = appState.runtime?.dataplane;
-        const leasesCard = el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("server"), "Active Kea DHCP Leases & DAI / NDP Bindings"), el("div", { className: "card-sub" }, `Active leases: ${liveLeases.length} · DAI IPv4: ${dp?.dai_bindings_v4_count ?? 0} · NDP IPv6: ${dp?.ndp_bindings_v6_count ?? 0}`))), liveLeases.length === 0
-            ? emptyState("No active Kea DHCP leases", "Once Kea DHCP assigns IP addresses to clients, they will appear here with one-click static pinning into your working draft.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "IP Address"), el("th", null, "MAC Address (hw-address)"), el("th", null, "Hostname"), el("th", null, "Subnet / Valid TTL"), el("th", null, "DHCP Option 55 Fingerprint"), el("th", null, "Actions"))), el("tbody", null, ...liveLeases.map((lease) => {
+        const dhcpSrv = cfg.cluster_shared.dhcp_server;
+        const l3Ifaces = cfg.node_local.interfaces.filter((i) => i.kind !== "vrf_mgmt" && i.kind !== "vrf_telemetry" && i.kind !== "vrf_tenant" && i.kind !== "erspan");
+        const openSubnet4Drawer = (existing, idx) => {
+            const nextId = existing?.id ?? Math.max(0, ...dhcpSrv.subnets4.map((s) => s.id)) + 1;
+            const idIn = numberInput(nextId, 1, 65535);
+            const ifOpts = l3Ifaces.map((i) => ({ value: i.name, label: `${i.name} (${i.zone ?? i.kind})` }));
+            if (existing?.interface && !ifOpts.some((o) => o.value === existing.interface)) {
+                ifOpts.push({ value: existing.interface, label: existing.interface });
+            }
+            const ifSel = selectInput(ifOpts.length > 0 ? ifOpts : [{ value: "lan0", label: "lan0" }], existing?.interface ?? ifOpts[0]?.value ?? "lan0");
+            const subIn = textInput(existing?.subnet ?? "10.0.10.0/24", "10.0.10.0/24");
+            const startIn = textInput(existing?.pool_start ?? "10.0.10.100", "10.0.10.100");
+            const endIn = textInput(existing?.pool_end ?? "10.0.10.200", "10.0.10.200");
+            const gwIn = textInput(existing?.gateway ?? "", "10.0.10.1");
+            const dnsIn = textInput((existing?.dns_servers ?? []).join(", "), "10.0.10.1");
+            const domIn = textInput(existing?.domain_name ?? "", "lan.internal");
+            const lftIn = numberInput(existing?.valid_lifetime_sec ?? 3600, 60, 604800);
+            const resEditor = buildStructuredRowsEditor({
+                items: existing?.reservations ?? [],
+                addLabel: "Add Static Reservation",
+                emptyText: "No static MAC -> IPv4 reservations.",
+                makeDefault: () => ({ mac: "", ip: "", hostname: null }),
+                renderRow: (item) => {
+                    const macIn = textInput(item.mac, "aa:bb:cc:dd:ee:ff");
+                    macIn.addEventListener("input", () => { item.mac = macIn.value.trim(); });
+                    const ipIn = textInput(item.ip, "10.0.10.50");
+                    ipIn.addEventListener("input", () => { item.ip = ipIn.value.trim(); });
+                    const hostIn = textInput(item.hostname ?? "", "printer-01");
+                    hostIn.addEventListener("input", () => { item.hostname = hostIn.value.trim() || null; });
+                    return el("div", { className: "form-grid structured-row-fields" }, macIn, ipIn, hostIn);
+                },
+            });
+            openDrawer({
+                title: existing ? `Edit DHCPv4 Subnet #${existing.id}` : "New DHCPv4 Subnet",
+                subtitle: "Declarative Kea DHCPv4 subnet, dynamic pool, options, and static reservations",
+                wide: true,
+                renderBody: (box) => {
+                    box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Subnet ID *", idIn), fieldWrap("Interface *", ifSel), fieldWrap("Subnet CIDR *", subIn), fieldWrap("Pool Start IP *", startIn), fieldWrap("Pool End IP *", endIn), fieldWrap("Default Gateway (Option 3)", gwIn), fieldWrap("DNS Servers (Option 6)", dnsIn), fieldWrap("Domain Name (Option 15)", domIn), fieldWrap("Lease Lifetime (sec)", lftIn)));
+                    box.appendChild(fieldWrap("Static Reservations (MAC / IPv4 / Hostname)", resEditor.root));
+                },
+                onSubmit: () => {
+                    const id = parseIntOr(idIn.value, 0);
+                    const subnet = subIn.value.trim();
+                    const pool_start = startIn.value.trim();
+                    const pool_end = endIn.value.trim();
+                    if (id < 1 || !subnet || !pool_start || !pool_end) {
+                        showModalError("Subnet ID, CIDR, pool start, and pool end are required.");
+                        return false;
+                    }
+                    const next = {
+                        id,
+                        interface: ifSel.value.trim(),
+                        subnet,
+                        pool_start,
+                        pool_end,
+                        gateway: gwIn.value.trim() || null,
+                        dns_servers: parseCsvList(dnsIn.value),
+                        domain_name: domIn.value.trim() || null,
+                        valid_lifetime_sec: parseIntOr(lftIn.value, 3600),
+                        reservations: resEditor.getItems().filter((r) => r.mac.trim() && r.ip.trim()),
+                    };
+                    mutateConfig((c) => {
+                        if (idx !== null)
+                            c.cluster_shared.dhcp_server.subnets4[idx] = next;
+                        else
+                            c.cluster_shared.dhcp_server.subnets4.push(next);
+                    });
+                    showToast(`DHCPv4 subnet #${id} saved`, "", "success");
+                },
+            });
+        };
+        const openSubnet6Drawer = (existing, idx) => {
+            const nextId = existing?.id ?? Math.max(0, ...dhcpSrv.subnets6.map((s) => s.id)) + 1;
+            const idIn = numberInput(nextId, 1, 65535);
+            const ifOpts = l3Ifaces.map((i) => ({ value: i.name, label: `${i.name} (${i.zone ?? i.kind})` }));
+            if (existing?.interface && !ifOpts.some((o) => o.value === existing.interface)) {
+                ifOpts.push({ value: existing.interface, label: existing.interface });
+            }
+            const ifSel = selectInput(ifOpts.length > 0 ? ifOpts : [{ value: "lan0", label: "lan0" }], existing?.interface ?? ifOpts[0]?.value ?? "lan0");
+            const subIn = textInput(existing?.subnet ?? "fd00:10::/64", "fd00:10::/64");
+            const startIn = textInput(existing?.pool_start ?? "fd00:10::1000", "fd00:10::1000");
+            const endIn = textInput(existing?.pool_end ?? "fd00:10::2000", "fd00:10::2000");
+            const dnsIn = textInput((existing?.dns_servers ?? []).join(", "), "fd00:10::1");
+            const lftIn = numberInput(existing?.valid_lifetime_sec ?? 3600, 60, 604800);
+            const resEditor = buildStructuredRowsEditor({
+                items: existing?.reservations ?? [],
+                addLabel: "Add IPv6 Reservation",
+                emptyText: "No static DUID/MAC -> IPv6 reservations.",
+                makeDefault: () => ({ duid_or_mac: "", ip: "", hostname: null }),
+                renderRow: (item) => {
+                    const idfIn = textInput(item.duid_or_mac, "00:01:00:01:... or MAC");
+                    idfIn.addEventListener("input", () => { item.duid_or_mac = idfIn.value.trim(); });
+                    const ipIn = textInput(item.ip, "fd00:10::50");
+                    ipIn.addEventListener("input", () => { item.ip = ipIn.value.trim(); });
+                    const hostIn = textInput(item.hostname ?? "", "server-v6");
+                    hostIn.addEventListener("input", () => { item.hostname = hostIn.value.trim() || null; });
+                    return el("div", { className: "form-grid structured-row-fields" }, idfIn, ipIn, hostIn);
+                },
+            });
+            openDrawer({
+                title: existing ? `Edit DHCPv6 Subnet #${existing.id}` : "New DHCPv6 Subnet",
+                subtitle: "Declarative Kea DHCPv6 subnet, IA_NA pool, DNS, and reservations",
+                wide: true,
+                renderBody: (box) => {
+                    box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Subnet ID *", idIn), fieldWrap("Interface *", ifSel), fieldWrap("IPv6 Prefix CIDR *", subIn), fieldWrap("Pool Start IPv6 *", startIn), fieldWrap("Pool End IPv6 *", endIn), fieldWrap("DNSv6 Servers", dnsIn), fieldWrap("Lease Lifetime (sec)", lftIn)));
+                    box.appendChild(fieldWrap("Static Reservations (DUID/MAC / IPv6 / Hostname)", resEditor.root));
+                },
+                onSubmit: () => {
+                    const id = parseIntOr(idIn.value, 0);
+                    const subnet = subIn.value.trim();
+                    const pool_start = startIn.value.trim();
+                    const pool_end = endIn.value.trim();
+                    if (id < 1 || !subnet || !pool_start || !pool_end) {
+                        showModalError("Subnet ID, prefix CIDR, pool start, and pool end are required.");
+                        return false;
+                    }
+                    const next = {
+                        id,
+                        interface: ifSel.value.trim(),
+                        subnet,
+                        pool_start,
+                        pool_end,
+                        dns_servers: parseCsvList(dnsIn.value),
+                        valid_lifetime_sec: parseIntOr(lftIn.value, 3600),
+                        reservations: resEditor.getItems().filter((r) => r.duid_or_mac.trim() && r.ip.trim()),
+                    };
+                    mutateConfig((c) => {
+                        if (idx !== null)
+                            c.cluster_shared.dhcp_server.subnets6[idx] = next;
+                        else
+                            c.cluster_shared.dhcp_server.subnets6.push(next);
+                    });
+                    showToast(`DHCPv6 subnet #${id} saved`, "", "success");
+                },
+            });
+        };
+        const enabledSw = toggleSwitch("Enable Local Kea DHCPv4 / DHCPv6 Server", dhcpSrv.enabled, (v) => {
+            mutateConfig((c) => { c.cluster_shared.dhcp_server.enabled = v; });
+        });
+        const authSw = toggleSwitch("Authoritative DHCP Server (send NAK to invalid client requests)", dhcpSrv.authoritative, (v) => {
+            mutateConfig((c) => { c.cluster_shared.dhcp_server.authoritative = v; });
+        });
+        const ppsIn = numberInput(dhcpSrv.max_packets_per_client_per_sec, 1, 1000);
+        ppsIn.addEventListener("change", () => {
+            mutateConfig((c) => { c.cluster_shared.dhcp_server.max_packets_per_client_per_sec = parseIntOr(ppsIn.value, 10); });
+        });
+        const maxLeasesIn = numberInput(dhcpSrv.max_leases_per_subnet, 1, 65535);
+        maxLeasesIn.addEventListener("change", () => {
+            mutateConfig((c) => { c.cluster_shared.dhcp_server.max_leases_per_subnet = parseIntOr(maxLeasesIn.value, 4096); });
+        });
+        const serverCfgCard = el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("server"), "Local Kea DHCPv4 / DHCPv6 Server"), el("div", { className: "card-sub" }, "Declarative subnets, dynamic pools, static reservations, and automatic UDP 67/547 input allowances")), badge(dhcpSrv.enabled ? "Enabled" : "Disabled", dhcpSrv.enabled ? "success" : "neutral")), el("div", { className: "form-grid-2" }, enabledSw.root, authSw.root), el("div", { className: "form-grid-2" }, fieldWrap("Rate Limit (pkt/sec per client)", ppsIn), fieldWrap("Max Leases per Subnet", maxLeasesIn)), el("div", { className: "card-head" }, el("div", { className: "card-title" }, `DHCPv4 Subnets (${dhcpSrv.subnets4.length})`), el("button", { type: "button", className: "btn btn-xs btn-primary mutating-btn", onClick: () => openSubnet4Drawer(null, null) }, svgIcon("plus"), "Add DHCPv4 Subnet")), dhcpSrv.subnets4.length === 0
+            ? el("p", { className: "muted" }, "No DHCPv4 subnets configured.")
+            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "Interface"), el("th", null, "Subnet / Pool"), el("th", null, "Gateway / DNS"), el("th", null, "Reservations"), el("th", null, "Actions"))), el("tbody", null, ...dhcpSrv.subnets4.map((s, idx) => el("tr", null, el("td", { className: "mono" }, String(s.id)), el("td", { className: "mono" }, badge(s.interface, "primary")), el("td", { className: "mono" }, `${s.subnet} (${s.pool_start} – ${s.pool_end})`), el("td", { className: "cell-sub mono" }, `gw: ${s.gateway ?? "—"} · dns: ${s.dns_servers.join(", ") || "—"}`), el("td", null, badge(`${s.reservations.length}`, s.reservations.length > 0 ? "success" : "neutral")), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit DHCPv4 subnet", onClick: () => openSubnet4Drawer(s, idx) }, svgIcon("edit")), el("button", {
+                type: "button",
+                className: "icon-btn icon-btn-danger mutating-btn",
+                title: "Delete DHCPv4 subnet",
+                onClick: () => openConfirmModal(`Delete DHCPv4 subnet #${s.id} (${s.subnet})?`, "This subnet will be removed from Kea DHCPv4 candidate config.", "Delete", () => {
+                    mutateConfig((c) => { c.cluster_shared.dhcp_server.subnets4.splice(idx, 1); });
+                }),
+            }, svgIcon("trash"))))))))), el("div", { className: "card-head" }, el("div", { className: "card-title" }, `DHCPv6 Subnets (${dhcpSrv.subnets6.length})`), el("button", { type: "button", className: "btn btn-xs btn-secondary mutating-btn", onClick: () => openSubnet6Drawer(null, null) }, svgIcon("plus"), "Add DHCPv6 Subnet")), dhcpSrv.subnets6.length === 0
+            ? el("p", { className: "muted" }, "No DHCPv6 subnets configured.")
+            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "Interface"), el("th", null, "Prefix / Pool"), el("th", null, "DNSv6"), el("th", null, "Reservations"), el("th", null, "Actions"))), el("tbody", null, ...dhcpSrv.subnets6.map((s, idx) => el("tr", null, el("td", { className: "mono" }, String(s.id)), el("td", { className: "mono" }, badge(s.interface, "purple")), el("td", { className: "mono" }, `${s.subnet} (${s.pool_start} – ${s.pool_end})`), el("td", { className: "cell-sub mono" }, s.dns_servers.join(", ") || "—"), el("td", null, badge(`${s.reservations.length}`, s.reservations.length > 0 ? "success" : "neutral")), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit DHCPv6 subnet", onClick: () => openSubnet6Drawer(s, idx) }, svgIcon("edit")), el("button", {
+                type: "button",
+                className: "icon-btn icon-btn-danger mutating-btn",
+                title: "Delete DHCPv6 subnet",
+                onClick: () => openConfirmModal(`Delete DHCPv6 subnet #${s.id} (${s.subnet})?`, "This subnet will be removed from Kea DHCPv6 candidate config.", "Delete", () => {
+                    mutateConfig((c) => { c.cluster_shared.dhcp_server.subnets6.splice(idx, 1); });
+                }),
+            }, svgIcon("trash"))))))))));
+        root.appendChild(serverCfgCard);
+        const combinedLeases = [
+            ...liveLeases4.map((l) => ({ family: "IPv4", lease: l })),
+            ...liveLeases6.map((l) => ({ family: "IPv6", lease: l })),
+        ];
+        const refreshLeasesBtn = el("button", { type: "button", className: "btn btn-xs btn-secondary" }, svgIcon("refresh"), "Refresh Leases");
+        bindAsyncButton(refreshLeasesBtn, async () => {
+            if (actions?.refreshRuntimeStatus)
+                await actions.refreshRuntimeStatus();
+        });
+        const leasesCard = el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("server"), "Active Kea DHCPv4 / DHCPv6 Leases & DAI / NDP Bindings"), el("div", { className: "card-sub" }, `Active IPv4: ${liveLeases4.length} · IPv6: ${liveLeases6.length} · DAI IPv4: ${dp?.dai_bindings_v4_count ?? 0} · NDP IPv6: ${dp?.ndp_bindings_v6_count ?? 0}`)), refreshLeasesBtn), combinedLeases.length === 0
+            ? emptyState("No active Kea DHCP leases", "Once Kea DHCP assigns IPv4 or IPv6 addresses to clients, they appear here with one-click Release or Static Pinning into your working draft.")
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Family"), el("th", null, "IP Address"), el("th", null, "MAC / DUID"), el("th", null, "Hostname"), el("th", null, "Subnet / TTL"), el("th", null, "Option 55"), el("th", null, "Actions"))), el("tbody", null, ...combinedLeases.map(({ family, lease }) => {
                 const ip = String(lease.ip_address || "—");
                 const mac = String(lease.hw_address || "—");
                 const hostname = String(lease.hostname || "—");
                 const subnet = lease.subnet_id !== undefined ? String(lease.subnet_id) : "—";
                 const validLft = lease.valid_lft_sec !== undefined ? `${lease.valid_lft_sec}s` : "—";
                 const opt55 = lease.option55_fingerprint ? String(lease.option55_fingerprint) : "—";
-                return el("tr", null, el("td", { className: "mono" }, ip), el("td", { className: "mono" }, mac), el("td", null, hostname), el("td", { className: "cell-sub mono" }, `subnet #${subnet} · TTL ${validLft}`), el("td", { className: "cell-sub mono" }, opt55), el("td", null, el("button", {
+                return el("tr", null, el("td", null, badge(family, family === "IPv6" ? "purple" : "primary")), el("td", { className: "mono" }, ip), el("td", { className: "mono" }, mac), el("td", null, hostname), el("td", { className: "cell-sub mono" }, `subnet #${subnet} · TTL ${validLft}`), el("td", { className: "cell-sub mono" }, opt55), el("td", null, el("div", { className: "row-actions" }, el("button", {
                     type: "button",
                     className: "btn btn-xs btn-secondary mutating-btn",
                     onClick: () => {
@@ -4105,9 +5078,103 @@ function renderNetworkView(root, actions) {
                             return;
                         netViewOpenPinLeaseModal(ip, mac, hostname);
                     },
-                }, svgIcon("plus"), "Pin Statically → Draft")));
-            })))));
+                }, svgIcon("plus"), "Pin → Draft"), el("button", {
+                    type: "button",
+                    className: "btn btn-xs btn-danger mutating-btn",
+                    onClick: () => {
+                        if (ip === "—")
+                            return;
+                        openConfirmModal(`Release DHCP lease ${ip}?`, `This deletes the active ${family} lease for ${ip} (${mac}) from Kea DHCP.`, "Release Lease", async () => {
+                            const res = await apiFetch("/api/v1/runtime/dhcp/lease/delete", "POST", { ip });
+                            if (!res.ok) {
+                                const errText = await res.text();
+                                showToast("Failed to release lease", errText || `HTTP ${res.status}`, "error");
+                                return;
+                            }
+                            showToast(`Released lease ${ip}`, "", "success");
+                            if (actions?.refreshRuntimeStatus)
+                                await actions.refreshRuntimeStatus();
+                        });
+                    },
+                }, "Release"))));
+            })))), { searchPlaceholder: "Filter leases by IP, MAC, hostname…" }));
         root.appendChild(leasesCard);
+    }
+    else if (activeTab === "neighbors") {
+        let tableFilter = "all";
+        const refreshBtn = el("button", { type: "button", className: "btn btn-xs btn-secondary" }, svgIcon("refresh"), "Refresh Kernel Tables");
+        bindAsyncButton(refreshBtn, async () => {
+            if (actions?.refreshNeighbors)
+                await actions.refreshNeighbors();
+        });
+        const listHost = el("div");
+        const renderNeighborsBody = () => {
+            clearEl(listHost);
+            const rows = appState.neighbors.filter((n) => tableFilter === "all" || n.table === tableFilter);
+            if (rows.length === 0) {
+                listHost.appendChild(emptyState("No neighbor or FDB entries", "Click Refresh Kernel Tables to query live RTM_GETNEIGH (ARP, NDP, and Bridge FDB) from the kernel."));
+                return;
+            }
+            const tblWrap = el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Table"), el("th", null, "Interface"), el("th", null, "IP Address"), el("th", null, "MAC Address"), el("th", null, "State"), el("th", null, "VLAN / Flags"), el("th", null, "Actions"))), el("tbody", null, ...rows.map((n) => {
+                const stTone = n.state === "REACHABLE" || n.state === "PERMANENT"
+                    ? "success"
+                    : n.state === "STALE" || n.state === "DELAY" || n.state === "PROBE"
+                        ? "warn"
+                        : n.state === "FAILED"
+                            ? "danger"
+                            : "neutral";
+                const flags = [];
+                if (n.vlan !== null)
+                    flags.push(`VLAN ${n.vlan}`);
+                if (n.is_router)
+                    flags.push("Router");
+                if (n.is_permanent)
+                    flags.push("Permanent");
+                const canPin = Boolean(n.ip && n.mac);
+                return el("tr", null, el("td", null, badge(n.table.toUpperCase(), n.table === "arp" ? "primary" : n.table === "ndp" ? "purple" : "neutral")), el("td", { className: "mono" }, n.interface), el("td", { className: "mono" }, n.ip ?? "—"), el("td", { className: "mono" }, n.mac ?? "—"), el("td", null, badge(n.state, stTone)), el("td", { className: "cell-sub mono" }, flags.join(" · ") || "—"), el("td", null, canPin
+                    ? el("button", {
+                        type: "button",
+                        className: "btn btn-xs btn-secondary mutating-btn",
+                        onClick: () => netViewOpenPinLeaseModal(n.ip ?? "", n.mac ?? "", n.interface),
+                    }, svgIcon("plus"), "Pin DAI → Draft")
+                    : el("span", { className: "muted" }, "—")));
+            }))));
+            listHost.appendChild(enhanceInteractiveTable(tblWrap, { searchPlaceholder: "Search ARP / NDP / FDB by IP, MAC, interface, state…" }));
+        };
+        const filterBtns = [
+            { id: "all", label: `All (${appState.neighbors.length})` },
+            { id: "arp", label: `ARP IPv4 (${appState.neighbors.filter((x) => x.table === "arp").length})` },
+            { id: "ndp", label: `NDP IPv6 (${appState.neighbors.filter((x) => x.table === "ndp").length})` },
+            { id: "fdb", label: `Bridge FDB (${appState.neighbors.filter((x) => x.table === "fdb").length})` },
+        ];
+        const filterBar = el("div", { className: "inline-status-row" });
+        const updateFilterBar = () => {
+            clearEl(filterBar);
+            for (const f of filterBtns) {
+                filterBar.appendChild(el("button", {
+                    type: "button",
+                    className: tableFilter === f.id ? "btn btn-xs btn-primary" : "btn btn-xs btn-ghost",
+                    onClick: () => {
+                        tableFilter = f.id;
+                        updateFilterBar();
+                        renderNeighborsBody();
+                    },
+                }, f.label));
+            }
+        };
+        updateFilterBar();
+        renderNeighborsBody();
+        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("network"), "Live Kernel Neighbors (ARP / NDP) & L2 Bridge FDB"), el("div", { className: "card-sub" }, "Direct rtnetlink RTM_GETNEIGH inspection with one-click Static DAI/SAVI pinning")), refreshBtn), filterBar, listHost));
+    }
+    else if (activeTab === "topology") {
+        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("network"), "Interactive Network & Security Zone Topology"), el("div", { className: "card-sub" }, "Live pure-SVG view of WAN gateways, security zones, firewall engine, and WireGuard / IPsec tunnels (click any node to inspect)"))), buildTopologySvgElement(cfg, appState.runtime, (section, subTab) => {
+            if (actions?.navigate) {
+                actions.navigate(section, subTab);
+            }
+            else {
+                setSubTab(section, subTab ?? "");
+            }
+        }, false)));
     }
 }
 function netViewOpenPinLeaseModal(ip, mac, hostname) {
@@ -4156,7 +5223,7 @@ function netViewOpenPinLeaseModal(ip, mac, hostname) {
     };
     bindDaiSw.input.addEventListener("change", syncDaiVis);
     syncDaiVis();
-    openModal({
+    openDrawer({
         title: "Pin DHCP Lease to Working Draft",
         subtitle: `${ip} · MAC ${mac} · Host ${hostname}`,
         submitLabel: "Pin to Draft",
@@ -4207,7 +5274,7 @@ function openAddressObjModal(existing, index) {
     const rangesIn = textInput((existing?.ranges ?? []).map((r) => `${r[0]}-${r[1]}`).join(", "), "10.0.10.50-10.0.10.60");
     const tagsIn = textInput((existing?.tags ?? []).join(", "), "env:prod, role:web");
     const dynSw = toggleSwitch("Allow empty dynamic set (dynamic_empty_ok)", existing?.dynamic_empty_ok ?? false);
-    openModal({
+    openDrawer({
         title: existing ? `Address Object "${existing.id}"` : "New Address Object",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Identifier *", idIn), fieldWrap("CIDR Subnets (comma-separated)", cidrsIn), fieldWrap("IP Ranges (start-end)", rangesIn), fieldWrap("Tags (for P2 tag_selector)", tagsIn, "e.g.: env:prod, role:db")));
@@ -4259,7 +5326,7 @@ function openServiceObjModal(existing, index) {
     const dstPortsIn = textInput(formatPortRanges(existing?.dst_ports ?? []), "443, 8000-8080");
     const srcPortsIn = textInput(formatPortRanges(existing?.src_ports ?? []), "optional");
     const icmpIn = textInput((existing?.icmp_types ?? []).join(", "), "8, 0 (ICMP/ICMPv6 only)");
-    openModal({
+    openDrawer({
         title: existing ? `Service "${existing.id}"` : "New Service Object (L4)",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Identifier *", idIn), fieldWrap("L4 Protocol *", protoSel), fieldWrap("Destination Ports (dst_ports)", dstPortsIn, "Single ports or start-end ranges"), fieldWrap("Source Ports (src_ports)", srcPortsIn), fieldWrap("ICMP Types (numbers)", icmpIn)));
@@ -4318,7 +5385,7 @@ function openGroupModal(existing, index) {
     const membersIn = textInput((existing?.members ?? []).join(", "), "Member IDs of the same type (Object DAG depth <= 4)");
     const tagSelIn = textInput(existing?.tag_selector ?? "", "env:prod AND role:web AND NOT tier:dev");
     const maxIn = numberInput(existing?.max_entries ?? 4096, 1, 65536);
-    openModal({
+    openDrawer({
         title: existing ? `Object Group "${existing.id}"` : "New Homogeneous Object Group",
         subtitle: "Mixing OSI types within a single group is forbidden by invariant RULE-08",
         renderBody: (box) => {
@@ -4421,7 +5488,7 @@ function renderObjectsView(root) {
         const addDomain = (existing, idx) => {
             const idIn = textInput(existing?.id ?? "", "dom_corp_saas");
             const listIn = textInput((existing?.domains ?? []).join(", "), "api.github.com, *.corp.internal");
-            openModal({
+            openDrawer({
                 title: existing ? `Domains "${existing.id}"` : "New Domain Object (DNS / SNI)",
                 renderBody: (box) => {
                     box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Object ID *", idIn), fieldWrap("Domains (comma-separated)", listIn)));
@@ -4452,7 +5519,7 @@ function renderObjectsView(root) {
         const addUrl = (existing, idx) => {
             const idIn = textInput(existing?.id ?? "", "url_updates");
             const listIn = textInput((existing?.patterns ?? []).join(", "), "https://deb.debian.org/*");
-            openModal({
+            openDrawer({
                 title: existing ? `URL Patterns "${existing.id}"` : "New URL Object (L7)",
                 renderBody: (box) => {
                     box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Object ID *", idIn), fieldWrap("URL Patterns (comma-separated)", listIn)));
@@ -4527,7 +5594,7 @@ function renderObjectsView(root) {
             const idIn = textInput(existing?.id ?? "", "id_devops");
             const subjIn = textInput((existing?.subjects ?? []).join(", "), "alice, bob");
             const spiffeIn = textInput((existing?.spiffe_ids ?? []).join(", "), "spiffe://corp.internal/ns/prod/sa/api");
-            openModal({
+            openDrawer({
                 title: existing ? `Identity "${existing.id}"` : "New Identity / SPIFFE Object (P2)",
                 renderBody: (box) => {
                     box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Object ID *", idIn), fieldWrap("Users / Subjects", subjIn), fieldWrap("SPIFFE Workload IDs (spiffe://...)", spiffeIn)));
@@ -4559,14 +5626,55 @@ function renderObjectsView(root) {
                 },
             });
         };
+        const WEEKDAY_LIST = [
+            { id: "mon", label: "Mon" },
+            { id: "tue", label: "Tue" },
+            { id: "wed", label: "Wed" },
+            { id: "thu", label: "Thu" },
+            { id: "fri", label: "Fri" },
+            { id: "sat", label: "Sat" },
+            { id: "sun", label: "Sun" },
+        ];
+        const formatScheduleWindow = (sc) => {
+            const days = sc.days_of_week && sc.days_of_week.length > 0 ? sc.days_of_week.map((d) => d.toUpperCase()).join(",") : "Every day";
+            const time = sc.start_time && sc.end_time ? `${sc.start_time}–${sc.end_time}` : "00:00–24:00";
+            const off = sc.utc_offset_minutes ?? 0;
+            const sign = off >= 0 ? "+" : "-";
+            const absM = Math.abs(off);
+            const tz = sc.timezone_label ? sc.timezone_label : `UTC${sign}${String(Math.floor(absM / 60)).padStart(2, "0")}:${String(absM % 60).padStart(2, "0")}`;
+            return `${days} · ${time} (${tz})`;
+        };
         const addSched = (existing, idx) => {
             const idIn = textInput(existing?.id ?? "", "sched_workhours");
-            const activeSw = toggleSwitch("Schedule window currently active", existing?.active ?? true);
-            const expSel = selectInput([{ value: "immediate", label: "Immediate (drop conntrack within <= 1s)" }, { value: "graceful", label: "Graceful (keep existing sessions)" }], existing?.on_expire ?? "immediate");
-            openModal({
-                title: existing ? `Schedule "${existing.id}"` : "New Schedule",
+            const activeSw = toggleSwitch("Schedule enabled (master switch)", existing?.active ?? true);
+            const expSel = selectInput([
+                { value: "immediate", label: "Immediate (drop conntrack within <= 1s)" },
+                { value: "graceful", label: "Graceful (keep existing sessions)" },
+            ], existing?.on_expire ?? "immediate");
+            const selectedDays = new Set(existing?.days_of_week ?? []);
+            const dayChips = el("div", { className: "nic-picker-list" });
+            for (const wd of WEEKDAY_LIST) {
+                const cb = el("input", {
+                    type: "checkbox",
+                    checked: selectedDays.has(wd.id),
+                    onChange: () => {
+                        if (cb.checked)
+                            selectedDays.add(wd.id);
+                        else
+                            selectedDays.delete(wd.id);
+                    },
+                });
+                dayChips.appendChild(el("label", { className: "nic-chip" }, cb, el("strong", null, wd.label)));
+            }
+            const startIn = textInput(existing?.start_time ?? "", "08:00 (blank = all day)");
+            const endIn = textInput(existing?.end_time ?? "", "18:00 (overnight supported, e.g. 22:00–06:00)");
+            const offsetIn = numberInput(existing?.utc_offset_minutes ?? 0, -720, 840, "0 (UTC), 180 (+03:00)");
+            const tzLabelIn = textInput(existing?.timezone_label ?? "", "Europe/Moscow or UTC+3 (opt.)");
+            openDrawer({
+                title: existing ? `Schedule "${existing.id}"` : "New Time-Window Schedule",
+                subtitle: "Evaluated every 30s by firewall-agent with automatic immediate or graceful session expiry",
                 renderBody: (box) => {
-                    box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Schedule ID *", idIn), activeSw.root, fieldWrap("Behavior on Window Expiry (on_expire)", expSel)));
+                    box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Schedule ID *", idIn), activeSw.root, fieldWrap("Active Days of Week (leave all unchecked for every day)", dayChips), el("div", { className: "form-grid-2" }, fieldWrap("Start Time (HH:MM)", startIn), fieldWrap("End Time (HH:MM)", endIn)), el("div", { className: "form-grid-2" }, fieldWrap("UTC Offset (minutes)", offsetIn, "e.g. 0 for UTC, 180 for UTC+3, -300 for UTC-5"), fieldWrap("Timezone Label", tzLabelIn)), fieldWrap("Behavior on Window Expiry (on_expire)", expSel)));
                 },
                 onSubmit: () => {
                     const id = idIn.value.trim();
@@ -4578,10 +5686,36 @@ function renderObjectsView(root) {
                         showModalError(`Schedule "${id}" already exists.`);
                         return false;
                     }
+                    const st = startIn.value.trim() || null;
+                    const et = endIn.value.trim() || null;
+                    const hhmmRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+                    if ((st && !et) || (!st && et)) {
+                        showModalError("Specify both Start Time and End Time (HH:MM), or leave both blank for 24h.");
+                        return false;
+                    }
+                    if (st && !hhmmRe.test(st)) {
+                        showModalError("Start Time must be in 24-hour HH:MM format (e.g. 08:30).");
+                        return false;
+                    }
+                    if (et && !hhmmRe.test(et)) {
+                        showModalError("End Time must be in 24-hour HH:MM format (e.g. 18:00).");
+                        return false;
+                    }
+                    const off = parseIntOr(offsetIn.value, 0);
+                    if (off < -720 || off > 840) {
+                        showModalError("UTC offset must be between -720 and +840 minutes.");
+                        return false;
+                    }
+                    const orderedDays = WEEKDAY_LIST.map((w) => w.id).filter((d) => selectedDays.has(d));
                     const next = {
                         id,
                         active: activeSw.input.checked,
                         on_expire: expSel.value,
+                        days_of_week: orderedDays,
+                        start_time: st,
+                        end_time: et,
+                        utc_offset_minutes: off,
+                        timezone_label: tzLabelIn.value.trim() || null,
                     };
                     mutateConfig((c) => {
                         if (existing && idx !== null && existing.id !== id) {
@@ -4617,10 +5751,10 @@ function renderObjectsView(root) {
                 }, svgIcon("trash")))));
             }))))), el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Schedules"), el("button", { type: "button", className: "btn btn-xs btn-primary mutating-btn", onClick: () => addSched(null, null) }, "+ Add")), objs.schedules.length === 0
             ? el("p", { className: "muted" }, "No schedules defined.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Status"), el("th", null, "On Expire"), el("th", null, "Refs"), el("th", null, "Actions"))), el("tbody", null, ...objs.schedules.map((sc, i) => {
+            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Window"), el("th", null, "Status"), el("th", null, "On Expire"), el("th", null, "Refs"), el("th", null, "Actions"))), el("tbody", null, ...objs.schedules.map((sc, i) => {
                 const usedBy = refDetails.get(sc.id) ?? [];
                 const useCount = usedBy.length;
-                return el("tr", null, el("td", { className: "mono" }, sc.id), el("td", null, badge(sc.active ? "Active" : "Inactive", sc.active ? "success" : "neutral")), el("td", null, badge(sc.on_expire, "mono")), el("td", null, badge(`in_use: ${useCount}`, useCount > 0 ? "primary" : "neutral")), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit", onClick: () => addSched(sc, i) }, svgIcon("edit")), el("button", {
+                return el("tr", null, el("td", { className: "mono" }, sc.id), el("td", { className: "cell-sub mono" }, formatScheduleWindow(sc)), el("td", null, badge(sc.active ? "Active" : "Disabled", sc.active ? "success" : "neutral")), el("td", null, badge(sc.on_expire, "mono")), el("td", null, badge(`in_use: ${useCount}`, useCount > 0 ? "primary" : "neutral")), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit", onClick: () => addSched(sc, i) }, svgIcon("edit")), el("button", {
                     type: "button",
                     className: "icon-btn icon-btn-danger mutating-btn",
                     disabled: useCount > 0,
@@ -5092,6 +6226,12 @@ function renderDashboardView(root, actions) {
         onClick: () => actions.navigate("security", "ebpf_posture"),
     }, "Configure")), el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("tbody", null, ...postureRows))));
     root.appendChild(el("div", { className: "grid-2" }, alertsCard, postureCard));
+    // Stage 8: Interactive Pure-SVG Network & Zone Topology Map
+    root.appendChild(el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("network"), "Interactive Network & Zone Topology"), el("div", { className: "card-sub" }, "Live overview of WAN uplinks, security zones, NGFW core dataplane, VRFs, L2 bridges, and VPN tunnels")), el("button", {
+        type: "button",
+        className: "btn btn-xs btn-secondary",
+        onClick: () => actions.navigate("network", "topology"),
+    }, "Full Topology Map")), buildTopologySvgElement(activeCfg ?? appState.workingConfig, rt, actions.navigate, true)));
 }
 
 
@@ -5736,23 +6876,68 @@ function renderMonitorView(root, actions) {
         const promRows = osParsePrometheusRows(appState.metricsText);
         root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Prometheus Counters (/api/v1/metrics)"), badge(`${promRows.length} metrics`, "neutral")), promRows.length === 0
             ? emptyState("Metrics snapshot not loaded yet", "Click \"Refresh Metrics\" to fetch Control Plane and Data Plane counters.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Metric"), el("th", null, "Value"), el("th", null, "Description"))), el("tbody", null, ...promRows.map((r) => el("tr", null, el("td", { className: "mono" }, r.name), el("td", { className: "mono" }, el("strong", null, r.value)), el("td", { className: "cell-sub" }, r.help || "—")))))), appState.metricsText ? collapsibleCode("Show raw Prometheus text/plain format", appState.metricsText) : null));
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Metric"), el("th", null, "Value"), el("th", null, "Description"))), el("tbody", null, ...promRows.map((r) => el("tr", null, el("td", { className: "mono" }, r.name), el("td", { className: "mono" }, el("strong", null, r.value)), el("td", { className: "cell-sub" }, r.help || "—")))))), { searchPlaceholder: "Search Prometheus metrics…" }), appState.metricsText ? collapsibleCode("Show raw Prometheus text/plain format", appState.metricsText) : null));
     }
     else if (activeTab === "decisions") {
         const astSrc = textInput(appState.decisionsFilter.srcCidr, "10.0.0.0/8 (opt.)");
         const astDst = textInput(appState.decisionsFilter.dstCidr, "198.51.100.0/24 (opt.)");
         const astPort = textInput(appState.decisionsFilter.dstPort, "443 (opt.)");
         const astSni = textInput(appState.decisionsFilter.sniSuffix, "example.com (opt.)");
+        const astVerdict = selectInput([
+            { value: "", label: "Any Verdict" },
+            { value: "allow", label: "Allow / Pass" },
+            { value: "deny", label: "Deny / Drop / Block" },
+        ], appState.decisionsFilter.verdict ?? "");
+        const astRuleId = textInput(appState.decisionsFilter.ruleId ?? "", "rule_id or reason (opt.)");
         const syncFilterState = () => {
             appState.decisionsFilter.srcCidr = astSrc.value;
             appState.decisionsFilter.dstCidr = astDst.value;
             appState.decisionsFilter.dstPort = astPort.value;
             appState.decisionsFilter.sniSuffix = astSni.value;
+            appState.decisionsFilter.verdict = astVerdict.value;
+            appState.decisionsFilter.ruleId = astRuleId.value;
         };
         astSrc.addEventListener("input", syncFilterState);
         astDst.addEventListener("input", syncFilterState);
         astPort.addEventListener("input", syncFilterState);
         astSni.addEventListener("input", syncFilterState);
+        astVerdict.addEventListener("change", syncFilterState);
+        astRuleId.addEventListener("input", syncFilterState);
+        const escapeCsvCell = (raw) => {
+            const s = String(raw ?? "");
+            const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+            return `"${safe.replace(/"/g, '""')}"`;
+        };
+        const exportCsvBtn = el("button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            onClick: () => {
+                const header = ["timestamp_utc", "verdict", "src_ip", "src_port", "dst_ip", "dst_port", "proto", "rule_id", "reason", "sni", "ja4"];
+                const rows = appState.decisions.map((ev) => [
+                    new Date(ev.timestamp_utc_ms).toISOString(),
+                    ev.verdict,
+                    ev.src_ip,
+                    ev.src_port !== null && ev.src_port !== undefined ? String(ev.src_port) : "",
+                    ev.dst_ip,
+                    ev.dst_port !== null && ev.dst_port !== undefined ? String(ev.dst_port) : "",
+                    osProtoName(ev.proto),
+                    ev.rule_id ?? "",
+                    ev.reason ?? "",
+                    ev.sni ?? "",
+                    ev.ja4 ?? "",
+                ].map(escapeCsvCell).join(","));
+                triggerDownload("firewall-decisions.csv", [header.join(","), ...rows].join("\n"), "text/csv");
+                showToast(`Exported ${appState.decisions.length} event(s) to CSV`, "", "success");
+            },
+        }, svgIcon("download"), "Export CSV");
+        const exportJsonBtn = el("button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            onClick: () => {
+                triggerDownload("firewall-decisions.json", JSON.stringify(appState.decisions, null, 2), "application/json");
+                showToast(`Exported ${appState.decisions.length} event(s) to JSON`, "", "success");
+            },
+        }, svgIcon("download"), "Export JSON");
         const subtitleEl = el("div", { className: "card-sub" });
         const pauseBtn = el("button", {
             type: "button",
@@ -5760,9 +6945,9 @@ function renderMonitorView(root, actions) {
             onClick: () => {
                 appState.decisionsPaused = !appState.decisionsPaused;
                 pauseBtn.className = appState.decisionsPaused ? "btn btn-sm btn-primary" : "btn btn-sm btn-secondary";
-                pauseBtn.textContent = appState.decisionsPaused ? "Resume" : "Pause";
+                pauseBtn.textContent = appState.decisionsPaused ? "Resume Live Tail" : "Pause Live Tail";
             },
-        }, appState.decisionsPaused ? "Resume" : "Pause");
+        }, appState.decisionsPaused ? "Resume Live Tail" : "Pause Live Tail");
         const applyFilterBtn = bindAsyncButton(el("button", { type: "button", className: "btn btn-sm btn-primary" }, svgIcon("search"), "Apply Filter AST"), async () => {
             syncFilterState();
             await actions.refreshDecisions(buildDecisionsFilterAst(appState.decisionsFilter));
@@ -5772,20 +6957,32 @@ function renderMonitorView(root, actions) {
             astDst.value = "";
             astPort.value = "";
             astSni.value = "";
+            astVerdict.value = "";
+            astRuleId.value = "";
             syncFilterState();
             await actions.refreshDecisions(null);
         });
         const decisionsTableSlot = el("div");
         const renderDecisionsSlot = () => {
-            subtitleEl.textContent = `In RAM ring: ${appState.decisionsTotal} · Matched: ${appState.decisionsMatched} · No user regex (ReDoS-safe)`;
+            subtitleEl.textContent = `In RAM ring: ${appState.decisionsTotal} · Matched: ${appState.decisionsMatched} · NFLOG (ACL/DAI) + IPS + DNS Live Tail`;
             clearEl(decisionsTableSlot);
             if (appState.decisions.length === 0) {
-                decisionsTableSlot.appendChild(emptyState("No decision events in RAM ring", "Start the `firewall-agent --telemetry` collector and send L7 Guard / IPS / DNS Proxy traffic, or relax Filter AST conditions."));
+                decisionsTableSlot.appendChild(emptyState("No decision events in RAM ring", "Start the `firewall-agent --telemetry` collector or trigger kernel NFLOG ACL/DAI, IPS, or DNS Proxy events, or relax Filter AST conditions."));
                 return;
             }
-            decisionsTableSlot.appendChild(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Time (UTC)"), el("th", null, "Verdict"), el("th", null, "Flow (Src → Dst)"), el("th", null, "Protocol"), el("th", null, "Rule / Reason / SNI"), el("th", null, "Safe Actions"))), el("tbody", null, ...appState.decisions.map((ev) => {
+            decisionsTableSlot.appendChild(enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Time (UTC)"), el("th", null, "Verdict"), el("th", null, "Flow (Src → Dst)"), el("th", null, "Protocol"), el("th", null, "Rule / Reason / SNI"), el("th", null, "Quick Actions"))), el("tbody", null, ...appState.decisions.map((ev) => {
                 const isAllow = ev.verdict.toLowerCase().includes("allow") || ev.verdict.toLowerCase().includes("pass");
+                const srcCidr = ev.src_ip.includes(":") ? `${ev.src_ip}/128` : `${ev.src_ip}/32`;
                 return el("tr", null, el("td", { className: "mono cell-sub" }, new Date(ev.timestamp_utc_ms).toISOString().replace("T", " ").slice(0, 19)), el("td", null, badge(ev.verdict.toUpperCase(), isAllow ? "success" : "danger")), el("td", { className: "mono" }, `${ev.src_ip}${ev.src_port ? `:${ev.src_port}` : ""} → ${ev.dst_ip}${ev.dst_port ? `:${ev.dst_port}` : ""}`), el("td", null, badge(osProtoName(ev.proto), "neutral")), el("td", null, el("div", { className: "cell-stack" }, el("span", { className: "mono" }, ev.rule_id ?? ev.reason ?? "—"), ev.sni || ev.ja4 ? el("span", { className: "cell-sub mono" }, [ev.sni ? `SNI: ${ev.sni}` : "", ev.ja4 ? `JA4: ${ev.ja4}` : ""].filter(Boolean).join(" · ")) : null)), el("td", null, el("div", { className: "row-actions" }, el("button", {
+                    type: "button",
+                    className: "btn btn-xs btn-ghost",
+                    title: `Filter live log tail by ${srcCidr}`,
+                    onClick: () => {
+                        astSrc.value = srcCidr;
+                        syncFilterState();
+                        void actions.refreshDecisions(buildDecisionsFilterAst(appState.decisionsFilter));
+                    },
+                }, "Filter Src"), el("button", {
                     type: "button",
                     className: "btn btn-xs btn-secondary",
                     onClick: () => {
@@ -5817,7 +7014,7 @@ function renderMonitorView(root, actions) {
                             rule.family = ev.src_ip.includes(":") ? "ipv6" : "ipv4";
                             rule.ingress_zone = inZone;
                             rule.egress_zone = outZone;
-                            rule.source = { cidr: ev.src_ip.includes(":") ? `${ev.src_ip}/128` : `${ev.src_ip}/32` };
+                            rule.source = { cidr: srcCidr };
                             rule.destination = { cidr: ev.dst_ip.includes(":") ? `${ev.dst_ip}/128` : `${ev.dst_ip}/32` };
                             rule.protocol = proto;
                             rule.destination_ports =
@@ -5832,9 +7029,9 @@ function renderMonitorView(root, actions) {
                 }, "Rule → Draft"), el("button", {
                     type: "button",
                     className: "btn btn-xs btn-danger-outline mutating-btn",
-                    onClick: () => actions.openEmergencyRevoke(ev.src_ip.includes(":") ? `${ev.src_ip}/128` : `${ev.src_ip}/32`),
-                }, "Block IP"))));
-            })))));
+                    onClick: () => actions.openEmergencyRevoke(srcCidr),
+                }, "Revoke"))));
+            })))), { searchPlaceholder: "Quick search loaded events…" }));
             syncMutatingControls(isUiReadOnly(), canEmergencyPromoteHa());
         };
         renderDecisionsSlot();
@@ -5842,7 +7039,7 @@ function renderMonitorView(root, actions) {
             if (topics.has("decisions"))
                 renderDecisionsSlot();
         });
-        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("filter"), "Firewall, IPS & Protective DNS Decisions (Server-Side Filter AST)"), subtitleEl), el("div", { className: "row-actions" }, pauseBtn, clearFilterBtn, applyFilterBtn)), el("div", { className: "form-grid" }, fieldWrap("Src CIDR", astSrc), fieldWrap("Dst CIDR", astDst), fieldWrap("Dst Port", astPort), fieldWrap("SNI Suffix", astSni)), decisionsTableSlot));
+        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("filter"), "Unified Live Log Tail (ACL NFLOG · DAI · IPS · Protective DNS)", badge(appState.sseStatus === "connected" && !appState.decisionsPaused ? "LIVE SSE" : "PAUSED", appState.sseStatus === "connected" && !appState.decisionsPaused ? "success" : "neutral")), subtitleEl), el("div", { className: "row-actions" }, pauseBtn, exportCsvBtn, exportJsonBtn, clearFilterBtn, applyFilterBtn)), el("div", { className: "form-grid" }, fieldWrap("Src CIDR", astSrc), fieldWrap("Dst CIDR", astDst), fieldWrap("Dst Port", astPort), fieldWrap("SNI Suffix", astSni), fieldWrap("Verdict", astVerdict), fieldWrap("Rule ID / Reason", astRuleId)), decisionsTableSlot));
     }
     else if (activeTab === "sse") {
         setWorkspaceLiveUpdater((topics) => {
@@ -6031,7 +7228,7 @@ function renderMonitorView(root, actions) {
             ? emptyState("Audit log not loaded", "Requires superadmin / security_admin / security_auditor role (and an up-to-date firewall-api).")
             : au.entries.length === 0
                 ? emptyState("No audit entries", "Events will appear after management actions are performed.")
-                : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Epoch / Seq"), el("th", null, "Time (UTC)"), el("th", null, "Actor"), el("th", null, "Event"), el("th", null, "Hash"), el("th", null, "Details"))), el("tbody", null, ...au.entries.map((entry) => el("tr", null, el("td", { className: "mono" }, `E${entry.boot_epoch} #${entry.seq}`), el("td", { className: "mono" }, new Date(entry.timestamp_utc_ms).toISOString().replace("T", " ").slice(0, 19)), el("td", null, badge(entry.actor, "primary")), el("td", null, badge(entry.event_kind, entry.event_kind.includes("revoke") || entry.event_kind.includes("force") ? "danger" : "neutral")), el("td", { className: "mono" }, entry.entry_hash_prefix), el("td", { className: "mono" }, JSON.stringify(entry.payload)))))))));
+                : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Epoch / Seq"), el("th", null, "Time (UTC)"), el("th", null, "Actor"), el("th", null, "Event"), el("th", null, "Hash"), el("th", null, "Details"))), el("tbody", null, ...au.entries.map((entry) => el("tr", null, el("td", { className: "mono" }, `E${entry.boot_epoch} #${entry.seq}`), el("td", { className: "mono" }, new Date(entry.timestamp_utc_ms).toISOString().replace("T", " ").slice(0, 19)), el("td", null, badge(entry.actor, "primary")), el("td", null, badge(entry.event_kind, entry.event_kind.includes("revoke") || entry.event_kind.includes("force") ? "danger" : "neutral")), el("td", { className: "mono" }, entry.entry_hash_prefix), el("td", { className: "mono" }, JSON.stringify(entry.payload))))))), { searchPlaceholder: "Search audit trail by actor, event, payload…" })));
     }
 }
 // ==================== SECTION 9: DIAGNOSTICS & SIMULATOR ====================
@@ -6042,6 +7239,7 @@ function renderDiagView(root, actions) {
     root.appendChild(el("div", { className: "page-header" }, el("div", null, el("h2", { className: "page-title" }, "Diagnostics (firewall-diag) & Packet Simulator"), el("p", { className: "page-sub" }, "What-If policy simulator, RAM PCAPNG with Filter AST (no regex/BPF), eBPF pwru, and sanitized Support Bundle"))));
     root.appendChild(subtabBar([
         { id: "simulator", label: "Packet Simulator" },
+        { id: "looking_glass", label: "Looking Glass (MTR / DNS / Routes / BIRD)" },
         { id: "probes_selfcheck", label: "Ping / TCPing Probes & Self-Check" },
         { id: "pcap", label: "RAM PCAPNG & Filter AST" },
         { id: "pwru_bundle", label: "nftrace, pwru & Support Bundle" },
@@ -6080,6 +7278,7 @@ function renderDiagView(root, actions) {
             })),
         ];
         const targetSel = selectInput(targetOpts, "working");
+        const evalTimeIn = textInput("", "Leave blank for now, or e.g. 2026-12-07T23:30:00Z");
         const traceHost = el("div", { className: "form-stack" });
         const renderTraceCard = (title, traceObj) => {
             if (!traceObj) {
@@ -6120,7 +7319,7 @@ function renderDiagView(root, actions) {
             }
             return el("div", { className: "trace-card" }, el("div", { className: "card-head" }, el("strong", null, title), badge(decision.toUpperCase(), isAllow ? "success" : "danger")), el("div", { className: "trace-steps" }, ...detailLines.map(([k, v]) => el("div", { className: "trace-step mono" }, `${k}: ${v}`))));
         };
-        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-title" }, svgIcon("play"), "Packet Flow Simulator (Multi-WAN + NAT + Posture + Revocation + Before/After)"), el("div", { className: "form-grid" }, fieldWrap("Evaluation Target", targetSel), fieldWrap("Ingress Interface *", iifIn), fieldWrap("VRF (optional)", vrfSel), fieldWrap("Protocol", protoSel), fieldWrap("Src IP *", srcIn), fieldWrap("Src Port", sportIn), fieldWrap("Dst IP *", dstIn), fieldWrap("Dst Port", dportIn)), el("div", null, bindAsyncButton(el("button", { type: "button", className: "btn btn-primary" }, svgIcon("play"), "Run Simulation"), async () => {
+        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-title" }, svgIcon("play"), "Packet Flow Simulator (Multi-WAN + NAT + Posture + Revocation + Before/After)"), el("div", { className: "form-grid" }, fieldWrap("Evaluation Target", targetSel), fieldWrap("Ingress Interface *", iifIn), fieldWrap("VRF (optional)", vrfSel), fieldWrap("Protocol", protoSel), fieldWrap("Src IP *", srcIn), fieldWrap("Src Port", sportIn), fieldWrap("Dst IP *", dstIn), fieldWrap("Dst Port", dportIn), fieldWrap("Evaluation Time (Schedules, UTC)", evalTimeIn, "ISO-8601 UTC timestamp or Unix seconds for time-window testing")), el("div", null, bindAsyncButton(el("button", { type: "button", className: "btn btn-primary" }, svgIcon("play"), "Run Simulation"), async () => {
             clearEl(traceHost);
             appState.simulatorPrefill = null;
             const payload = {
@@ -6129,6 +7328,20 @@ function renderDiagView(root, actions) {
                 ingress_iface: iifIn.value.trim(),
                 proto: protoSel.value,
             };
+            const rawTime = evalTimeIn.value.trim();
+            if (rawTime) {
+                if (/^\d+$/.test(rawTime)) {
+                    payload.eval_unix_sec = Number.parseInt(rawTime, 10);
+                }
+                else {
+                    const parsedMs = Date.parse(rawTime);
+                    if (!Number.isFinite(parsedMs)) {
+                        showToast("Invalid evaluation timestamp", "Use ISO-8601 UTC (e.g. 2026-12-07T14:00:00Z) or Unix seconds.", "error");
+                        return;
+                    }
+                    payload.eval_unix_sec = Math.floor(parsedMs / 1000);
+                }
+            }
             if (protoSel.value === "tcp" || protoSel.value === "udp" || protoSel.value === "sctp") {
                 if (sportIn.value.trim())
                     payload.src_port = parseIntOr(sportIn.value, 45000);
@@ -6169,6 +7382,158 @@ function renderDiagView(root, actions) {
                 traceHost.appendChild(collapsibleCode("Simulator Response", raw));
             }
         })), traceHost));
+    }
+    else if (activeTab === "looking_glass") {
+        // 1. 0-Shell Traceroute / MTR
+        const trTargetIn = textInput("1.1.1.1", "Public IP or hostname (Anti-SSRF enforced)");
+        const trHopsIn = numberInput(16, 1, 32);
+        const trProbesIn = numberInput(3, 1, 5);
+        const trTimeoutIn = numberInput(800, 100, 3000);
+        const trOut = el("div", { className: "form-stack" });
+        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("radar"), "0-Shell Traceroute / MTR (ICMP / ICMPv6)"), el("div", { className: "card-sub" }, "Pure-Rust socket probes with per-hop packet loss and Min / Avg / Max RTT under Anti-SSRF protection"))), el("div", { className: "form-grid" }, fieldWrap("Target Host / IP *", trTargetIn), fieldWrap("Max Hops (1..32)", trHopsIn), fieldWrap("Probes per Hop (1..5)", trProbesIn), fieldWrap("Per-Probe Timeout (ms)", trTimeoutIn)), el("div", null, bindAsyncButton(el("button", { type: "button", className: "btn btn-sm btn-primary" }, svgIcon("play"), "Run Traceroute / MTR"), async () => {
+            clearEl(trOut);
+            const res = await apiFetch("/api/v1/diag/looking-glass/traceroute", "POST", {
+                target: trTargetIn.value.trim(),
+                max_hops: parseIntOr(trHopsIn.value, 16),
+                probes_per_hop: parseIntOr(trProbesIn.value, 3),
+                timeout_ms: parseIntOr(trTimeoutIn.value, 800),
+            });
+            const txt = await res.text();
+            if (!res.ok) {
+                trOut.appendChild(el("div", { className: "alert-row alert-row-danger" }, res.status === 403 ? `Blocked by Anti-SSRF: ${txt}` : txt));
+                return;
+            }
+            const rep = JSON.parse(txt);
+            trOut.appendChild(el("div", { className: rep.reached ? "alert-row alert-row-ok" : "alert-row alert-row-warn" }, el("strong", null, `Target ${rep.target} (${rep.resolved_ip}) — ${rep.reached ? "Reached" : "Max hops reached / partial path"}`), badge(`Mode: ${rep.mode}`, "mono"), badge(`${rep.hops.length} hops`, "primary")));
+            if (rep.hops.length > 0) {
+                trOut.appendChild(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "TTL"), el("th", null, "Responder IP"), el("th", null, "Loss %"), el("th", null, "Sent / Recv"), el("th", null, "Min / Avg / Max RTT (ms)"))), el("tbody", null, ...rep.hops.map((h) => el("tr", null, el("td", { className: "mono" }, String(h.ttl)), el("td", { className: "mono" }, h.responder_ip ?? "* * *"), el("td", null, badge(`${h.loss_percent.toFixed(0)}%`, h.loss_percent === 0 ? "success" : h.loss_percent >= 100 ? "danger" : "warn")), el("td", { className: "mono" }, `${h.probes_sent} / ${h.probes_received}`), el("td", { className: "mono" }, h.avg_rtt_ms !== null
+                    ? `${h.min_rtt_ms?.toFixed(2) ?? "—"} / ${h.avg_rtt_ms.toFixed(2)} / ${h.max_rtt_ms?.toFixed(2) ?? "—"}`
+                    : "—")))))));
+            }
+        })), trOut));
+        // 2. DNS & DNSSEC Recursor Probe
+        const dnsNameIn = textInput("cloudflare.com", "FQDN (e.g. cloudflare.com)");
+        const dnsTypeSel = selectInput(["A", "AAAA", "TXT", "MX", "NS", "CAA", "HTTPS", "DNSKEY", "DS", "SOA"].map((t) => ({ value: t, label: t })), "A");
+        const dnsModeSel = selectInput([
+            { value: "recursor", label: "Built-In Safe-Rust DNSSEC Recursor" },
+            { value: "proxy_upstream", label: "Upstream / Custom Resolver (UDP/TCP)" },
+        ], "recursor");
+        const dnsServerIn = textInput("", "Optional public DNS server IP:port (for Upstream mode)");
+        const dnsOut = el("div", { className: "form-stack" });
+        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("search"), "DNS & DNSSEC Recursor Probe"), el("div", { className: "card-sub" }, "Inspects RCODE, DNSSEC validation status (AD/DO/EDE), iterative query stats, and returned RRsets"))), el("div", { className: "form-grid" }, fieldWrap("Domain (QNAME) *", dnsNameIn), fieldWrap("Record Type", dnsTypeSel), fieldWrap("Resolver Mode", dnsModeSel), fieldWrap("Custom Server (opt.)", dnsServerIn)), el("div", null, bindAsyncButton(el("button", { type: "button", className: "btn btn-sm btn-primary" }, svgIcon("play"), "Run DNS Probe"), async () => {
+            clearEl(dnsOut);
+            const payload = {
+                qname: dnsNameIn.value.trim(),
+                qtype: dnsTypeSel.value,
+                mode: dnsModeSel.value,
+            };
+            if (dnsServerIn.value.trim())
+                payload.server = dnsServerIn.value.trim();
+            const res = await apiFetch("/api/v1/diag/looking-glass/dns", "POST", payload);
+            const txt = await res.text();
+            if (!res.ok) {
+                dnsOut.appendChild(el("div", { className: "alert-row alert-row-danger" }, txt));
+                return;
+            }
+            const rep = JSON.parse(txt);
+            const secTone = rep.dnssec_status.toLowerCase().includes("secure") && !rep.dnssec_status.toLowerCase().includes("insecure")
+                ? "success"
+                : rep.dnssec_status.toLowerCase().includes("bogus")
+                    ? "danger"
+                    : "neutral";
+            dnsOut.appendChild(el("div", { className: "alert-row alert-row-info" }, el("strong", { className: "mono" }, `${rep.qname} ${rep.qtype} → ${rep.rcode_name}`), badge(`DNSSEC: ${rep.dnssec_status}`, secTone), badge(`${rep.latency_ms} ms`, "mono"), rep.flags.ad ? badge("AD=1", "success") : null, rep.flags.do_dnssec_ok ? badge("DO=1", "primary") : null, rep.ede ? badge(`EDE ${rep.ede.code}: ${rep.ede.text}`, "warn") : null));
+            const allRrs = [
+                ...rep.answers.map((r) => ({ sec: "ANSWER", rr: r })),
+                ...rep.authorities.map((r) => ({ sec: "AUTHORITY", rr: r })),
+                ...rep.additionals.map((r) => ({ sec: "ADDITIONAL", rr: r })),
+            ];
+            if (allRrs.length > 0) {
+                dnsOut.appendChild(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Section"), el("th", null, "Name"), el("th", null, "Type"), el("th", null, "TTL"), el("th", null, "RDATA"))), el("tbody", null, ...allRrs.map(({ sec, rr }) => el("tr", null, el("td", null, badge(sec, sec === "ANSWER" ? "primary" : "neutral")), el("td", { className: "mono" }, rr.name), el("td", { className: "mono" }, rr.type), el("td", { className: "mono" }, `${rr.ttl}s`), el("td", { className: "mono" }, rr.data)))))));
+            }
+            else {
+                dnsOut.appendChild(el("p", { className: "muted" }, "No resource records returned."));
+            }
+        })), dnsOut));
+        // 3. Kernel Routes & RPDB Rules Viewer
+        const routesOut = el("div", { className: "form-stack" }, el("p", { className: "muted" }, "Loading live kernel routes and RPDB policy rules…"));
+        const loadKernelRoutes = async () => {
+            clearEl(routesOut);
+            const res = await apiFetch("/api/v1/diag/looking-glass/routes", "GET");
+            const txt = await res.text();
+            if (!res.ok) {
+                routesOut.appendChild(el("div", { className: "alert-row alert-row-danger" }, txt));
+                return;
+            }
+            const snap = JSON.parse(txt);
+            routesOut.appendChild(el("div", { className: "inline-status-row" }, badge(`Kernel Routes: ${snap.routes.length}`, "primary"), badge(`RPDB Policy Rules: ${snap.rpdb_rules.length}`, "purple")));
+            if (snap.routes.length > 0) {
+                routesOut.appendChild(enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Table"), el("th", null, "Family"), el("th", null, "Destination"), el("th", null, "Gateway"), el("th", null, "Interface"), el("th", null, "Protocol / Metric"))), el("tbody", null, ...snap.routes.map((r) => el("tr", null, el("td", { className: "mono" }, String(r.table)), el("td", null, badge(r.family, r.family === "ipv6" ? "purple" : "primary")), el("td", { className: "mono" }, r.destination), el("td", { className: "mono" }, r.gateway ?? "—"), el("td", { className: "mono" }, r.interface ?? (r.oif_index !== null ? `if#${r.oif_index}` : "—")), el("td", { className: "cell-sub mono" }, `${r.protocol} · ${r.scope}${r.priority !== null ? ` · metric ${r.priority}` : ""}`)))))), { searchPlaceholder: "Filter kernel routes by prefix, table, gateway, interface…" }));
+            }
+            if (snap.rpdb_rules.length > 0) {
+                routesOut.appendChild(enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Priority"), el("th", null, "Family"), el("th", null, "Selectors"), el("th", null, "Action / Table"))), el("tbody", null, ...snap.rpdb_rules.map((pr) => {
+                    const sels = [];
+                    if (pr.src)
+                        sels.push(`from ${pr.src}`);
+                    if (pr.dst)
+                        sels.push(`to ${pr.dst}`);
+                    if (pr.iif)
+                        sels.push(`iif ${pr.iif}`);
+                    if (pr.oif)
+                        sels.push(`oif ${pr.oif}`);
+                    if (pr.fwmark !== null)
+                        sels.push(`fwmark 0x${pr.fwmark.toString(16)}${pr.fwmask !== null ? `/0x${pr.fwmask.toString(16)}` : ""}`);
+                    return el("tr", null, el("td", { className: "mono" }, String(pr.priority)), el("td", null, badge(pr.family, pr.family === "ipv6" ? "purple" : "primary")), el("td", { className: "mono" }, sels.join(" ") || "from all"), el("td", { className: "mono" }, `${pr.action} table ${pr.table}`));
+                })))), { searchPlaceholder: "Filter RPDB policy rules…" }));
+            }
+        };
+        const refreshRoutesBtn = bindAsyncButton(el("button", { type: "button", className: "btn btn-sm btn-secondary" }, svgIcon("refresh"), "Refresh Kernel Routes"), loadKernelRoutes);
+        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("route"), "Kernel Routing Tables & RPDB Policy Rules"), el("div", { className: "card-sub" }, "Direct rtnetlink RTM_GETROUTE and RTM_GETRULE dump across main, Multi-WAN, and VRF tables")), refreshRoutesBtn), routesOut));
+        void loadKernelRoutes();
+        // 4. Safe Typed BIRD 2 Looking Glass
+        const birdQuerySel = selectInput([
+            { value: "status", label: "Daemon Status (show status)" },
+            { value: "protocols_all", label: "All Protocols & Sessions (show protocols all)" },
+            { value: "routes_summary", label: "Route Count Summary (show route count)" },
+            { value: "route_for_ip", label: "Best Route Lookup for IP (show route for <ip> all)" },
+            { value: "bfd_sessions", label: "BFD Sessions (show bfd sessions)" },
+        ], "status");
+        const birdTargetIn = textInput("", "e.g. 1.1.1.1 or 2606:4700::1111");
+        const birdTableIn = textInput("", "master4 / master6 (opt., [A-Za-z0-9_])");
+        const birdTargetWrap = fieldWrap("Target IP (for route_for_ip) *", birdTargetIn);
+        const birdTableWrap = fieldWrap("BIRD Table (opt.)", birdTableIn);
+        const syncBirdFields = () => {
+            const showIp = birdQuerySel.value === "route_for_ip";
+            birdTargetWrap.classList.toggle("hidden", !showIp);
+            birdTableWrap.classList.toggle("hidden", !showIp);
+        };
+        birdQuerySel.addEventListener("change", syncBirdFields);
+        syncBirdFields();
+        const birdOut = el("div", { className: "form-stack" });
+        root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("terminal"), "Safe Typed BIRD 2 Looking Glass (Read-Only)"), el("div", { className: "card-sub" }, "Queries bird.ctl over Unix socket using strictly typed commands — zero shell or arbitrary CLI input"))), el("div", { className: "form-grid" }, fieldWrap("Looking Glass Command", birdQuerySel), birdTargetWrap, birdTableWrap), el("div", null, bindAsyncButton(el("button", { type: "button", className: "btn btn-sm btn-primary" }, svgIcon("play"), "Query BIRD 2"), async () => {
+            clearEl(birdOut);
+            const body = { query: birdQuerySel.value };
+            if (birdQuerySel.value === "route_for_ip") {
+                const ip = birdTargetIn.value.trim();
+                if (!ip) {
+                    showToast("Target IP required", "Enter an IPv4 or IPv6 address to look up in BIRD 2.", "error");
+                    return;
+                }
+                body.target = ip;
+                if (birdTableIn.value.trim())
+                    body.table = birdTableIn.value.trim();
+            }
+            const res = await apiFetch("/api/v1/diag/looking-glass/bird", "POST", body);
+            const txt = await res.text();
+            if (!res.ok) {
+                birdOut.appendChild(el("div", { className: "alert-row alert-row-danger" }, txt));
+                return;
+            }
+            const rep = JSON.parse(txt);
+            birdOut.appendChild(el("div", { className: rep.available ? "alert-row alert-row-ok" : "alert-row alert-row-warn" }, el("strong", { className: "mono" }, rep.command || birdQuerySel.value), badge(rep.available ? `BIRD ONLINE (code ${rep.code})` : "BIRD OFFLINE", rep.available ? "success" : "warn"), rep.detail ? el("span", { className: "cell-sub" }, rep.detail) : null));
+            if (rep.lines.length > 0) {
+                birdOut.appendChild(el("pre", { className: "code-block mono" }, rep.lines.join("\n")));
+            }
+        })), birdOut));
     }
     else if (activeTab === "probes_selfcheck") {
         const kindSel = selectInput([
@@ -6481,7 +7846,7 @@ function osOpenNtpServerModal(existing, idx, getVrf) {
     const addrIn = textInput(existing?.address ?? "time.cloudflare.com", "FQDN or IP address");
     const ntsSw = toggleSwitch("Use NTS (Network Time Security)", existing?.nts ?? true);
     const ibSw = toggleSwitch("Enable iburst (fast initial sync)", existing?.iburst ?? true);
-    openModal({
+    openDrawer({
         title: existing ? `Edit NTP / NTS Server (${existing.address})` : "Add NTP / NTS Server",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Server Address *", addrIn), ntsSw.root, ibSw.root));
@@ -7836,6 +9201,124 @@ function prActionBadge(action) {
         return badge("REJECT", "warn");
     return badge(action.toUpperCase(), "danger");
 }
+function prFormatBytesShort(bytes) {
+    if (bytes >= 1_073_741_824)
+        return `${(bytes / 1_073_741_824).toFixed(1)} GB`;
+    if (bytes >= 1_048_576)
+        return `${(bytes / 1_048_576).toFixed(1)} MB`;
+    if (bytes >= 1024)
+        return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${bytes} B`;
+}
+function prLookupRuleHits(kind, ruleId) {
+    let packets = 0;
+    let bytes = 0;
+    for (const c of appState.ruleCounters?.counters ?? []) {
+        if (c.kind === kind && c.rule_id === ruleId) {
+            packets += c.packets;
+            bytes += c.bytes;
+        }
+    }
+    return { packets, bytes };
+}
+function prBuildHitCell(kind, ruleId) {
+    if (!appState.ruleCounters) {
+        return el("td", { className: "mono muted" }, "—");
+    }
+    const { packets, bytes } = prLookupRuleHits(kind, ruleId);
+    if (packets === 0) {
+        return el("td", { className: "mono" }, badge("0 hits", "neutral"));
+    }
+    return el("td", { className: "mono" }, el("div", { className: "cell-stack" }, el("span", null, `${packets.toLocaleString("en-US")} pkts`), el("span", { className: "cell-sub" }, prFormatBytesShort(bytes))));
+}
+async function prRefreshRuleCounters() {
+    const res = await apiFetch("/api/v1/runtime/rule-counters", "GET");
+    if (!res.ok) {
+        showToast("Failed to fetch hit counters", await res.text(), "error");
+        return;
+    }
+    appState.ruleCounters = await res.json();
+    notifyState("rule_counters");
+}
+function prBuildZonePolicyMatrix(onSelectionChange, onQuickAdd) {
+    const cfg = appState.workingConfig;
+    const zones = cfg.cluster_shared.zones.map((z) => z.name);
+    if (zones.length === 0) {
+        return el("div");
+    }
+    const rules = cfg.cluster_shared.rules;
+    const hasFilter = Boolean(appState.ruleFilterIngressZone || appState.ruleFilterEgressZone);
+    const headCells = [el("th", null, "Ingress \\ Egress")];
+    for (const ez of zones) {
+        headCells.push(el("th", { className: "mono" }, ez));
+    }
+    const bodyRows = [];
+    for (const iz of zones) {
+        const rowCells = [el("th", { className: "mono" }, iz)];
+        for (const ez of zones) {
+            const pairRules = rules.filter((r) => r.enabled !== false && r.ingress_zone === iz && r.egress_zone === ez);
+            const allows = pairRules.filter((r) => r.action === "allow").length;
+            const denies = pairRules.length - allows;
+            let cellCls = "zm-cell zm-cell-empty";
+            let summary = "0";
+            if (pairRules.length > 0) {
+                if (allows > 0 && denies > 0) {
+                    cellCls = "zm-cell zm-cell-mixed";
+                    summary = `${allows}A / ${denies}D`;
+                }
+                else if (allows > 0) {
+                    cellCls = "zm-cell zm-cell-allow";
+                    summary = `${allows} Allow`;
+                }
+                else {
+                    cellCls = "zm-cell zm-cell-deny";
+                    summary = `${denies} Deny`;
+                }
+            }
+            const isSelected = appState.ruleFilterIngressZone === iz && appState.ruleFilterEgressZone === ez;
+            if (isSelected)
+                cellCls += " zm-cell-selected";
+            const btn = el("button", {
+                type: "button",
+                className: cellCls,
+                title: `Filter rules: ${iz} -> ${ez} (${pairRules.length} active rule(s))`,
+                ariaLabel: `Filter firewall rules from zone ${iz} to zone ${ez}, ${pairRules.length} active rules`,
+                onClick: () => {
+                    if (isSelected) {
+                        appState.ruleFilterIngressZone = "";
+                        appState.ruleFilterEgressZone = "";
+                    }
+                    else {
+                        appState.ruleFilterIngressZone = iz;
+                        appState.ruleFilterEgressZone = ez;
+                    }
+                    onSelectionChange();
+                },
+            }, el("strong", null, summary));
+            rowCells.push(el("td", null, btn));
+        }
+        bodyRows.push(el("tr", null, ...rowCells));
+    }
+    return el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", null, el("div", { className: "card-title" }, svgIcon("layers"), "Inter-Zone Policy Matrix (Ingress × Egress)"), el("div", { className: "card-sub" }, hasFilter
+        ? `Active matrix filter: ${appState.ruleFilterIngressZone} → ${appState.ruleFilterEgressZone}`
+        : "Click any zone pair cell to filter the ACL table below or add a rule directly for that zone pair")), el("div", { className: "row-actions" }, hasFilter
+        ? el("button", {
+            type: "button",
+            className: "btn btn-xs btn-primary mutating-btn",
+            onClick: () => onQuickAdd(appState.ruleFilterIngressZone, appState.ruleFilterEgressZone),
+        }, svgIcon("plus"), `Rule ${appState.ruleFilterIngressZone} → ${appState.ruleFilterEgressZone}`)
+        : null, hasFilter
+        ? el("button", {
+            type: "button",
+            className: "btn btn-xs btn-ghost",
+            onClick: () => {
+                appState.ruleFilterIngressZone = "";
+                appState.ruleFilterEgressZone = "";
+                onSelectionChange();
+            },
+        }, "Clear Matrix Filter")
+        : null)), el("div", { className: "zone-matrix-wrap" }, el("table", { className: "zone-matrix-table" }, el("thead", null, el("tr", null, ...headCells)), el("tbody", null, ...bodyRows))));
+}
 function prParseIpv4ToUint32(ip) {
     const parts = ip.trim().split(".");
     if (parts.length !== 4)
@@ -7950,11 +9433,15 @@ function prResolveEgressForIp(ip) {
         "lan";
     return { zone: fallbackZone, iface: bestIface };
 }
-function prOpenRuleModal(existing, index) {
+function prOpenRuleModal(existing, index, prefill) {
     const cfg = appState.workingConfig;
     const draft = existing
         ? JSON.parse(JSON.stringify(existing))
-        : makeDefaultRule(`rule_${cfg.cluster_shared.rules.length + 1}`);
+        : {
+            ...makeDefaultRule(`rule_${cfg.cluster_shared.rules.length + 1}`),
+            ...(prefill?.ingress_zone ? { ingress_zone: prefill.ingress_zone } : {}),
+            ...(prefill?.egress_zone ? { egress_zone: prefill.egress_zone } : {}),
+        };
     const zoneOpts = cfg.cluster_shared.zones.length > 0
         ? cfg.cluster_shared.zones.map((z) => ({ value: z.name, label: `${z.name} (${z.role})` }))
         : [{ value: "", label: "— no security zones configured —" }];
@@ -8053,16 +9540,17 @@ function prOpenRuleModal(existing, index) {
     const synRateIn = textInput(draft.syn_protection.per_src_syn_rate ?? "", "e.g. 50/second");
     const synMaxIn = numberInput(draft.syn_protection.max_concurrent_conns, 1, 1000000, "max connections");
     const logSw = toggleSwitch("Log new connections / drops (ct state new / DROP)", draft.log_enabled);
-    openModal({
+    const basicPane = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, fieldWrap("Rule ID *", idIn), fieldWrap("Action", actionSel), fieldWrap("Chain", chainSel), fieldWrap("IP Family", famSel), fieldWrap("Ingress Zone *", inZoneSel), fieldWrap("Egress Zone *", outZoneSel), fieldWrap("Source (type)", srcModeSel), fieldWrap("Source (CIDR or Object ID)", srcValIn), fieldWrap("Destination (type)", dstModeSel), fieldWrap("Destination (CIDR or Object ID)", dstValIn), fieldWrap("Service Object (service_ref)", svcSel), fieldWrap("Protocol (if no service_ref)", protoSel), fieldWrap("Destination Ports", portsIn)), el("div", { className: "form-grid-2" }, enabledSw.root, logSw.root));
+    const advancedPane = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, fieldWrap("Rule UID (opt., > 0)", uidIn), fieldWrap("Ingress Interface (opt.)", inIfaceSel), fieldWrap("Egress Interface (opt.)", outIfaceSel), fieldWrap("IPv6 Destination Suffix (opt.)", dstV6SuffixIn), fieldWrap("Dynamic IPv6 Prefix From Interface", prefixIfaceSel), fieldWrap("NAT Mode", natModeSel), fieldWrap("DNAT / 1:1 Ref (dnat_ref)", dnatSel), fieldWrap("L7 IPS Profile", ipsSel), fieldWrap("Schedule (schedule_ref)", schedSel), fieldWrap("Revoke Mode (ct label)", revokeSel), fieldWrap("SYN Protection", synModeSel), fieldWrap("Per-Source SYN Rate", synRateIn), fieldWrap("Max Concurrent Sessions", synMaxIn)));
+    openDrawer({
         title: existing ? `Firewall Rule "${existing.id}"` : "New Firewall Rule",
         subtitle: "First-match semantics: rules are evaluated strictly top to bottom",
         wide: true,
-        renderBody: (box) => {
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Rule ID *", idIn), fieldWrap("Rule UID (opt., > 0)", uidIn), fieldWrap("Chain", chainSel), fieldWrap("IP Family", famSel), fieldWrap("Action", actionSel), fieldWrap("Ingress Zone *", inZoneSel), fieldWrap("Egress Zone *", outZoneSel), fieldWrap("Ingress Interface (opt.)", inIfaceSel), fieldWrap("Egress Interface (opt.)", outIfaceSel)));
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Source (type)", srcModeSel), fieldWrap("Source (CIDR or Object ID)", srcValIn), fieldWrap("Destination (type)", dstModeSel), fieldWrap("Destination (CIDR or Object ID)", dstValIn), fieldWrap("IPv6 Destination Suffix (opt.)", dstV6SuffixIn), fieldWrap("Dynamic IPv6 Prefix From Interface", prefixIfaceSel)));
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Service Object (service_ref)", svcSel), fieldWrap("Protocol (if no service_ref)", protoSel), fieldWrap("Destination Ports", portsIn), fieldWrap("NAT Mode", natModeSel), fieldWrap("DNAT / 1:1 Ref (dnat_ref)", dnatSel), fieldWrap("L7 IPS Profile", ipsSel), fieldWrap("Schedule (schedule_ref)", schedSel), fieldWrap("Revoke Mode (ct label)", revokeSel)));
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("SYN Protection", synModeSel), fieldWrap("Per-Source SYN Rate", synRateIn), fieldWrap("Max Concurrent Sessions", synMaxIn)));
-            box.appendChild(el("div", { className: "form-grid-2" }, enabledSw.root, logSw.root));
+        sections: {
+            basic: basicPane,
+            advanced: advancedPane,
+            basicLabel: "Basic (Zones, Endpoints & Service)",
+            advancedLabel: "Advanced (NAT, IPS, Schedule & SYN)",
         },
         onSubmit: () => {
             const id = idIn.value.trim();
@@ -8185,7 +9673,7 @@ function prOpenDnatModal(existing, index) {
         { value: "gateway_ip", label: "Gateway IP (Cross-VLAN SNAT)" },
     ], existing?.hairpin.cross_vlan_snat ?? "preserve_client_ip");
     const enabledSw = toggleSwitch("DNAT rule enabled", existing?.enabled ?? true);
-    openModal({
+    openDrawer({
         title: existing ? `DNAT "${existing.id}"` : "New DNAT Rule (Port Forward)",
         subtitle: "To allow DNAT traffic, you also need an allowing FORWARD rule referencing dnat_ref",
         wide: true,
@@ -8261,7 +9749,7 @@ function prOpenSnatModal(existing, index) {
     ], existing?.mode ?? "interface_ip");
     const staticSrcIn = textInput(existing?.static_source ?? "", "198.51.100.10/32 (for static_ip / static_pool)");
     const enabledSw = toggleSwitch("SNAT rule enabled", existing?.enabled ?? true);
-    openModal({
+    openDrawer({
         title: existing ? `SNAT "${existing.id}"` : "New SNAT / Masquerade Rule",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-grid" }, fieldWrap("SNAT Rule ID *", idIn), fieldWrap("Ingress Zones (comma-separated) *", inZonesIn), fieldWrap("Egress Zone *", outZoneSel), fieldWrap("Egress Interface", outIfSel), fieldWrap("IP Family", famSel), fieldWrap("Translation Mode *", modeSel), fieldWrap("Static Source (CIDR)", staticSrcIn)));
@@ -8303,6 +9791,11 @@ function prOpenSnatModal(existing, index) {
     });
 }
 function renderPolicyView(root) {
+    setWorkspaceLiveUpdater((topics) => {
+        if (topics.has("rule_counters")) {
+            renderPolicyView(root);
+        }
+    });
     clearEl(root);
     const cfg = appState.workingConfig;
     const activeTab = appState.subTabs.policy || "rules";
@@ -8315,7 +9808,16 @@ function renderPolicyView(root) {
         { id: "nat_1to1", label: "1:1 NAT & Pools", count: cfg.cluster_shared.nat.one_to_one.length + cfg.cluster_shared.routed_nat_pools.length },
     ], activeTab, (id) => setSubTab("policy", id)));
     if (activeTab === "rules") {
+        const matrixHost = el("div");
         const rulesTableHost = el("div");
+        const unusedSet = new Set(appState.ruleCounters?.unused_acl_rule_ids ?? []);
+        const renderMatrixSlot = () => {
+            clearEl(matrixHost);
+            matrixHost.appendChild(prBuildZonePolicyMatrix(() => {
+                renderMatrixSlot();
+                renderRulesTableSlot();
+            }, (inZone, outZone) => prOpenRuleModal(null, null, { ingress_zone: inZone, egress_zone: outZone })));
+        };
         const renderRulesTableSlot = () => {
             clearEl(rulesTableHost);
             const filtered = cfg.cluster_shared.rules
@@ -8325,6 +9827,15 @@ function renderPolicyView(root) {
                     return false;
                 if (appState.ruleFilterFamily !== "all" && rule.family !== appState.ruleFilterFamily)
                     return false;
+                if (appState.ruleFilterIngressZone && rule.ingress_zone !== appState.ruleFilterIngressZone)
+                    return false;
+                if (appState.ruleFilterEgressZone && rule.egress_zone !== appState.ruleFilterEgressZone)
+                    return false;
+                if (appState.ruleFilterUnusedOnly) {
+                    const hits = prLookupRuleHits("acl", rule.id).packets;
+                    if (hits > 0 && !unusedSet.has(rule.id))
+                        return false;
+                }
                 const q = appState.ruleFilterQuery.trim().toLowerCase();
                 if (q) {
                     const hay = `${rule.id} ${rule.ingress_zone} ${rule.egress_zone} ${formatEndpointMatch(rule.source)} ${formatEndpointMatch(rule.destination)} ${rule.service_ref ?? ""} ${rule.protocol ?? ""}`.toLowerCase();
@@ -8334,7 +9845,7 @@ function renderPolicyView(root) {
                 return true;
             });
             if (filtered.length === 0) {
-                rulesTableHost.appendChild(emptyState("No rules found", "Add your first firewall rule or adjust the search filters."));
+                rulesTableHost.appendChild(emptyState("No rules found", "Add your first firewall rule or adjust the search / zone matrix filters."));
                 return;
             }
             const tbody = el("tbody");
@@ -8351,12 +9862,14 @@ function renderPolicyView(root) {
                     extras.push(badge(`dnat:${rule.dnat_ref}`, "purple"));
                 if (rule.ips_profile)
                     extras.push(badge(`ips:${rule.ips_profile}`, "primary"));
+                if (rule.schedule_ref)
+                    extras.push(badge(`sched:${rule.schedule_ref}`, "mono"));
                 if (rule.log_enabled)
                     extras.push(badge("LOG", "neutral"));
                 if (isShadowed && isEnabled)
                     extras.push(badge("SHADOWED", "warn"));
                 const rowClass = !isEnabled ? "row-disabled" : isShadowed ? "row-shadowed" : undefined;
-                tbody.appendChild(el("tr", { className: rowClass }, el("td", { className: "mono" }, `#${realIdx + 1}`), el("td", null, el("div", { className: "cell-stack" }, el("strong", { className: "mono" }, rule.id), el("span", { className: "cell-sub" }, `${rule.chain.toUpperCase()} · ${rule.family.toUpperCase()}${rule.uid !== null && rule.uid !== undefined ? ` · uid:${rule.uid}` : ""}`))), el("td", { className: "mono" }, `${rule.ingress_zone} → ${rule.egress_zone}`), el("td", { className: "mono" }, formatEndpointMatch(rule.source)), el("td", { className: "mono" }, formatEndpointMatch(rule.destination)), el("td", { className: "mono" }, svcSummary), el("td", null, prActionBadge(rule.action)), el("td", null, el("div", { className: "row-actions" }, ...extras)), el("td", null, el("div", { className: "row-actions" }, el("button", {
+                tbody.appendChild(el("tr", { className: rowClass }, el("td", { className: "mono" }, `#${realIdx + 1}`), el("td", null, el("div", { className: "cell-stack" }, el("strong", { className: "mono" }, rule.id), el("span", { className: "cell-sub" }, `${rule.chain.toUpperCase()} · ${rule.family.toUpperCase()}${rule.uid !== null && rule.uid !== undefined ? ` · uid:${rule.uid}` : ""}`))), el("td", { className: "mono" }, `${rule.ingress_zone} → ${rule.egress_zone}`), el("td", { className: "mono" }, formatEndpointMatch(rule.source)), el("td", { className: "mono" }, formatEndpointMatch(rule.destination)), el("td", { className: "mono" }, svcSummary), el("td", null, prActionBadge(rule.action)), prBuildHitCell("acl", rule.id), el("td", null, el("div", { className: "row-actions" }, ...extras)), el("td", null, el("div", { className: "row-actions" }, el("button", {
                     type: "button",
                     className: isEnabled ? "btn btn-xs btn-secondary mutating-btn" : "btn btn-xs btn-ghost mutating-btn",
                     title: isEnabled ? "Disable rule" : "Enable rule",
@@ -8418,7 +9931,8 @@ function renderPolicyView(root) {
                     }),
                 }, svgIcon("trash"))))));
             });
-            rulesTableHost.appendChild(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID / Chain"), el("th", null, "Zones"), el("th", null, "Source"), el("th", null, "Destination"), el("th", null, "Service / Ports"), el("th", null, "Action"), el("th", null, "Flags"), el("th", null, "Actions"))), tbody)));
+            const rulesWrap = el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID / Chain"), el("th", null, "Zones"), el("th", null, "Source"), el("th", null, "Destination"), el("th", null, "Service / Ports"), el("th", null, "Action"), el("th", null, "Hits"), el("th", null, "Flags"), el("th", null, "Actions"))), tbody));
+            rulesTableHost.appendChild(enhanceInteractiveTable(rulesWrap, { searchable: false, sortable: true }));
             syncMutatingControls(isUiReadOnly(), canEmergencyPromoteHa());
         };
         const chainFilter = selectInput([
@@ -8445,7 +9959,25 @@ function renderPolicyView(root) {
             appState.ruleFilterQuery = searchIn.value;
             renderRulesTableSlot();
         });
-        const card = el("section", { className: "card" }, el("div", { className: "toolbar" }, el("div", { className: "toolbar-grow" }, searchIn), chainFilter, famFilter, el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenRuleModal(null, null) }, svgIcon("plus"), "Add Rule")), rulesTableHost);
+        const unusedBtn = el("button", {
+            type: "button",
+            className: appState.ruleFilterUnusedOnly ? "btn btn-sm btn-warn" : "btn btn-sm btn-secondary",
+            title: "Show only enabled rules with 0 kernel packet hits",
+            onClick: () => {
+                appState.ruleFilterUnusedOnly = !appState.ruleFilterUnusedOnly;
+                unusedBtn.className = appState.ruleFilterUnusedOnly ? "btn btn-sm btn-warn" : "btn btn-sm btn-secondary";
+                unusedBtn.textContent = appState.ruleFilterUnusedOnly
+                    ? `Unused Only: ON (${unusedSet.size})`
+                    : `Unused Rules (${unusedSet.size})`;
+                renderRulesTableSlot();
+            },
+        }, appState.ruleFilterUnusedOnly ? `Unused Only: ON (${unusedSet.size})` : `Unused Rules (${unusedSet.size})`);
+        const refreshHitsBtn = bindAsyncButton(el("button", { type: "button", className: "btn btn-sm btn-secondary", title: "Refresh live nftables rule hit counters" }, svgIcon("refresh"), "Refresh Hits"), async () => {
+            await prRefreshRuleCounters();
+        });
+        renderMatrixSlot();
+        root.appendChild(matrixHost);
+        const card = el("section", { className: "card" }, el("div", { className: "toolbar" }, el("div", { className: "toolbar-grow" }, searchIn), chainFilter, famFilter, unusedBtn, refreshHitsBtn, el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenRuleModal(null, null) }, svgIcon("plus"), "Add Rule")), rulesTableHost);
         renderRulesTableSlot();
         root.appendChild(card);
     }
@@ -8453,12 +9985,12 @@ function renderPolicyView(root) {
         const dnatRefs = computeDnatReferences(cfg);
         const card = el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "DNAT / Port Forwarding Rules (with Hairpin NAT support)"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenDnatModal(null, null) }, svgIcon("plus"), "Add DNAT")), cfg.cluster_shared.nat.dnat.length === 0
             ? emptyState("No DNAT rules configured", "Publish internal DMZ/LAN services via DNAT with an explicit dnat_ref link in ACL.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID"), el("th", null, "Zone / External Address"), el("th", null, "Port"), el("th", null, "Translate To"), el("th", null, "Hairpin / Refs"), el("th", null, "Actions"))), el("tbody", null, ...cfg.cluster_shared.nat.dnat.map((d, idx) => {
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID"), el("th", null, "Zone / External Address"), el("th", null, "Port"), el("th", null, "Translate To"), el("th", null, "Hits"), el("th", null, "Hairpin / Refs"), el("th", null, "Actions"))), el("tbody", null, ...cfg.cluster_shared.nat.dnat.map((d, idx) => {
                 const origStr = "cidr" in d.original_destination ? d.original_destination.cidr : `iface:${d.original_destination.interface_ip}`;
                 const isEnabled = d.enabled !== false;
                 const usedBy = dnatRefs.get(d.id) ?? [];
                 const useCount = usedBy.length;
-                return el("tr", { className: isEnabled ? undefined : "row-disabled" }, el("td", { className: "mono" }, `#${idx + 1}`), el("td", { className: "mono" }, el("strong", null, d.id), !isEnabled ? badge("DISABLED", "neutral") : null), el("td", { className: "mono" }, `${d.ingress_zone} · ${origStr}`), el("td", { className: "mono" }, `${d.protocol.toUpperCase()} :${d.original_port}`), el("td", { className: "mono" }, `${d.translate_to}:${d.translate_port}`), el("td", null, el("div", { className: "row-actions" }, el("span", { className: "mono" }, d.hairpin.zones.join(", ") || "—"), badge(`in_use: ${useCount}`, useCount > 0 ? "primary" : "neutral"))), el("td", null, el("div", { className: "row-actions" }, el("button", {
+                return el("tr", { className: isEnabled ? undefined : "row-disabled" }, el("td", { className: "mono" }, `#${idx + 1}`), el("td", { className: "mono" }, el("strong", null, d.id), !isEnabled ? badge("DISABLED", "neutral") : null), el("td", { className: "mono" }, `${d.ingress_zone} · ${origStr}`), el("td", { className: "mono" }, `${d.protocol.toUpperCase()} :${d.original_port}`), el("td", { className: "mono" }, `${d.translate_to}:${d.translate_port}`), prBuildHitCell("nat", d.id), el("td", null, el("div", { className: "row-actions" }, el("span", { className: "mono" }, d.hairpin.zones.join(", ") || "—"), badge(`in_use: ${useCount}`, useCount > 0 ? "primary" : "neutral"))), el("td", null, el("div", { className: "row-actions" }, el("button", {
                     type: "button",
                     className: isEnabled ? "btn btn-xs btn-secondary mutating-btn" : "btn btn-xs btn-ghost mutating-btn",
                     title: isEnabled ? "Disable DNAT rule" : "Enable DNAT rule",
@@ -8559,15 +10091,15 @@ function renderPolicyView(root) {
                         });
                     },
                 }, svgIcon("trash")))));
-            })))));
+            })))), { searchPlaceholder: "Filter DNAT rules…" }));
         root.appendChild(card);
     }
     else if (activeTab === "snat") {
         const card = el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Outbound SNAT / Masquerade"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenSnatModal(null, null) }, svgIcon("plus"), "Add SNAT")), cfg.cluster_shared.nat.snat.length === 0
             ? emptyState("No SNAT rules configured", "Add an interface_ip or static_ip SNAT rule for internal networks accessing WAN.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID"), el("th", null, "Ingress Zones"), el("th", null, "Egress Zone / Interface"), el("th", null, "Mode"), el("th", null, "Static Source"), el("th", null, "Actions"))), el("tbody", null, ...cfg.cluster_shared.nat.snat.map((s, idx) => {
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "ID"), el("th", null, "Ingress Zones"), el("th", null, "Egress Zone / Interface"), el("th", null, "Mode"), el("th", null, "Static Source"), el("th", null, "Hits"), el("th", null, "Actions"))), el("tbody", null, ...cfg.cluster_shared.nat.snat.map((s, idx) => {
                 const isEnabled = s.enabled !== false;
-                return el("tr", { className: isEnabled ? undefined : "row-disabled" }, el("td", { className: "mono" }, `#${idx + 1}`), el("td", { className: "mono" }, el("strong", null, s.id), !isEnabled ? badge("DISABLED", "neutral") : null), el("td", { className: "mono" }, s.ingress_zones.join(", ") || "—"), el("td", { className: "mono" }, `${s.egress_zone}${s.egress_interface ? ` (${s.egress_interface})` : ""}`), el("td", null, badge(s.mode, "primary")), el("td", { className: "mono" }, s.static_source ?? "auto"), el("td", null, el("div", { className: "row-actions" }, el("button", {
+                return el("tr", { className: isEnabled ? undefined : "row-disabled" }, el("td", { className: "mono" }, `#${idx + 1}`), el("td", { className: "mono" }, el("strong", null, s.id), !isEnabled ? badge("DISABLED", "neutral") : null), el("td", { className: "mono" }, s.ingress_zones.join(", ") || "—"), el("td", { className: "mono" }, `${s.egress_zone}${s.egress_interface ? ` (${s.egress_interface})` : ""}`), el("td", null, badge(s.mode, "primary")), el("td", { className: "mono" }, s.static_source ?? "auto"), prBuildHitCell("nat", s.id), el("td", null, el("div", { className: "row-actions" }, el("button", {
                     type: "button",
                     className: isEnabled ? "btn btn-xs btn-secondary mutating-btn" : "btn btn-xs btn-ghost mutating-btn",
                     title: isEnabled ? "Disable SNAT rule" : "Enable SNAT rule",
@@ -8623,7 +10155,7 @@ function renderPolicyView(root) {
                         mutateConfig((c) => { c.cluster_shared.nat.snat.splice(idx, 1); });
                     }),
                 }, svgIcon("trash")))));
-            })))));
+            })))), { searchPlaceholder: "Filter SNAT rules…" }));
         root.appendChild(card);
     }
     else if (activeTab === "nat_1to1") {
@@ -8640,7 +10172,7 @@ function renderPolicyView(root) {
                 { value: "gateway_ip", label: "Gateway IP (Cross-VLAN SNAT)" },
             ], existing?.hairpin?.cross_vlan_snat ?? "preserve_client_ip");
             const enabledSw = toggleSwitch("1:1 NAT enabled", existing?.enabled ?? true);
-            openModal({
+            openDrawer({
                 title: existing ? `Edit 1:1 NAT "${existing.id}"` : "New 1:1 NAT (BINAT)",
                 wide: true,
                 renderBody: (box) => {
@@ -8681,7 +10213,7 @@ function renderPolicyView(root) {
             const idIn = textInput(existing?.id ?? `pool_wan_${cfg.cluster_shared.routed_nat_pools.length + 1}`);
             const ifIn = textInput(existing?.interface ?? "wan0");
             const cidrIn = textInput(existing?.cidr ?? "198.51.100.64/28");
-            openModal({
+            openDrawer({
                 title: existing ? `Edit Routed NAT Pool "${existing.id}"` : "Routed NAT Pool (routed_nat_pools)",
                 renderBody: (box) => {
                     box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Pool ID *", idIn), fieldWrap("WAN Interface *", ifIn), fieldWrap("CIDR Subnet *", cidrIn)));
@@ -8821,7 +10353,7 @@ function prOpenGatewayModal(existing, idx) {
     const upIn = numberInput(existing?.health_check.up_threshold ?? 5, 1, 30);
     const flDownSel = selectInput([{ value: "all", label: "All" }, { value: "udp", label: "UDP" }, { value: "none", label: "None" }], existing?.health_check.flush_states_on_down ?? "all");
     const flRecSel = selectInput([{ value: "none", label: "None" }, { value: "udp", label: "UDP" }, { value: "all", label: "All" }], existing?.health_check.flush_states_on_recover ?? "none");
-    openModal({
+    openDrawer({
         title: existing ? `WAN Gateway "${existing.id}"` : "New Multi-WAN Gateway",
         wide: true,
         renderBody: (box) => {
@@ -8876,12 +10408,46 @@ function prOpenGatewayGroupModal(existing, idx) {
     const fbSel = selectInput([{ value: "auto", label: "Auto" }, { value: "manual", label: "Manual" }], existing?.failback ?? "auto");
     const stickySel = selectInput([{ value: "src_dst", label: "Src + Dst IP" }, { value: "five_tuple", label: "5-Tuple" }], existing?.sticky ?? "src_dst");
     const downSel = selectInput([{ value: "blackhole", label: "Blackhole (prevent leak)" }, { value: "main_fallback", label: "Main table fallback" }], existing?.on_all_down ?? "blackhole");
-    const membersIn = textInput((existing?.members ?? gws.map((g, i) => ({ gateway: g.id, tier: i + 1, weight: 50 }))).map((m) => `${m.gateway}:${m.tier}:${m.weight}`).join(", "), "gw_isp1:1:100, gw_isp2:2:50");
     const crossSw = toggleSwitch("Allow cross-zone failover", existing?.allow_cross_zone_failover ?? false);
-    openModal({
+    const initialMembers = existing?.members?.length
+        ? existing.members
+        : gws.map((g, i) => ({ gateway: g.id, tier: i + 1, weight: 50 }));
+    const membersEditor = buildStructuredRowsEditor({
+        items: initialMembers,
+        addLabel: "Add Member Gateway",
+        emptyText: "No gateways assigned to this group yet.",
+        makeDefault: () => ({ gateway: gws[0]?.id ?? "", tier: 1, weight: 50 }),
+        renderRow: (item, _idx, notifyChange) => {
+            const gwOpts = gws.length > 0
+                ? gws.map((g) => ({ value: g.id, label: `${g.id} (${g.interface})` }))
+                : [{ value: item.gateway, label: item.gateway || "— create WAN gateway first —" }];
+            if (item.gateway && !gwOpts.some((o) => o.value === item.gateway)) {
+                gwOpts.unshift({ value: item.gateway, label: item.gateway });
+            }
+            const gwSel = selectInput(gwOpts, item.gateway);
+            gwSel.addEventListener("change", () => {
+                item.gateway = gwSel.value;
+                notifyChange();
+            });
+            const tierIn = numberInput(item.tier, 1, 16, "Tier");
+            tierIn.addEventListener("input", () => {
+                item.tier = Math.max(1, parseIntOr(tierIn.value, 1));
+                notifyChange();
+            });
+            const weightIn = numberInput(item.weight, 1, 1000, "Weight");
+            weightIn.addEventListener("input", () => {
+                item.weight = Math.max(1, parseIntOr(weightIn.value, 50));
+                notifyChange();
+            });
+            return el("div", { className: "form-grid" }, fieldWrap("Gateway *", gwSel), fieldWrap("Tier (1 = primary)", tierIn), fieldWrap("Weight", weightIn));
+        },
+    });
+    openDrawer({
         title: existing ? `Gateway Group "${existing.id}"` : "New Multi-WAN Gateway Group",
+        wide: true,
         renderBody: (box) => {
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Group ID *", idIn), fieldWrap("Balancing Mode", modeSel), fieldWrap("Failback Policy", fbSel), fieldWrap("Sticky Mode", stickySel), fieldWrap("When All Gateways Down", downSel), fieldWrap("Members (gw_id:tier:weight)", membersIn)));
+            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Group ID *", idIn), fieldWrap("Balancing Mode", modeSel), fieldWrap("Failback Policy", fbSel), fieldWrap("Sticky Mode", stickySel), fieldWrap("When All Gateways Down", downSel)));
+            box.appendChild(fieldWrap("Member Gateways (Structured Tier / Weight)", membersEditor.root));
             box.appendChild(crossSw.root);
         },
         onSubmit: () => {
@@ -8890,16 +10456,16 @@ function prOpenGatewayGroupModal(existing, idx) {
                 showModalError("Enter a Gateway Group ID.");
                 return false;
             }
-            const members = parseCsvList(membersIn.value).map((s) => {
-                const [gateway, t, w] = s.split(":");
-                return {
-                    gateway: (gateway ?? "").trim(),
-                    tier: parseIntOr(t ?? "1", 1),
-                    weight: parseIntOr(w ?? "50", 50),
-                };
-            }).filter((m) => m.gateway.length > 0);
+            const members = membersEditor
+                .getItems()
+                .map((m) => ({
+                gateway: m.gateway.trim(),
+                tier: Math.max(1, m.tier),
+                weight: Math.max(1, m.weight),
+            }))
+                .filter((m) => m.gateway.length > 0);
             if (members.length === 0) {
-                showModalError("Add at least one member in the format gw_id:tier:weight.");
+                showModalError("Add at least one member gateway.");
                 return false;
             }
             const next = {
@@ -8947,12 +10513,16 @@ function prOpenPbrModal(existing, idx) {
     const qosIn = numberInput(existing?.qos_class_id, 1, 255, "QoS class (opt.)");
     const bypassSw = toggleSwitch("Exclude local subnets (bypass_local_routes)", existing?.bypass_local_routes ?? true);
     const enabledSw = toggleSwitch("PBR rule enabled", existing?.enabled ?? true);
-    openModal({
+    const pbrBasic = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, fieldWrap("PBR Rule ID *", idIn), fieldWrap("IP Family", famSel), fieldWrap("Ingress Zone *", zoneSel), fieldWrap("Target Gateway Group *", grpSel), fieldWrap("Source CIDR", srcIn), fieldWrap("Destination CIDR", dstIn)), enabledSw.root);
+    const pbrAdvanced = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, fieldWrap("Protocol", protoSel), fieldWrap("Destination Ports", portsIn), fieldWrap("QoS Class ID (1..255)", qosIn)), bypassSw.root);
+    openDrawer({
         title: existing ? `PBR Rule "${existing.id}"` : "New Policy-Based Routing Rule",
         wide: true,
-        renderBody: (box) => {
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("PBR Rule ID *", idIn), fieldWrap("IP Family", famSel), fieldWrap("Ingress Zone *", zoneSel), fieldWrap("Target Gateway Group *", grpSel), fieldWrap("Source CIDR", srcIn), fieldWrap("Destination CIDR", dstIn), fieldWrap("Protocol", protoSel), fieldWrap("Destination Ports", portsIn), fieldWrap("QoS Class ID (1..255)", qosIn)));
-            box.appendChild(el("div", { className: "form-grid-2" }, enabledSw.root, bypassSw.root));
+        sections: {
+            basic: pbrBasic,
+            advanced: pbrAdvanced,
+            basicLabel: "Basic (Zone, CIDR & Gateway Group)",
+            advancedLabel: "Advanced (L4 Match, QoS & Bypass)",
         },
         onSubmit: () => {
             if (!idIn.value.trim()) {
@@ -9025,12 +10595,16 @@ function prOpenBgpNeighborModal(existing, idx) {
     const enabledSw = toggleSwitch("BGP neighbor enabled", existing?.enabled ?? true);
     const fsTxSw = toggleSwitch("FlowSpec TX (announce DDoS mitigation rules)", existing?.flowspec_tx ?? false);
     const fsRxSw = toggleSwitch("FlowSpec RX (accept under Policy Guard, P2)", existing?.flowspec_rx ?? false);
-    openModal({
+    const bgpBasic = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, fieldWrap("Neighbor ID *", idIn), fieldWrap("Peer IP *", peerIn), fieldWrap("Remote AS *", asnIn), fieldWrap("Interface *", ifSel), fieldWrap("RFC 9234 BGP Role", roleSel), fieldWrap("Import Policy (Prefix List)", impIn), fieldWrap("Export Policy (Prefix List)", expIn), fieldWrap("Description", descIn)), enabledSw.root);
+    const bgpAdvanced = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, fieldWrap("GTSM TTL Hops", gtsmIn), fieldWrap("TCP-AO/MD5 Authentication", authModeSel), fieldWrap("Key Reference (key_ref)", authKeyIn), fieldWrap("BFD Profile", bfdIn), fieldWrap("Max-Prefix Limit", maxPrefIn), fieldWrap("Max-Prefix Warning (%)", maxPrefWarnIn), fieldWrap("On Max-Prefix Exceeded", maxPrefActSel), fieldWrap("RTBH Community (opt.)", rtbhCommIn)), el("div", { className: "form-grid-2" }, fsTxSw.root, fsRxSw.root));
+    openDrawer({
         title: existing ? `BGP Neighbor "${existing.id}"` : "New BGP Neighbor (BIRD 2)",
         wide: true,
-        renderBody: (box) => {
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Neighbor ID *", idIn), fieldWrap("Peer IP *", peerIn), fieldWrap("Remote AS *", asnIn), fieldWrap("Interface *", ifSel), fieldWrap("RFC 9234 BGP Role", roleSel), fieldWrap("GTSM TTL Hops", gtsmIn), fieldWrap("TCP-AO/MD5 Authentication", authModeSel), fieldWrap("Key Reference (key_ref)", authKeyIn), fieldWrap("BFD Profile", bfdIn), fieldWrap("Max-Prefix Limit", maxPrefIn), fieldWrap("Max-Prefix Warning (%)", maxPrefWarnIn), fieldWrap("On Max-Prefix Exceeded", maxPrefActSel), fieldWrap("Import Policy (Prefix List)", impIn), fieldWrap("Export Policy (Prefix List)", expIn), fieldWrap("RTBH Community (opt.)", rtbhCommIn), fieldWrap("Description", descIn)));
-            box.appendChild(el("div", { className: "form-grid-2" }, enabledSw.root, fsTxSw.root, fsRxSw.root));
+        sections: {
+            basic: bgpBasic,
+            advanced: bgpAdvanced,
+            basicLabel: "Basic (Peer, AS & RFC 8212 Policies)",
+            advancedLabel: "Advanced (TCP-AO, BFD, Max-Prefix & FlowSpec)",
         },
         onSubmit: () => {
             if (!idIn.value.trim() || !peerIn.value.trim()) {
@@ -9088,12 +10662,41 @@ function prOpenQosModal(existing, idx) {
     const ingIn = numberInput(existing?.ingress_kbps, 64, 100000000, "opt. (IFB / BPF policer)");
     const ovhIn = numberInput(existing?.overhead_bytes ?? 18, 0, 128);
     const vrfZoneIn = numberInput(existing?.vrf_ct_zone ?? 0, 0, 4095);
-    const slaIn = textInput((existing?.sla_classes ?? []).map((cl) => `${cl.class_id}:${cl.name}:${cl.cir_kbps}:${cl.pir_kbps}`).join(", "), "1:voip:50000:100000, 2:corp:200000:400000 (for HTB)");
-    openModal({
+    const slaEditor = buildStructuredRowsEditor({
+        items: existing?.sla_classes ?? [],
+        addLabel: "Add HTB SLA Class",
+        emptyText: "No HTB SLA classes (optional for Fair-AQM / EDT).",
+        makeDefault: () => ({ class_id: 1, name: "voip", cir_kbps: 50000, pir_kbps: 100000 }),
+        renderRow: (item, _idx, notifyChange) => {
+            const cidIn = numberInput(item.class_id, 1, 255, "ID");
+            cidIn.addEventListener("input", () => {
+                item.class_id = Math.max(1, Math.min(255, parseIntOr(cidIn.value, 1)));
+                notifyChange();
+            });
+            const nameIn = textInput(item.name, "voip / corp");
+            nameIn.addEventListener("input", () => {
+                item.name = nameIn.value.trim();
+                notifyChange();
+            });
+            const cirIn = numberInput(item.cir_kbps, 64, 100000000, "CIR kbps");
+            cirIn.addEventListener("input", () => {
+                item.cir_kbps = Math.max(64, parseIntOr(cirIn.value, 10000));
+                notifyChange();
+            });
+            const pirIn = numberInput(item.pir_kbps, 64, 100000000, "PIR kbps");
+            pirIn.addEventListener("input", () => {
+                item.pir_kbps = Math.max(64, parseIntOr(pirIn.value, 50000));
+                notifyChange();
+            });
+            return el("div", { className: "form-grid" }, fieldWrap("Class ID", cidIn), fieldWrap("Class Name", nameIn), fieldWrap("CIR (kbps)", cirIn), fieldWrap("PIR (kbps)", pirIn));
+        },
+    });
+    openDrawer({
         title: existing ? `QoS on ${existing.interface}` : "New Interface QoS Profile",
         wide: true,
         renderBody: (box) => {
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Interface *", ifSel), fieldWrap("QoS Profile *", profSel), fieldWrap("Egress Bandwidth (kbps) *", egIn), fieldWrap("Ingress Bandwidth (kbps, opt.)", ingIn), fieldWrap("Overhead (bytes, 18/44)", ovhIn), fieldWrap("VRF Conntrack Zone (0 = main)", vrfZoneIn), fieldWrap("HTB SLA Classes (id:name:cir:pir)", slaIn)));
+            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Interface *", ifSel), fieldWrap("QoS Profile *", profSel), fieldWrap("Egress Bandwidth (kbps) *", egIn), fieldWrap("Ingress Bandwidth (kbps, opt.)", ingIn), fieldWrap("Overhead (bytes, 18/44)", ovhIn), fieldWrap("VRF Conntrack Zone (0 = main)", vrfZoneIn)));
+            box.appendChild(fieldWrap("HTB SLA Classes (Structured)", slaEditor.root));
         },
         onSubmit: () => {
             if (!ifSel.value) {
@@ -9105,16 +10708,14 @@ function prOpenQosModal(existing, idx) {
                 showModalError("Egress bandwidth must be at least 64 kbps.");
                 return false;
             }
-            const sla_classes = parseCsvList(slaIn.value)
-                .map((s) => {
-                const [cid, name, cir, pir] = s.split(":");
-                return {
-                    class_id: parseIntOr(cid ?? "1", 1),
-                    name: (name ?? "class").trim(),
-                    cir_kbps: parseIntOr(cir ?? "10000", 10000),
-                    pir_kbps: parseIntOr(pir ?? "50000", 50000),
-                };
-            })
+            const sla_classes = slaEditor
+                .getItems()
+                .map((x) => ({
+                class_id: Math.max(1, x.class_id),
+                name: x.name.trim(),
+                cir_kbps: Math.max(64, x.cir_kbps),
+                pir_kbps: Math.max(x.cir_kbps, x.pir_kbps),
+            }))
                 .filter((x) => x.name.length > 0);
             const next = {
                 interface: ifSel.value,
@@ -9182,7 +10783,7 @@ function prOpenOspfAreaModal(existing, idx) {
         });
     };
     renderRows();
-    openModal({
+    openDrawer({
         title: existing ? `Edit OSPF Area ${existing.id}` : "Add OSPF Area",
         wide: true,
         renderBody: (box) => {
@@ -9228,7 +10829,7 @@ function prOpenBfdProfileModal(existing, idx) {
     const rxIn = numberInput(existing?.min_rx_ms ?? 100, 50, 5000);
     const multIn = numberInput(existing?.detect_multiplier ?? 3, 2, 20);
     const gtsmSw = toggleSwitch("Enforce GTSM TTL=255 (RFC 5881 single-hop security)", existing?.gtsm_ttl_255 ?? true);
-    openModal({
+    openDrawer({
         title: existing ? `Edit BFD Profile "${existing.name}"` : "New BFD Profile",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-grid-2" }, fieldWrap("Profile Name *", nIn), fieldWrap("Min TX (ms)", txIn), fieldWrap("Min RX (ms)", rxIn), fieldWrap("Detect Multiplier", multIn)));
@@ -9271,7 +10872,7 @@ function prOpenRpkiValidatorModal(existing, idx) {
     const addrIn = textInput(existing?.address ?? "10.250.0.20");
     const portIn = numberInput(existing?.port ?? 8282, 1, 65535);
     const vrfIn = textInput(existing?.vrf ?? "vrf-mgmt", "vrf-mgmt (mandatory when RPKI enabled)");
-    openModal({
+    openDrawer({
         title: existing ? `Edit RPKI-RTR Validator (${existing.address})` : "Add RPKI-RTR Validator",
         renderBody: (box) => {
             box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Validator IP *", addrIn), fieldWrap("Port *", portIn), fieldWrap("VRF *", vrfIn, "PolicyIr requires vrf-mgmt when RPKI is enabled.")));
@@ -9332,7 +10933,7 @@ function prOpenPrefixListModal(existing, idx) {
         });
     };
     renderEntries();
-    openModal({
+    openDrawer({
         title: existing ? `Edit Prefix List "${existing.name}"` : "New Prefix List (BGP Import/Export)",
         wide: true,
         renderBody: (box) => {
@@ -9405,7 +11006,7 @@ function prOpenFlowSpecModal(existing, idx) {
     const isRate = existing && existing.action !== "drop";
     const actSel = selectInput([{ value: "drop", label: "DROP" }, { value: "rate", label: "Rate Limit (bps)" }], isRate ? "rate" : "drop");
     const bpsIn = numberInput(isRate && typeof existing.action === "object" ? existing.action.rate_limit_bps : 10000000, 1000, 10000000000);
-    openModal({
+    openDrawer({
         title: existing ? `Edit BGP FlowSpec RX Rule "${existing.id}"` : "Add BGP FlowSpec RX Rule",
         wide: true,
         renderBody: (box) => {
@@ -9488,7 +11089,7 @@ function renderRoutingView(root) {
         const ggRefs = computeGatewayGroupReferences(cfg);
         root.appendChild(el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Configured WAN Gateways"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenGatewayModal(null, null) }, svgIcon("plus"), "Add WAN Gateway")), cfg.cluster_shared.routing.gateways.length === 0
             ? emptyState("No Multi-WAN gateways configured", "Add 2 or more WAN links for failover and load balancing.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Interface / Nexthop"), el("th", null, "Table / Mark"), el("th", null, "Health-Check"), el("th", null, "References"), el("th", null, "Actions"))), el("tbody", null, ...cfg.cluster_shared.routing.gateways.map((g, i) => {
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Interface / Nexthop"), el("th", null, "Table / Mark"), el("th", null, "Health-Check"), el("th", null, "References"), el("th", null, "Actions"))), el("tbody", null, ...cfg.cluster_shared.routing.gateways.map((g, i) => {
                 const refs = gwRefs.get(g.id) ?? [];
                 return el("tr", null, el("td", { className: "mono" }, el("strong", null, g.id)), el("td", { className: "mono" }, `${g.interface} → ${g.nexthop ?? "dynamic"}`), el("td", { className: "mono" }, `tbl ${g.table_id} / mark ${g.mark_id}`), el("td", { className: "mono" }, `${g.health_check.method} [${g.health_check.targets.join(", ")}] ${g.health_check.interval_ms}ms`), el("td", { title: refs.length > 0 ? refs.join(", ") : "Not referenced" }, refs.length > 0 ? badge(`In use (${refs.length})`, "primary") : badge("Unused", "neutral")), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit gateway", onClick: () => prOpenGatewayModal(g, i) }, svgIcon("edit")), el("button", {
                     type: "button",
@@ -9505,10 +11106,10 @@ function renderRoutingView(root) {
                         });
                     },
                 }, svgIcon("trash")))));
-            }))))));
+            })))), { searchPlaceholder: "Filter WAN gateways…" })));
         root.appendChild(el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Load-Balancing / Failover Groups"), el("button", { type: "button", className: "btn btn-sm btn-secondary mutating-btn", onClick: () => prOpenGatewayGroupModal(null, null) }, svgIcon("plus"), "Add Group")), cfg.cluster_shared.routing.gateway_groups.length === 0
             ? el("p", { className: "muted" }, "No gateway groups created.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Group ID"), el("th", null, "Mode"), el("th", null, "Members"), el("th", null, "All Down"), el("th", null, "References"), el("th", null, "Actions"))), el("tbody", null, ...cfg.cluster_shared.routing.gateway_groups.map((gg, i) => {
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "Group ID"), el("th", null, "Mode"), el("th", null, "Members"), el("th", null, "All Down"), el("th", null, "References"), el("th", null, "Actions"))), el("tbody", null, ...cfg.cluster_shared.routing.gateway_groups.map((gg, i) => {
                 const refs = ggRefs.get(gg.id) ?? [];
                 return el("tr", null, el("td", { className: "mono" }, el("strong", null, gg.id)), el("td", null, badge(gg.mode, "primary")), el("td", { className: "mono" }, gg.members.map((m) => `${m.gateway}(T${m.tier}/W${m.weight})`).join(", ")), el("td", null, badge(gg.on_all_down, gg.on_all_down === "blackhole" ? "danger" : "warn")), el("td", { title: refs.length > 0 ? refs.join(", ") : "Not referenced" }, refs.length > 0 ? badge(`In use (${refs.length})`, "primary") : badge("Unused", "neutral")), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit group", onClick: () => prOpenGatewayGroupModal(gg, i) }, svgIcon("edit")), el("button", {
                     type: "button",
@@ -9525,13 +11126,19 @@ function renderRoutingView(root) {
                         });
                     },
                 }, svgIcon("trash")))));
-            }))))));
+            })))), { searchPlaceholder: "Filter gateway groups…" })));
     }
     else if (activeTab === "pbr") {
+        setWorkspaceLiveUpdater((topics) => {
+            if (topics.has("rule_counters"))
+                renderRoutingView(root);
+        });
         const pbrRules = cfg.cluster_shared.routing.pbr_rules;
-        root.appendChild(el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Policy-Based Routing (PBR) Rules"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenPbrModal(null, null) }, svgIcon("plus"), "Add PBR")), pbrRules.length === 0
+        const pbrRefreshHitsBtn = el("button", { type: "button", className: "btn btn-sm btn-secondary" }, svgIcon("refresh"), "Refresh Hits");
+        bindAsyncButton(pbrRefreshHitsBtn, prRefreshRuleCounters);
+        root.appendChild(el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Policy-Based Routing (PBR) Rules"), el("div", { className: "row-actions" }, pbrRefreshHitsBtn, el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => prOpenPbrModal(null, null) }, svgIcon("plus"), "Add PBR"))), pbrRules.length === 0
             ? emptyState("No PBR rules configured", "Steer selected subnets, zones, or ports to a specific Multi-WAN gateway group.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "Status"), el("th", null, "ID"), el("th", null, "Zone"), el("th", null, "Src → Dst"), el("th", null, "Gateway Group"), el("th", null, "QoS"), el("th", null, "Actions"))), el("tbody", null, ...pbrRules.map((p, i) => {
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "#"), el("th", null, "Status"), el("th", null, "ID"), el("th", null, "Zone"), el("th", null, "Src → Dst"), el("th", null, "Gateway Group"), el("th", null, "QoS"), el("th", null, "Hits"), el("th", null, "Actions"))), el("tbody", null, ...pbrRules.map((p, i) => {
                 const isOn = p.enabled !== false;
                 return el("tr", { className: isOn ? undefined : "row-disabled" }, el("td", { className: "mono" }, `#${i + 1}`), el("td", null, el("button", {
                     type: "button",
@@ -9542,7 +11149,7 @@ function renderRoutingView(root) {
                         if (target)
                             target.enabled = !isOn;
                     }),
-                }, isOn ? "On" : "Off")), el("td", { className: "mono" }, el("strong", null, p.id)), el("td", null, badge(p.ingress_zone, "success")), el("td", { className: "mono" }, `${p.source_cidr ?? "any"} → ${p.destination_cidr ?? "any"}${p.protocol ? ` (${p.protocol}${p.destination_ports.length > 0 ? `:${formatPortRanges(p.destination_ports)}` : ""})` : ""}`), el("td", null, badge(p.target_group, "primary")), el("td", { className: "mono" }, p.qos_class_id !== null ? String(p.qos_class_id) : "—"), el("td", null, el("div", { className: "row-actions" }, el("button", {
+                }, isOn ? "On" : "Off")), el("td", { className: "mono" }, el("strong", null, p.id)), el("td", null, badge(p.ingress_zone, "success")), el("td", { className: "mono" }, `${p.source_cidr ?? "any"} → ${p.destination_cidr ?? "any"}${p.protocol ? ` (${p.protocol}${p.destination_ports.length > 0 ? `:${formatPortRanges(p.destination_ports)}` : ""})` : ""}`), el("td", null, badge(p.target_group, "primary")), el("td", { className: "mono" }, p.qos_class_id !== null ? String(p.qos_class_id) : "—"), prBuildHitCell("pbr", p.id), el("td", null, el("div", { className: "row-actions" }, el("button", {
                     type: "button",
                     className: "icon-btn mutating-btn",
                     title: "Move up",
@@ -9582,7 +11189,7 @@ function renderRoutingView(root) {
                         showToast(`PBR rule "${p.id}" deleted`, "", "info");
                     }),
                 }, svgIcon("trash")))));
-            }))))));
+            })))), { searchPlaceholder: "Filter PBR rules…" })));
     }
     else if (activeTab === "bird2") {
         const dr = cfg.cluster_shared.dynamic_routing;
@@ -9915,7 +11522,7 @@ function renderRoutingView(root) {
             };
             kindSel.addEventListener("change", syncKindVis);
             syncKindVis();
-            openModal({
+            openDrawer({
                 title: existing ? `Edit Mirror Destination "${existing.id}"` : "New Mirror Destination",
                 wide: true,
                 renderBody: (box) => {
@@ -10023,7 +11630,7 @@ function renderRoutingView(root) {
             const rateIn = numberInput(existing?.rate_limit_mbps ?? 500, 10, 10000);
             const sampIn = numberInput(existing?.sampling_ratio ?? 1, 1, 10000);
             const ttlIn = numberInput(existing?.ttl_secs, 1, 86400, "unlimited (empty)");
-            openModal({
+            openDrawer({
                 title: existing ? `Edit Mirroring Session "${existing.id}"` : "New Port Mirroring Session (TC clsact pref 200)",
                 wide: true,
                 renderBody: (box) => {
@@ -10544,6 +12151,38 @@ const SV_TI_FEED_KINDS = [
     { value: "abp", label: "AdBlock Plus (ABP)" },
     { value: "hosts", label: "Hosts file" },
 ];
+function svBuildObjectPicker(allIds, initial, emptyText) {
+    const selected = new Set(initial ?? []);
+    const orderedIds = [...allIds];
+    for (const id of selected) {
+        if (!orderedIds.includes(id))
+            orderedIds.push(id);
+    }
+    if (orderedIds.length === 0) {
+        return {
+            root: el("div", { className: "muted" }, emptyText),
+            getSelected: () => [],
+        };
+    }
+    const list = el("div", { className: "nic-picker-list" });
+    for (const id of orderedIds) {
+        const cb = el("input", {
+            type: "checkbox",
+            checked: selected.has(id),
+            onChange: () => {
+                if (cb.checked)
+                    selected.add(id);
+                else
+                    selected.delete(id);
+            },
+        });
+        list.appendChild(el("label", { className: "nic-chip" }, cb, el("strong", { className: "mono" }, `@${id}`)));
+    }
+    return {
+        root: list,
+        getSelected: () => orderedIds.filter((id) => selected.has(id)),
+    };
+}
 function svOpenIpsProfileModal(existing, idx) {
     const idIn = textInput(existing?.id ?? "l7_strict", "l7_strict or deep_east_west");
     const engSel = selectInput([
@@ -10557,11 +12196,24 @@ function svOpenIpsProfileModal(existing, idx) {
     const protoPortSw = toggleSwitch("Enforce protocol-to-port match (ALPN/SNI)", existing?.enforce_protocol_on_port ?? true);
     const echSw = toggleSwitch("Block TLS ECH (Encrypted Client Hello)", existing?.block_tls_ech ?? false);
     const noFpSw = toggleSwitch("Disable bypass/fastpath (IPS_NO_FASTPATH=0x2000)", existing?.force_no_fastpath ?? false);
-    openModal({
+    const objs = appState.workingConfig.cluster_shared.objects;
+    const domainIds = objs.domains.map((d) => d.id);
+    const urlIds = objs.urls.map((u) => u.id);
+    const blkDomPicker = svBuildObjectPicker(domainIds, existing?.blocked_domain_objects, "No Domain objects defined under Objects -> Domains & URLs.");
+    const alwDomPicker = svBuildObjectPicker(domainIds, existing?.allowed_domain_objects, "No Domain objects defined under Objects -> Domains & URLs.");
+    const blkUrlPicker = svBuildObjectPicker(urlIds, existing?.blocked_url_objects, "No URL objects defined under Objects -> Domains & URLs.");
+    const alwUrlPicker = svBuildObjectPicker(urlIds, existing?.allowed_url_objects, "No URL objects defined under Objects -> Domains & URLs.");
+    const basicPane = el("div", { className: "form-stack" }, el("div", { className: "form-grid" }, fieldWrap("Profile ID *", idIn), fieldWrap("Inspection Engine", engSel), fieldWrap("Fail Mode (fail_mode)", failSel)), protoPortSw.root, echSw.root, noFpSw.root);
+    const advPane = el("div", { className: "form-stack" }, el("p", { className: "cell-sub" }, "Bind declarative Domain & URL objects for inline L7 Guard SNI / HTTP enforcement (allowlist overrides blocklist)."), fieldWrap("Blocked Domain Objects", blkDomPicker.root), fieldWrap("Allowed Domain Objects (Overrides Blocklist)", alwDomPicker.root), fieldWrap("Blocked URL Objects", blkUrlPicker.root), fieldWrap("Allowed URL Objects (Overrides Blocklist)", alwUrlPicker.root));
+    openDrawer({
         title: existing ? `IPS Profile "${existing.id}"` : "New IPS Profile",
-        renderBody: (box) => {
-            box.appendChild(el("div", { className: "form-grid" }, fieldWrap("Profile ID *", idIn), fieldWrap("Inspection Engine", engSel), fieldWrap("Fail Mode (fail_mode)", failSel)));
-            box.appendChild(el("div", { className: "form-stack" }, protoPortSw.root, echSw.root, noFpSw.root));
+        subtitle: "Inline L7 Guard / Suricata deep packet inspection and Domain/URL object enforcement",
+        wide: true,
+        sections: {
+            basic: basicPane,
+            advanced: advPane,
+            basicLabel: "Basic",
+            advancedLabel: "L7 Domain & URL Objects",
         },
         onSubmit: () => {
             const id = idIn.value.trim();
@@ -10581,6 +12233,10 @@ function svOpenIpsProfileModal(existing, idx) {
                 enforce_protocol_on_port: protoPortSw.input.checked,
                 block_tls_ech: echSw.input.checked,
                 force_no_fastpath: noFpSw.input.checked,
+                blocked_domain_objects: blkDomPicker.getSelected(),
+                allowed_domain_objects: alwDomPicker.getSelected(),
+                blocked_url_objects: blkUrlPicker.getSelected(),
+                allowed_url_objects: alwUrlPicker.getSelected(),
             };
             mutateConfig((c) => {
                 if (existing && idx !== null && existing.id !== id) {
@@ -10602,7 +12258,7 @@ function svOpenTiFeedModal(existing, idx) {
     const pollIn = numberInput(existing?.poll_interval_sec ?? 900, 60, 86400);
     const deltaIn = numberInput(existing?.max_delta_percent ?? 35, 1, 100);
     const coldSw = toggleSwitch("Allow initial load without LKG (cold_start_bypass_delta)", existing?.cold_start_bypass_delta ?? true);
-    openModal({
+    openDrawer({
         title: existing ? `Threat Intel Feed "${existing.id}"` : "New Threat Intelligence Feed",
         subtitle: "Fetched strictly over HTTPS with per-hop Anti-SSRF protection and Never-Block Allowlist enforcement",
         wide: true,
@@ -10640,10 +12296,23 @@ function svOpenDnsProfileModal(existing, idx) {
     const blkAnsIn = textInput((existing?.blocked_answer_cidrs ?? []).join(", "), "optional: RPZ-IP CIDR");
     const echSw = toggleSwitch("Strip ECH from HTTPS/SVCB records (AD=0)", existing?.strip_ech_svcb ?? false);
     const snoopSw = toggleSwitch("Enable synchronous @dns_snoop_ip (CDN ACL)", existing?.enable_dns_snoop_ip ?? true);
-    openModal({
+    const objs = appState.workingConfig.cluster_shared.objects;
+    const domainIds = objs.domains.map((d) => d.id);
+    const urlIds = objs.urls.map((u) => u.id);
+    const blkDomPicker = svBuildObjectPicker(domainIds, existing?.blocked_domain_objects, "No Domain objects defined under Objects -> Domains & URLs.");
+    const alwDomPicker = svBuildObjectPicker(domainIds, existing?.allowed_domain_objects, "No Domain objects defined under Objects -> Domains & URLs.");
+    const blkUrlPicker = svBuildObjectPicker(urlIds, existing?.blocked_url_objects, "No URL objects defined under Objects -> Domains & URLs.");
+    const basicPane = el("div", { className: "form-stack" }, fieldWrap("Profile ID *", idIn), fieldWrap("Client Source Subnets (empty = all)", srcIn), fieldWrap("Blocked Categories (NXDOMAIN + EDE 15)", catIn), fieldWrap("Blocked Answer IPs (blocked_answer_cidrs)", blkAnsIn), echSw.root, snoopSw.root);
+    const advPane = el("div", { className: "form-stack" }, el("p", { className: "cell-sub" }, "Custom Domain & URL objects are evaluated pre-resolution before Threat Intel feeds (Allowed overrides Blocked & TI)."), fieldWrap("Blocked Domain Objects (NXDOMAIN + EDE 15)", blkDomPicker.root), fieldWrap("Allowed Domain Objects (Bypass Blocklist & TI)", alwDomPicker.root), fieldWrap("Blocked URL Objects (Host Extraction -> NXDOMAIN)", blkUrlPicker.root));
+    openDrawer({
         title: existing ? `DNS Profile "${existing.id}"` : "New Protective DNS Profile",
-        renderBody: (box) => {
-            box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Profile ID *", idIn), fieldWrap("Client Source Subnets (empty = all)", srcIn), fieldWrap("Blocked Categories (NXDOMAIN + EDE 15)", catIn), fieldWrap("Blocked Answer IPs (blocked_answer_cidrs)", blkAnsIn), echSw.root, snoopSw.root));
+        subtitle: "Per-subnet DNS policy, ECH stripping, synchronous @dns_snoop_ip, and Domain/URL object bindings",
+        wide: true,
+        sections: {
+            basic: basicPane,
+            advanced: advPane,
+            basicLabel: "Basic",
+            advancedLabel: "Domain & URL Objects",
         },
         onSubmit: () => {
             if (!idIn.value.trim()) {
@@ -10657,6 +12326,9 @@ function svOpenDnsProfileModal(existing, idx) {
                 blocked_answer_cidrs: parseCsvList(blkAnsIn.value),
                 strip_ech_svcb: echSw.input.checked,
                 enable_dns_snoop_ip: snoopSw.input.checked,
+                blocked_domain_objects: blkDomPicker.getSelected(),
+                allowed_domain_objects: alwDomPicker.getSelected(),
+                blocked_url_objects: blkUrlPicker.getSelected(),
             };
             mutateConfig((c) => {
                 if (idx !== null)
@@ -10673,7 +12345,7 @@ function svOpenDsAnchorModal(existing, idx) {
     const algIn = numberInput(existing?.algorithm ?? 8, 1, 255);
     const dtIn = numberInput(existing?.digest_type ?? 2, 1, 4);
     const digIn = textInput(existing?.digest_hex ?? "", "HEX DS digest");
-    openModal({
+    openDrawer({
         title: existing ? `Edit DNSSEC DS Trust Anchor (${existing.zone} / ${existing.key_tag})` : "Add DNSSEC DS Trust Anchor",
         wide: true,
         renderBody: (box) => {
@@ -10774,9 +12446,20 @@ function renderSecurityView(root) {
         const ipsRefs = computeIpsProfileReferences(cfg);
         root.appendChild(el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "IPS Inspection Profiles"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => svOpenIpsProfileModal(null, null) }, svgIcon("plus"), "Add Profile")), ips.profiles.length === 0
             ? emptyState("No IPS profiles created", "Create an l7_guard or suricata_deep profile and bind it to firewall rules.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Engine"), el("th", null, "Fail-Mode"), el("th", null, "Options"), el("th", null, "References"), el("th", null, "Actions"))), el("tbody", null, ...ips.profiles.map((p, i) => {
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Engine"), el("th", null, "Fail-Mode"), el("th", null, "Options / L7 Objects"), el("th", null, "References"), el("th", null, "Actions"))), el("tbody", null, ...ips.profiles.map((p, i) => {
                 const refs = ipsRefs.get(p.id) ?? [];
-                return el("tr", null, el("td", { className: "mono" }, el("strong", null, p.id)), el("td", null, badge(p.engine, p.engine === "l7_guard" ? "primary" : "purple")), el("td", null, badge(p.fail_mode, p.fail_mode === "closed" ? "danger" : "warn")), el("td", null, [p.enforce_protocol_on_port ? "Proto-Port" : "", p.block_tls_ech ? "Block-ECH" : "", p.force_no_fastpath ? "No-Fastpath" : ""].filter(Boolean).join(", ") || "—"), el("td", { title: refs.length > 0 ? refs.join(", ") : "Not referenced" }, refs.length > 0 ? badge(`In use (${refs.length})`, "primary") : badge("Unused", "neutral")), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit IPS profile", onClick: () => svOpenIpsProfileModal(p, i) }, svgIcon("edit")), el("button", {
+                const optsList = [
+                    p.enforce_protocol_on_port ? "Proto-Port" : "",
+                    p.block_tls_ech ? "Block-ECH" : "",
+                    p.force_no_fastpath ? "No-Fastpath" : "",
+                ].filter(Boolean);
+                const domCnt = (p.blocked_domain_objects?.length ?? 0) + (p.allowed_domain_objects?.length ?? 0);
+                const urlCnt = (p.blocked_url_objects?.length ?? 0) + (p.allowed_url_objects?.length ?? 0);
+                if (domCnt > 0)
+                    optsList.push(`Domains: -${p.blocked_domain_objects?.length ?? 0}/+${p.allowed_domain_objects?.length ?? 0}`);
+                if (urlCnt > 0)
+                    optsList.push(`URLs: -${p.blocked_url_objects?.length ?? 0}/+${p.allowed_url_objects?.length ?? 0}`);
+                return el("tr", null, el("td", { className: "mono" }, el("strong", null, p.id)), el("td", null, badge(p.engine, p.engine === "l7_guard" ? "primary" : "purple")), el("td", null, badge(p.fail_mode, p.fail_mode === "closed" ? "danger" : "warn")), el("td", { className: "cell-sub" }, optsList.join(" · ") || "—"), el("td", { title: refs.length > 0 ? refs.join(", ") : "Not referenced" }, refs.length > 0 ? badge(`In use (${refs.length})`, "primary") : badge("Unused", "neutral")), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit IPS profile", onClick: () => svOpenIpsProfileModal(p, i) }, svgIcon("edit")), el("button", {
                     type: "button",
                     className: "icon-btn icon-btn-danger mutating-btn",
                     title: refs.length > 0 ? `In use by: ${refs.join(", ")}` : "Delete IPS profile",
@@ -10791,7 +12474,7 @@ function renderSecurityView(root) {
                         });
                     },
                 }, svgIcon("trash")))));
-            }))))));
+            })))), { searchPlaceholder: "Filter IPS profiles…" })));
     }
     else if (activeTab === "ti_geoip") {
         const ti = cfg.cluster_shared.ti_and_dns;
@@ -10833,7 +12516,7 @@ function renderSecurityView(root) {
         }, "Save TI / GeoIP"))));
         root.appendChild(el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Threat Intelligence Feeds (EDL / Shadow AI / JA4 / RPZ / CrowdSec)"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => svOpenTiFeedModal(null, null) }, svgIcon("plus"), "Add Feed")), ti.feeds.length === 0
             ? emptyState("No Threat Intelligence feeds connected", "Add HTTPS feeds for IP/CIDR blocklists, Shadow AI domains, JA4 SSLBL, or CrowdSec.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Type"), el("th", null, "URL"), el("th", null, "Interval / Delta"), el("th", null, "Actions"))), el("tbody", null, ...ti.feeds.map((f, i) => el("tr", null, el("td", { className: "mono" }, el("strong", null, f.id)), el("td", null, badge(f.kind, f.kind === "edl_allow" ? "success" : f.kind === "shadow_ai" ? "purple" : "warn")), el("td", { className: "mono" }, f.url), el("td", { className: "mono" }, `${f.poll_interval_sec}s · <=${f.max_delta_percent}%`), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit TI feed", onClick: () => svOpenTiFeedModal(f, i) }, svgIcon("edit")), el("button", {
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Type"), el("th", null, "URL"), el("th", null, "Interval / Delta"), el("th", null, "Actions"))), el("tbody", null, ...ti.feeds.map((f, i) => el("tr", null, el("td", { className: "mono" }, el("strong", null, f.id)), el("td", null, badge(f.kind, f.kind === "edl_allow" ? "success" : f.kind === "shadow_ai" ? "purple" : "warn")), el("td", { className: "mono" }, f.url), el("td", { className: "mono" }, `${f.poll_interval_sec}s · <=${f.max_delta_percent}%`), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit TI feed", onClick: () => svOpenTiFeedModal(f, i) }, svgIcon("edit")), el("button", {
                 type: "button",
                 className: "icon-btn icon-btn-danger mutating-btn",
                 title: "Delete TI feed",
@@ -10841,7 +12524,7 @@ function renderSecurityView(root) {
                     mutateConfig((c) => { c.cluster_shared.ti_and_dns.feeds.splice(i, 1); });
                     showToast(`Feed "${f.id}" deleted`, "", "info");
                 }),
-            }, svgIcon("trash")))))))))));
+            }, svgIcon("trash"))))))))), { searchPlaceholder: "Filter TI feeds…" })));
     }
     else if (activeTab === "dns") {
         const dns = cfg.cluster_shared.ti_and_dns.dns_proxy;
@@ -10909,15 +12592,27 @@ function renderSecurityView(root) {
             }, svgIcon("trash")))))))))));
         root.appendChild(el("section", { className: "card" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "Per-VLAN / Per-Subnet DNS Filtering Profiles"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => svOpenDnsProfileModal(null, null) }, svgIcon("plus"), "Add DNS Profile")), dns.profiles.length === 0
             ? emptyState("No DNS profiles defined", "Configure per-subnet domain filtering and ECH strip policies for LAN, Guest, and Servers.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Client Subnets"), el("th", null, "Blocked Categories"), el("th", null, "Options"), el("th", null, "Actions"))), el("tbody", null, ...dns.profiles.map((p, i) => el("tr", null, el("td", { className: "mono" }, el("strong", null, p.id)), el("td", { className: "mono" }, p.source_cidrs.join(", ") || "catch-all"), el("td", { className: "mono" }, p.block_categories.join(", ") || "—"), el("td", null, [p.strip_ech_svcb ? "ECH-Strip" : "", p.enable_dns_snoop_ip ? "DNS-Snoop" : ""].filter(Boolean).join(", ") || "—"), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit DNS profile", onClick: () => svOpenDnsProfileModal(p, i) }, svgIcon("edit")), el("button", {
-                type: "button",
-                className: "icon-btn icon-btn-danger mutating-btn",
-                title: "Delete DNS profile",
-                onClick: () => openConfirmModal(`Delete DNS filtering profile "${p.id}"?`, `Protective DNS profile "${p.id}" will be removed from the candidate configuration.`, "Delete Profile", () => {
-                    mutateConfig((c) => { c.cluster_shared.ti_and_dns.dns_proxy.profiles.splice(i, 1); });
-                    showToast(`DNS profile "${p.id}" deleted`, "", "info");
-                }),
-            }, svgIcon("trash")))))))))));
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "Client Subnets"), el("th", null, "Blocked Categories"), el("th", null, "Options / Objects"), el("th", null, "Actions"))), el("tbody", null, ...dns.profiles.map((p, i) => {
+                const optsList = [
+                    p.strip_ech_svcb ? "ECH-Strip" : "",
+                    p.enable_dns_snoop_ip ? "DNS-Snoop" : "",
+                ].filter(Boolean);
+                const domCnt = (p.blocked_domain_objects?.length ?? 0) + (p.allowed_domain_objects?.length ?? 0);
+                const urlCnt = p.blocked_url_objects?.length ?? 0;
+                if (domCnt > 0)
+                    optsList.push(`Domains: -${p.blocked_domain_objects?.length ?? 0}/+${p.allowed_domain_objects?.length ?? 0}`);
+                if (urlCnt > 0)
+                    optsList.push(`URLs: -${urlCnt}`);
+                return el("tr", null, el("td", { className: "mono" }, el("strong", null, p.id)), el("td", { className: "mono" }, p.source_cidrs.join(", ") || "catch-all"), el("td", { className: "mono" }, p.block_categories.join(", ") || "—"), el("td", { className: "cell-sub" }, optsList.join(" · ") || "—"), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit DNS profile", onClick: () => svOpenDnsProfileModal(p, i) }, svgIcon("edit")), el("button", {
+                    type: "button",
+                    className: "icon-btn icon-btn-danger mutating-btn",
+                    title: "Delete DNS profile",
+                    onClick: () => openConfirmModal(`Delete DNS filtering profile "${p.id}"?`, `Protective DNS profile "${p.id}" will be removed from the candidate configuration.`, "Delete Profile", () => {
+                        mutateConfig((c) => { c.cluster_shared.ti_and_dns.dns_proxy.profiles.splice(i, 1); });
+                        showToast(`DNS profile "${p.id}" deleted`, "", "info");
+                    }),
+                }, svgIcon("trash")))));
+            })))), { searchPlaceholder: "Filter DNS profiles…" })));
     }
     else if (activeTab === "ebpf_posture") {
         const eb = cfg.cluster_shared.ebpf;
@@ -11172,7 +12867,7 @@ function renderVpnHaView(root, actions) {
             const egressIn = textInput(wg?.egress_wan_interface ?? "", "wan0 (opt.)");
             const rpSw = toggleSwitch("Enable post-quantum PSK rotation via Rosenpass", wg?.rosenpass_enabled ?? false);
             const keyGenNotice = el("div", { className: "cell-sub mono" });
-            openModal({
+            openDrawer({
                 title: existing ? `WireGuard Tunnel ${existing.name}` : "New WireGuard Tunnel",
                 wide: true,
                 renderBody: (box) => {
@@ -11255,7 +12950,7 @@ function renderVpnHaView(root, actions) {
             const allowIn = textInput((existingPeer?.allowed_ips ?? ["10.200.0.2/32"]).join(", "));
             const kaIn = numberInput(existingPeer?.persistent_keepalive_sec ?? 25, 0, 600);
             const rpPeerIn = textInput(existingPeer?.rosenpass_peer_id ?? "", parentRpEnabled ? "Required when Rosenpass enabled (e.g. branch-01)" : "Rosenpass peer ID (opt.)");
-            openModal({
+            openDrawer({
                 title: existingPeer ? "Edit WireGuard Peer" : "Add WireGuard Peer",
                 renderBody: (box) => {
                     box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Public Key (Base64) *", pubIn), fieldWrap("Endpoint (ip:port)", epIn), fieldWrap("Allowed IPs (comma-separated CIDR) *", allowIn), fieldWrap("Persistent Keepalive (sec)", kaIn), fieldWrap(parentRpEnabled ? "Rosenpass Peer ID (PQC) *" : "Rosenpass Peer ID (PQC)", rpPeerIn, parentRpEnabled ? "Mandatory (1..64 chars [A-Za-z0-9_-]) — fail-closed when Rosenpass is enabled" : undefined)));
@@ -11314,7 +13009,7 @@ function renderVpnHaView(root, actions) {
             const kaIn = numberInput(25, 0, 600);
             const pskSw = toggleSwitch("Generate 256-bit PresharedKey (added to client .conf)", false);
             const rpPeerIn = textInput(wg.rosenpass_enabled ? `client-${wg.peers.length + 1}` : "", wg.rosenpass_enabled ? "Required Rosenpass Peer ID" : "Optional Rosenpass Peer ID");
-            openModal({
+            openDrawer({
                 title: `Provision WireGuard Client on ${targetIface.name}`,
                 subtitle: "Generates an ephemeral X25519 client keypair on the appliance, adds the peer to candidate config, and displays a one-time .conf & Strict-CSP SVG QR code",
                 wide: true,
@@ -11431,7 +13126,7 @@ function renderVpnHaView(root, actions) {
                     const rtDev = rtByName.get(iface.name);
                     const rtPeerMap = new Map(rtDev?.peers.map((p) => [p.public_key_b64, p]) ?? []);
                     const serverPub = rtDev?.public_key_b64 ?? null;
-                    wgCard.appendChild(el("div", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, iface.name, badge(`UDP :${rtDev?.listen_port || wg?.listen_port || 51820}`, "mono"), badge(wg?.rosenpass_enabled ? "Rosenpass PQC" : "Classic WG", wg?.rosenpass_enabled ? "purple" : "neutral"), badge(rtDev?.ifindex ? "LIVE KERNEL" : "CONFIGURED", rtDev?.ifindex ? "success" : "neutral")), el("div", { className: "row-actions" }, bindAsyncButton(el("button", { type: "button", className: "btn btn-xs btn-secondary mutating-btn" }, svgIcon("lock"), "Generate Server Key"), async () => {
+                    wgCard.appendChild(el("div", { className: "sub-panel form-stack" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, iface.name, badge(`UDP :${rtDev?.listen_port || wg?.listen_port || 51820}`, "mono"), badge(wg?.rosenpass_enabled ? "Rosenpass PQC" : "Classic WG", wg?.rosenpass_enabled ? "purple" : "neutral"), badge(rtDev?.ifindex ? "LIVE KERNEL" : "CONFIGURED", rtDev?.ifindex ? "success" : "neutral")), el("div", { className: "row-actions" }, bindAsyncButton(el("button", { type: "button", className: "btn btn-xs btn-secondary mutating-btn" }, svgIcon("lock"), "Generate Server Key"), async () => {
                         const secretName = `${iface.name.replace(/[^A-Za-z0-9._-]/g, "_")}_private_key`;
                         const res = await apiFetch("/api/v1/vpn/wireguard/keygen", "POST", {
                             store_secret_name: secretName,
@@ -11505,7 +13200,7 @@ function renderVpnHaView(root, actions) {
             const espIn = textInput(existing?.esp_proposals ?? "aes256gcm16-x25519");
             const pskIn = textInput(existing?.psk_secret_ref ?? "", "secret:ipsec_hq_psk");
             const generatedPskBox = el("div", { className: "form-stack hidden" });
-            openModal({
+            openDrawer({
                 title: existing ? `IPsec Tunnel "${existing.id}"` : "New Site-to-Site IPsec Tunnel",
                 wide: true,
                 renderBody: (box) => {
@@ -11597,7 +13292,7 @@ function renderVpnHaView(root, actions) {
         root.appendChild(ipsecRuntimeSlot);
         root.appendChild(el("section", { className: "card form-stack" }, el("div", { className: "card-head" }, el("div", { className: "card-title" }, "IPsec Tunnels (strongSwan VICI + XFRM if_id)"), el("button", { type: "button", className: "btn btn-sm btn-primary mutating-btn", onClick: () => openIpsecModal(null, null) }, svgIcon("plus"), "Add Tunnel")), enSw.root, ipsec.tunnels.length === 0
             ? emptyState("No IPsec tunnels configured", "Add an XFRM interface under \"Network\" and bind it to an IPsec tunnel.")
-            : el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "XFRM"), el("th", null, "Endpoints"), el("th", null, "Local ↔ Remote TS"), el("th", null, "Ciphers"), el("th", null, "PSK Ref"), el("th", null, "Actions"))), el("tbody", null, ...ipsec.tunnels.map((t, i) => el("tr", null, el("td", { className: "mono" }, el("strong", null, t.id)), el("td", { className: "mono" }, t.xfrm_interface), el("td", { className: "mono" }, `${t.local_addrs.join(",")} → ${t.remote_addrs.join(",")}`), el("td", { className: "mono" }, `${t.local_ts.join(",")} ↔ ${t.remote_ts.join(",")}`), el("td", { className: "mono" }, t.esp_proposals), el("td", { className: "mono cell-sub" }, t.psk_secret_ref ?? "—"), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit IPsec tunnel", onClick: () => openIpsecModal(t, i) }, svgIcon("edit")), el("button", {
+            : enhanceInteractiveTable(el("div", { className: "table-wrap" }, el("table", { className: "data-table" }, el("thead", null, el("tr", null, el("th", null, "ID"), el("th", null, "XFRM"), el("th", null, "Endpoints"), el("th", null, "Local ↔ Remote TS"), el("th", null, "Ciphers"), el("th", null, "PSK Ref"), el("th", null, "Actions"))), el("tbody", null, ...ipsec.tunnels.map((t, i) => el("tr", null, el("td", { className: "mono" }, el("strong", null, t.id)), el("td", { className: "mono" }, t.xfrm_interface), el("td", { className: "mono" }, `${t.local_addrs.join(",")} → ${t.remote_addrs.join(",")}`), el("td", { className: "mono" }, `${t.local_ts.join(",")} ↔ ${t.remote_ts.join(",")}`), el("td", { className: "mono" }, t.esp_proposals), el("td", { className: "mono cell-sub" }, t.psk_secret_ref ?? "—"), el("td", null, el("div", { className: "row-actions" }, el("button", { type: "button", className: "icon-btn mutating-btn", title: "Edit IPsec tunnel", onClick: () => openIpsecModal(t, i) }, svgIcon("edit")), el("button", {
                 type: "button",
                 className: "icon-btn icon-btn-danger mutating-btn",
                 title: "Delete IPsec tunnel",
@@ -11605,7 +13300,7 @@ function renderVpnHaView(root, actions) {
                     mutateConfig((c) => { c.cluster_shared.ipsec.tunnels.splice(i, 1); });
                     showToast(`IPsec tunnel "${t.id}" deleted`, "", "info");
                 }),
-            }, svgIcon("trash")))))))))));
+            }, svgIcon("trash"))))))))), { searchPlaceholder: "Filter IPsec tunnels…" })));
     }
     else if (activeTab === "ha") {
         const ha = cfg.cluster_shared.ha;
@@ -11792,7 +13487,9 @@ function appParseHash() {
     const sec = parts[0];
     if (!APP_VALID_SECTIONS.has(sec))
         return null;
-    return { section: sec, subTab: parts[1] || undefined };
+    const rawSub = parts[1] || undefined;
+    const subTab = rawSub === "looking-glass" ? "looking_glass" : rawSub;
+    return { section: sec, subTab };
 }
 function appSyncHash() {
     if (!appState.authenticated)
@@ -11819,6 +13516,11 @@ function navigate(section, subTab, syncUrl = true) {
     else if (section === "network") {
         void refreshHostInterfaces();
         void refreshRuntimeStatus();
+        if (appState.subTabs.network === "neighbors")
+            void refreshNeighbors();
+    }
+    else if (section === "policy") {
+        void refreshRuleCounters();
     }
     else if (section === "monitor") {
         void refreshMetrics();
@@ -11849,6 +13551,9 @@ function navigate(section, subTab, syncUrl = true) {
     }
     else if (section === "routing" || section === "security") {
         void refreshRuntimeStatus();
+        if (section === "routing" && appState.subTabs.routing === "pbr") {
+            void refreshRuleCounters();
+        }
     }
     else if (section === "vpn_ha") {
         void refreshRuntimeStatus();
@@ -11971,6 +13676,8 @@ async function refreshSelfCheck() {
 async function refreshDecisions(filter) {
     const res = await apiFetch("/api/v1/logs/decisions", "POST", {
         filter: filter !== undefined ? filter : buildDecisionsFilterAst(appState.decisionsFilter),
+        verdict: appState.decisionsFilter.verdict?.trim() || null,
+        rule_id: appState.decisionsFilter.ruleId?.trim() || null,
         limit: 150,
     });
     if (!res.ok)
@@ -11980,6 +13687,21 @@ async function refreshDecisions(filter) {
     appState.decisionsTotal = data.total_events ?? 0;
     appState.decisionsMatched = data.matched ?? 0;
     notifyState("decisions");
+}
+async function refreshRuleCounters() {
+    const res = await apiFetch("/api/v1/runtime/rule-counters", "GET");
+    if (!res.ok)
+        return;
+    appState.ruleCounters = (await res.json());
+    notifyState("rule_counters");
+}
+async function refreshNeighbors() {
+    const res = await apiFetch("/api/v1/runtime/neighbors", "GET");
+    if (!res.ok)
+        return;
+    const data = (await res.json());
+    appState.neighbors = data.neighbors ?? [];
+    notifyState("neighbors");
 }
 async function refreshConntrack() {
     const f = appState.conntrackFilter;
@@ -12346,8 +14068,22 @@ function openEmergencyRevokeModal(prefillCidr) {
     });
 }
 function openCommandPalette() {
-    const searchIn = textInput("", "Jump to section, interface, rule, zone, or object…");
+    const searchIn = textInput("", "Jump to section, interface, rule, zone, object, or Looking Glass…");
+    searchIn.setAttribute("aria-label", "Command palette search");
     const listEl = el("div", { className: "cmd-results" });
+    listEl.setAttribute("role", "listbox");
+    let activeIndex = 0;
+    let currentMatches = [];
+    let currentButtons = [];
+    const syncActiveHighlight = () => {
+        currentButtons.forEach((btn, i) => {
+            const isActive = i === activeIndex;
+            btn.classList.toggle("cmd-item-active", isActive);
+            btn.setAttribute("aria-selected", isActive ? "true" : "false");
+            if (isActive)
+                btn.scrollIntoView({ block: "nearest" });
+        });
+    };
     const renderMatches = () => {
         clearEl(listEl);
         const q = searchIn.value.trim().toLowerCase();
@@ -12361,15 +14097,24 @@ function openCommandPalette() {
         items.push({ label: "Validate & apply configuration (Commit-Confirm)", tag: "Action", run: () => openReviewApplyModal() });
         items.push({ label: "Emergency revocation (CIDR / Subject / CtRuleLabel)", tag: "Action", run: () => openEmergencyRevokeModal() });
         items.push({ label: "Save current edits to a server draft", tag: "Action", run: () => openSaveDraftModal() });
-        items.push({ label: "Revision ring, LKG & Golden", tag: "System", run: () => navigate("system", "revisions") });
-        items.push({ label: "Ping / TCPing probes & Sysctl Self-Check", tag: "Diagnostics", run: () => navigate("diag", "probes_selfcheck") });
-        items.push({ label: "Policy simulator (Before / After)", tag: "Diagnostics", run: () => navigate("diag", "simulator") });
-        items.push({ label: "Firewall decisions (Live Decisions)", tag: "Monitoring", run: () => navigate("monitor", "decisions") });
+        items.push({ label: "Looking Glass (Traceroute/MTR, DNSSEC, Kernel Routes, BIRD 2)", tag: "Diagnostics", run: () => navigate("diag", "looking_glass") });
+        items.push({ label: "Interactive Network & Security Zone Topology Map (SVG)", tag: "Network", run: () => navigate("network", "topology") });
+        items.push({ label: "Live ARP / NDP Neighbors & Bridge FDB Table", tag: "Network", run: () => navigate("network", "neighbors") });
+        items.push({ label: "Local Kea DHCPv4 / DHCPv6 Server & Leases", tag: "Network", run: () => navigate("network", "dhcp_leases") });
+        items.push({ label: "Inter-Zone Policy Matrix, ACL Rules & Hit Counters", tag: "Policy", run: () => navigate("policy", "rules") });
+        items.push({ label: "NAT Rules (DNAT, 1:1 NAT, SNAT) & Hit Counters", tag: "Policy", run: () => navigate("policy", "nat") });
+        items.push({ label: "Multi-WAN Gateways & Failover Groups", tag: "Routing", run: () => navigate("routing", "multiwan") });
+        items.push({ label: "Policy-Based Routing (PBR) & Hit Counters", tag: "Routing", run: () => navigate("routing", "pbr") });
+        items.push({ label: "BIRD 2 Dynamic Routing (BGP / OSPF / BFD / RPKI)", tag: "Routing", run: () => navigate("routing", "bird2") });
+        items.push({ label: "Unified Live Log Tail (ACL NFLOG / DAI / IPS / DNS)", tag: "Monitoring", run: () => navigate("monitor", "decisions") });
         items.push({ label: "Active sessions (Conntrack Explorer & Kill)", tag: "Monitoring", run: () => navigate("monitor", "conntrack") });
-        items.push({ label: "Live nftrace rule tracer & Support Bundle", tag: "Diagnostics", run: () => navigate("diag", "pwru_bundle") });
+        items.push({ label: "Policy simulator (Before / After & Schedules)", tag: "Diagnostics", run: () => navigate("diag", "simulator") });
+        items.push({ label: "Ping / TCPing probes & Sysctl Self-Check", tag: "Diagnostics", run: () => navigate("diag", "probes_selfcheck") });
+        items.push({ label: "Live nftrace rule tracer, pwru & Support Bundle", tag: "Diagnostics", run: () => navigate("diag", "pwru_bundle") });
+        items.push({ label: "WireGuard & IPsec VPN Tunnels", tag: "VPN", run: () => navigate("vpn_ha", "wireguard") });
+        items.push({ label: "Revision ring, LKG & Golden", tag: "System", run: () => navigate("system", "revisions") });
         items.push({ label: "Firmware UKI A/B slots & Crypto-Shred", tag: "System", run: () => navigate("system", "node") });
         items.push({ label: "DR Backup verify, RMA NIC remap & restore", tag: "System", run: () => navigate("system", "backup") });
-        items.push({ label: "Kea DHCP leases (static IP/MAC reservations)", tag: "Network", run: () => navigate("network", "dhcp_leases") });
         items.push({ label: "Toggle theme (Light / Dark)", tag: "View", run: () => toggleUiTheme() });
         for (const iface of cfg.node_local.interfaces) {
             items.push({ label: `Interface ${iface.name} (${iface.kind})`, tag: "Network", run: () => navigate("network", "interfaces") });
@@ -12380,29 +14125,90 @@ function openCommandPalette() {
         for (const r of cfg.cluster_shared.rules) {
             items.push({ label: `Rule ${r.id} (${r.ingress_zone} → ${r.egress_zone} ${r.action.toUpperCase()})`, tag: "ACL", run: () => navigate("policy", "rules") });
         }
+        for (const d of cfg.cluster_shared.nat.dnat) {
+            items.push({ label: `DNAT ${d.id} (${d.protocol}:${d.original_port} → ${d.translate_to}:${d.translate_port})`, tag: "NAT", run: () => navigate("policy", "nat") });
+        }
+        for (const gw of cfg.cluster_shared.routing.gateways) {
+            items.push({ label: `WAN Gateway ${gw.id} (${gw.interface})`, tag: "Routing", run: () => navigate("routing", "multiwan") });
+        }
         for (const a of cfg.cluster_shared.objects.addresses) {
             items.push({ label: `Address object @${a.id} (${a.cidrs.join(", ")})`, tag: "Object", run: () => navigate("objects", "addresses") });
         }
         for (const s of cfg.cluster_shared.objects.services) {
             items.push({ label: `Service @${s.id} (${s.protocol})`, tag: "Object", run: () => navigate("objects", "services") });
         }
-        const filtered = q ? items.filter((it) => `${it.label} ${it.tag}`.toLowerCase().includes(q)) : items.slice(0, 14);
-        for (const it of filtered.slice(0, 20)) {
-            listEl.appendChild(el("button", {
+        for (const dom of cfg.cluster_shared.objects.domains) {
+            items.push({ label: `Domain object @${dom.id} (${dom.domains.slice(0, 2).join(", ")})`, tag: "Domain", run: () => navigate("objects", "domains_urls") });
+        }
+        for (const u of cfg.cluster_shared.objects.urls) {
+            items.push({ label: `URL object @${u.id} (${u.patterns.slice(0, 2).join(", ")})`, tag: "URL", run: () => navigate("objects", "domains_urls") });
+        }
+        for (const sc of cfg.cluster_shared.objects.schedules) {
+            items.push({ label: `Schedule @${sc.id} (${sc.active ? "active" : "disabled"})`, tag: "Schedule", run: () => navigate("objects", "identities_schedules") });
+        }
+        for (const grp of cfg.cluster_shared.groups) {
+            items.push({ label: `Object Group @${grp.id} (${grp.kind})`, tag: "Group", run: () => navigate("objects", "groups") });
+        }
+        const filtered = q ? items.filter((it) => `${it.label} ${it.tag}`.toLowerCase().includes(q)) : items.slice(0, 16);
+        currentMatches = filtered.slice(0, 24);
+        activeIndex = 0;
+        currentButtons = [];
+        if (currentMatches.length === 0) {
+            listEl.appendChild(el("div", { className: "muted" }, "No matching commands or objects."));
+            return;
+        }
+        currentMatches.forEach((it, idx) => {
+            const btn = el("button", {
                 type: "button",
-                className: "cmd-item",
+                className: idx === 0 ? "cmd-item cmd-item-active" : "cmd-item",
                 onClick: () => {
                     closeModal();
                     it.run();
                 },
-            }, el("span", null, it.label), badge(it.tag, "neutral")));
-        }
+            }, el("span", null, it.label), badge(it.tag, "neutral"));
+            btn.setAttribute("role", "option");
+            btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
+            btn.addEventListener("mouseenter", () => {
+                activeIndex = idx;
+                syncActiveHighlight();
+            });
+            currentButtons.push(btn);
+            listEl.appendChild(btn);
+        });
     };
     searchIn.addEventListener("input", renderMatches);
+    searchIn.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowDown") {
+            ev.preventDefault();
+            if (currentMatches.length > 0) {
+                activeIndex = (activeIndex + 1) % currentMatches.length;
+                syncActiveHighlight();
+            }
+        }
+        else if (ev.key === "ArrowUp") {
+            ev.preventDefault();
+            if (currentMatches.length > 0) {
+                activeIndex = (activeIndex - 1 + currentMatches.length) % currentMatches.length;
+                syncActiveHighlight();
+            }
+        }
+        else if (ev.key === "Enter") {
+            const chosen = currentMatches[activeIndex];
+            if (chosen) {
+                ev.preventDefault();
+                closeModal();
+                chosen.run();
+            }
+        }
+        else if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeModal();
+        }
+    });
     renderMatches();
     openModal({
         title: "Quick Jump (Command Palette)",
-        subtitle: "Search sections, interfaces, zones, rules, and actions",
+        subtitle: "Use ↑/↓ to navigate, Enter to jump, Esc to close",
         hideFooter: true,
         renderBody: (box) => {
             box.appendChild(searchIn);
@@ -12575,7 +14381,12 @@ function renderActiveWorkspace() {
             });
             break;
         case "network":
-            renderNetworkView(root, { refreshHostInterfaces });
+            renderNetworkView(root, {
+                refreshHostInterfaces,
+                refreshRuntimeStatus,
+                refreshNeighbors,
+                navigate,
+            });
             break;
         case "objects":
             renderObjectsView(root);
@@ -12651,7 +14462,35 @@ function startLiveStreams() {
                 appState.sseEvents.shift();
             notifyState("sse");
         }
-        void refreshStatus(false);
+        let handledSecurityDecision = false;
+        try {
+            const parsed = JSON.parse(payload);
+            if (parsed && parsed.event === "security_decision" && parsed.decision) {
+                handledSecurityDecision = true;
+                if (!appState.decisionsPaused) {
+                    const dec = parsed.decision;
+                    const dup = appState.decisions.some((d) => d.timestamp_utc_ms === dec.timestamp_utc_ms &&
+                        d.src_ip === dec.src_ip &&
+                        d.dst_ip === dec.dst_ip &&
+                        d.verdict === dec.verdict &&
+                        d.rule_id === dec.rule_id);
+                    if (!dup) {
+                        appState.decisions.unshift(dec);
+                        if (appState.decisions.length > 200)
+                            appState.decisions.pop();
+                        appState.decisionsTotal += 1;
+                        appState.decisionsMatched += 1;
+                        notifyState("decisions");
+                    }
+                }
+            }
+        }
+        catch {
+            // Non-JSON keepalive or control event
+        }
+        if (!handledSecurityDecision) {
+            void refreshStatus(false);
+        }
     }, () => {
         void refreshStatus(false);
     });
@@ -12686,6 +14525,12 @@ function startTimers() {
         if (appState.activeNav === "vpn_ha") {
             void refreshRuntimeStatus();
             void refreshVpnRuntime();
+        }
+        if (appState.activeNav === "policy" || (appState.activeNav === "routing" && appState.subTabs.routing === "pbr")) {
+            void refreshRuleCounters();
+        }
+        if (appState.activeNav === "network" && appState.subTabs.network === "neighbors") {
+            void refreshNeighbors();
         }
     }, 5000);
     countdownTimer = window.setInterval(() => {
@@ -12809,6 +14654,12 @@ function showConsole(username) {
             void refreshVpnRuntime();
             void refreshSecrets();
         }
+        if (appState.activeNav === "policy" || (appState.activeNav === "routing" && appState.subTabs.routing === "pbr")) {
+            void refreshRuleCounters();
+        }
+        if (appState.activeNav === "network" && appState.subTabs.network === "neighbors") {
+            void refreshNeighbors();
+        }
     })();
     startLiveStreams();
     startTimers();
@@ -12817,6 +14668,7 @@ function hideConsole() {
     closeEventStream();
     stopTimers();
     closeModal();
+    closeDrawer();
     setWorkspaceLiveUpdater(null);
     setSessionState("", "disabled", "disabled");
     appState.authenticated = false;
@@ -12842,6 +14694,8 @@ function hideConsole() {
     appState.vpnRuntime = null;
     appState.secretsList = [];
     appState.nftraceStatus = null;
+    appState.ruleCounters = null;
+    appState.neighbors = [];
     appState.lastDraftDiffText = "";
     appState.lastHaPromoteText = "";
     clearLoginFields();

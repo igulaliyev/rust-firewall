@@ -37,7 +37,7 @@ pub use nfqueue::{
     encode_nfq_config_bind_msg, encode_nfq_config_params_msg, encode_nfq_config_unbind_msg,
     encode_nfq_verdict_msg, encode_nfq_verdict_stack,
 };
-pub use nft_batch::NftNetlinkClient;
+pub use nft_batch::{NftNetlinkClient, RuleHitCounterDto, parse_nft_rule_counter_msg};
 pub use nft_bridge::{
     BRIDGE_DHCP_SNOOP_NFLOG_GROUP, compile_bridge_table, encode_dai_v4_key, encode_ndp_v6_key,
 };
@@ -51,11 +51,13 @@ pub use nl_wire::{
     iter_nlmsgs_lazy,
 };
 pub use rt_reconciler::{
-    KernelIfAddr, KernelLinkInfo, MacFlapAlert, MacFlapTracker, ReconcilePlan, RpdbRuleSpec,
-    RtNetlinkClient, TABLE_MULTI_WAN_BLACKHOLE, build_p2_vrf_rpdb, build_reconcile_plan,
-    build_seven_tier_rpdb, encode_bridge_vlan_setlink_msg, encode_dellink_msg,
-    encode_link_rename_msg, encode_link_xdp_attach_msg, encode_rpdb_rule_msg, format_mac_bytes,
-    parse_rtm_addr_payload, parse_rtm_link_payload, read_sysfs_pci_slot,
+    KernelIfAddr, KernelLinkInfo, KernelRouteEntryDto, KernelRpdbRuleDto, MacFlapAlert,
+    MacFlapTracker, NeighborEntryDto, ReconcilePlan, RpdbRuleSpec, RtNetlinkClient,
+    TABLE_MULTI_WAN_BLACKHOLE, build_p2_vrf_rpdb, build_reconcile_plan, build_seven_tier_rpdb,
+    encode_bridge_vlan_setlink_msg, encode_dellink_msg, encode_link_rename_msg,
+    encode_link_xdp_attach_msg, encode_rpdb_rule_msg, format_mac_bytes, parse_rtm_addr_payload,
+    parse_rtm_link_payload, parse_rtm_neigh_payload, parse_rtm_route_payload,
+    parse_rtm_rule_payload, read_sysfs_pci_slot,
 };
 pub use tc_netlink::{
     TC_PREF_EBPF_TELEMETRY_BASE, TC_PREF_LOOP_SKIP_BASE, TC_PREF_PORT_MIRROR_BASE,
@@ -606,6 +608,7 @@ mod tests {
                 enforce_protocol_on_port: true,
                 block_tls_ech: false,
                 force_no_fastpath: false,
+                ..Default::default()
             });
         cfg.cluster_shared.flowtable.enabled = true;
         cfg.cluster_shared.flowtable.devices = vec!["wan0".to_owned(), "lan0".to_owned()];

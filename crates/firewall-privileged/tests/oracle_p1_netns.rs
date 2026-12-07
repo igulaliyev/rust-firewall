@@ -256,6 +256,7 @@ fn build_p1_lab_config() -> FirewallConfig {
         enforce_protocol_on_port: true,
         block_tls_ech: false,
         force_no_fastpath: false,
+        ..Default::default()
     }];
     cfg.cluster_shared.flowtable.enabled = true;
     cfg.cluster_shared.flowtable.devices = vec!["wan0".to_owned(), "lan0".to_owned()];

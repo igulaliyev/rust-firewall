@@ -4,6 +4,7 @@
 //!   `rpz-ip`, опциональный `ECH strip` (`AD=0` + удаление `RRSIG`) и синхронный `dns_snoop_ip` ДО ответа клиенту;
 //! - Слушатели `UDP/53`, `TCP/53` и `DoT` (`TCP/853` на `tokio-rustls` TLS 1.3 `aws_lc_rs`).
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -39,6 +40,8 @@ pub struct DnsClientPolicy {
     pub strip_ech: bool,
     pub snoop_domains: Vec<String>,
     pub blocked_answer_cidrs: Vec<IpNet>,
+    pub custom_allowed_domains: Vec<String>,
+    pub custom_blocked_domains: Vec<String>,
 }
 
 /// Синхронное обновление nftables-набора `@dns_snoop_ip` ДО выдачи DNS-ответа клиенту.
@@ -81,6 +84,8 @@ pub struct ProtectiveDnsEngine {
     pub cfg: DnsProxyConfig,
     pub dynamic_cfg: Arc<ArcSwap<DnsProxyConfig>>,
     pub dynamic_snoop_domains: Arc<ArcSwap<Vec<String>>>,
+    pub dynamic_domain_objects: Arc<ArcSwap<BTreeMap<String, Vec<String>>>>,
+    pub dynamic_url_objects: Arc<ArcSwap<BTreeMap<String, Vec<String>>>>,
     pub dynamic_upstream: Arc<ArcSwap<SocketAddr>>,
     pub dynamic_recursor: Arc<ArcSwap<Option<Arc<SafeRustRecursor>>>>,
     pub ti_blocked_cidrs: Arc<ArcSwap<IpIntervalSet>>,
@@ -109,6 +114,8 @@ impl ProtectiveDnsEngine {
             cfg,
             dynamic_cfg,
             dynamic_snoop_domains: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            dynamic_domain_objects: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            dynamic_url_objects: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             dynamic_upstream,
             dynamic_recursor,
             ti_blocked_cidrs: Arc::new(ArcSwap::from_pointee(IpIntervalSet::default())),
@@ -137,6 +144,16 @@ impl ProtectiveDnsEngine {
         self.dynamic_snoop_domains.store(Arc::new(domains));
     }
 
+    /// Горячо подменяет скомпилированные объекты `Domain` и `URL` для per-profile DNS-политик.
+    pub fn swap_l7_objects(
+        &self,
+        domains: BTreeMap<String, Vec<String>>,
+        urls: BTreeMap<String, Vec<String>>,
+    ) {
+        self.dynamic_domain_objects.store(Arc::new(domains));
+        self.dynamic_url_objects.store(Arc::new(urls));
+    }
+
     /// Горячо подменяет скомпилированный интервальный индекс TI/EDL/`rpz-ip` CIDR (`O(log N)`).
     pub fn swap_ti_cidrs(&self, cidrs: &[IpNet]) {
         self.ti_blocked_cidrs
@@ -159,10 +176,38 @@ impl ProtectiveDnsEngine {
                 merged_snoop.push(d.clone());
             }
         }
+        let dyn_domains = self.dynamic_domain_objects.load();
+        let dyn_urls = self.dynamic_url_objects.load();
+        let resolve_profile_domains = |profile: &firewall_config::DnsProfileConfig| {
+            let mut allowed = Vec::new();
+            let mut blocked = Vec::new();
+            for obj_id in &profile.allowed_domain_objects {
+                if let Some(list) = dyn_domains.get(obj_id) {
+                    allowed.extend(list.iter().cloned());
+                }
+            }
+            for obj_id in &profile.blocked_domain_objects {
+                if let Some(list) = dyn_domains.get(obj_id) {
+                    blocked.extend(list.iter().cloned());
+                }
+            }
+            for obj_id in &profile.blocked_url_objects {
+                if let Some(list) = dyn_urls.get(obj_id) {
+                    for pat in list {
+                        if let Some(h) = extract_url_pattern_host(pat) {
+                            blocked.push(h);
+                        }
+                    }
+                }
+            }
+            (allowed, blocked)
+        };
         for profile in &cfg.profiles {
             if !profile.source_cidrs.is_empty()
                 && profile.source_cidrs.iter().any(|c| c.contains(&peer_ip))
             {
+                let (custom_allowed_domains, custom_blocked_domains) =
+                    resolve_profile_domains(profile);
                 return DnsClientPolicy {
                     profile_id: profile.id.clone(),
                     apply_ti_blocking: true,
@@ -174,10 +219,14 @@ impl ProtectiveDnsEngine {
                         Vec::new()
                     },
                     blocked_answer_cidrs: profile.blocked_answer_cidrs.clone(),
+                    custom_allowed_domains,
+                    custom_blocked_domains,
                 };
             }
         }
         if let Some(catch_all) = cfg.profiles.iter().find(|p| p.source_cidrs.is_empty()) {
+            let (custom_allowed_domains, custom_blocked_domains) =
+                resolve_profile_domains(catch_all);
             return DnsClientPolicy {
                 profile_id: catch_all.id.clone(),
                 apply_ti_blocking: true,
@@ -189,6 +238,8 @@ impl ProtectiveDnsEngine {
                     Vec::new()
                 },
                 blocked_answer_cidrs: catch_all.blocked_answer_cidrs.clone(),
+                custom_allowed_domains,
+                custom_blocked_domains,
             };
         }
         let mut out = fallback.clone();
@@ -218,8 +269,41 @@ impl ProtectiveDnsEngine {
         let (hdr, q) =
             parse_dns_query(query_wire).ok_or_else(|| "некорректный DNS-запрос".to_owned())?;
 
-        // 1. Pre-resolution блокировка домена по суффиксному FST/Radix (с учётом block_categories профиля)
-        if policy.apply_ti_blocking
+        // 1. Pre-resolution блокировка: сначала проверяем привязанные Domain/URL объекты профиля
+        //    (allowed перекрывает blocked и TI), затем суффиксный FST/Radix TI.
+        let explicitly_allowed = policy
+            .custom_allowed_domains
+            .iter()
+            .any(|p| domain_matches_snoop_pattern(&q.qname, p));
+        if !explicitly_allowed
+            && let Some(matched_pat) = policy
+                .custom_blocked_domains
+                .iter()
+                .find(|p| domain_matches_snoop_pattern(&q.qname, p))
+        {
+            let extra = format!("policy_domain_object_blocked match={matched_pat}");
+            let resp = build_nxdomain_with_ede(query_wire, EDE_BLOCKED, &extra)
+                .ok_or_else(|| "ошибка сборки NXDOMAIN+EDE".to_owned())?;
+            return Ok(DnsProxyOutcome {
+                response_wire: resp,
+                snoop_update: None,
+                event: OcsfDnsActivityEvent {
+                    class_uid: 4003,
+                    client_ip,
+                    profile_id: policy.profile_id.clone(),
+                    qname: q.qname,
+                    qtype: q.qtype,
+                    rcode: DNS_RCODE_NXDOMAIN,
+                    ede_code: Some(EDE_BLOCKED),
+                    action: "blocked_custom_object".to_owned(),
+                    reason: extra,
+                    stripped_ech: false,
+                },
+            });
+        }
+
+        if !explicitly_allowed
+            && policy.apply_ti_blocking
             && let Some(matched) = self.domain_filter.lookup(&q.qname)
             && (policy.block_categories.is_empty()
                 || policy
@@ -685,4 +769,24 @@ pub async fn query_tcp_dns(addr: SocketAddr, query: &[u8]) -> std::io::Result<Ve
     let mut resp = vec![0u8; rlen];
     s.read_exact(&mut resp).await?;
     Ok(resp)
+}
+
+/// Извлекает доменную часть хоста из URL-шаблона (например `"https://evil.example/admin/*"` -> `"evil.example"`).
+fn extract_url_pattern_host(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host_part = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or(without_scheme)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host_part.is_empty()).then_some(host_part)
 }

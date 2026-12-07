@@ -5,6 +5,7 @@
 //!   `/run/firewall-dns-ipc/privileged.sock` (`SO_PEERCRED` root) СТРОГО ДО ответа клиенту;
 //! - Слушатель `DoT` (`TCP/853`, TLS 1.3 `aws_lc_rs`).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -32,6 +33,14 @@ use tokio_rustls::TlsAcceptor;
 struct TiCidrsSnapshotFile {
     #[serde(default)]
     cidrs: Vec<IpNet>,
+}
+
+#[derive(Deserialize)]
+struct L7ObjectsSnapshotFile {
+    #[serde(default)]
+    domains: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    urls: BTreeMap<String, Vec<String>>,
 }
 
 fn build_dns_snoop_sink(ipc_sock: PathBuf) -> SnoopSink {
@@ -158,6 +167,14 @@ async fn main() -> ExitCode {
                 |p| p.join("dns-snoop-domains.json"),
             )
         });
+    let l7_objects_path = std::env::var_os("FIREWALL_L7_OBJECTS_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            cfg_path.parent().map_or_else(
+                || PathBuf::from("/run/firewall-config/l7-objects.json"),
+                |p| p.join("l7-objects.json"),
+            )
+        });
     let dns_cfg: DnsProxyConfig = std::fs::read(&cfg_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -208,22 +225,38 @@ async fn main() -> ExitCode {
     {
         engine.swap_ti_cidrs(&parsed.cidrs);
     }
+    if let Ok(bytes) = std::fs::read(&l7_objects_path)
+        && let Ok(parsed) = serde_json::from_slice::<L7ObjectsSnapshotFile>(&bytes)
+    {
+        engine.swap_l7_objects(parsed.domains, parsed.urls);
+    }
 
-    // Периодическая горячая перезагрузка `domains.fwds`, `cidrs.json`, `dns-proxy-config.json` и `dns-snoop-domains.json` (ArcSwap)
+    // Периодическая горячая перезагрузка `domains.fwds`, `cidrs.json`, `dns-proxy-config.json`, `l7-objects.json` и `dns-snoop-domains.json` (ArcSwap)
     let reload_filter = Arc::clone(&domain_filter);
     let reload_engine = Arc::clone(&engine);
     let reload_ti_path = ti_snapshot_path.clone();
     let reload_ti_cidrs_path = ti_cidrs_path.clone();
     let reload_cfg_path = cfg_path.clone();
     let reload_snoop_path = snoop_domains_path.clone();
+    let reload_l7_obj_path = l7_objects_path.clone();
     tokio::spawn(async move {
         let mut last_ti_mtime = None;
         let mut last_cidrs_mtime = None;
         let mut last_cfg_mtime = None;
         let mut last_snoop_mtime = None;
+        let mut last_l7_obj_mtime = None;
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
+            if let Ok(meta) = tokio::fs::metadata(&reload_l7_obj_path).await
+                && let Ok(mt) = meta.modified()
+                && last_l7_obj_mtime != Some(mt)
+                && let Ok(bytes) = tokio::fs::read(&reload_l7_obj_path).await
+                && let Ok(parsed) = serde_json::from_slice::<L7ObjectsSnapshotFile>(&bytes)
+            {
+                reload_engine.swap_l7_objects(parsed.domains, parsed.urls);
+                last_l7_obj_mtime = Some(mt);
+            }
             if let Ok(meta) = tokio::fs::metadata(&reload_ti_path).await
                 && let Ok(mt) = meta.modified()
                 && last_ti_mtime != Some(mt)
@@ -280,6 +313,8 @@ async fn main() -> ExitCode {
         blocked_answer_cidrs: default_profile
             .map(|p| p.blocked_answer_cidrs.clone())
             .unwrap_or_default(),
+        custom_allowed_domains: vec![],
+        custom_blocked_domains: vec![],
     };
 
     let Ok(udp) = UdpSocket::bind(bind_addr).await else {

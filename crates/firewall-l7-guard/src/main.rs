@@ -31,6 +31,22 @@ struct TiJa4SnapshotFile {
     ja4: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct L7ObjectsSnapshotFile {
+    #[serde(default)]
+    domains: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    urls: BTreeMap<String, Vec<String>>,
+}
+
+fn try_reload_l7_objects(path: &std::path::Path, guard: &ShardedL7Guard) {
+    if let Ok(bytes) = std::fs::read(path)
+        && let Ok(parsed) = serde_json::from_slice::<L7ObjectsSnapshotFile>(&bytes)
+    {
+        guard.reload_l7_objects(parsed.domains, parsed.urls);
+    }
+}
+
 fn try_reload_ja4_snapshot(path: &std::path::Path, guard: &ShardedL7Guard) {
     if let Ok(bytes) = std::fs::read(path)
         && let Ok(parsed) = serde_json::from_slice::<TiJa4SnapshotFile>(&bytes)
@@ -90,6 +106,14 @@ fn main() -> std::process::ExitCode {
     let cfg_path = std::env::var_os("FIREWALL_L7_GUARD_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/run/firewall-config/l7-guard-config.json"));
+    let l7_objects_path = std::env::var_os("FIREWALL_L7_OBJECTS_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            cfg_path.parent().map_or_else(
+                || PathBuf::from("/run/firewall-config/l7-objects.json"),
+                |p| p.join("l7-objects.json"),
+            )
+        });
 
     if let Some(parent) = handoff_sock.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -112,6 +136,7 @@ fn main() -> std::process::ExitCode {
         .unwrap_or_default();
     let shared_guard = Arc::new(ShardedL7Guard::new(ips_cfg, Arc::clone(&shared_filter)));
     try_reload_ja4_snapshot(&ti_ja4_path, &shared_guard);
+    try_reload_l7_objects(&l7_objects_path, &shared_guard);
     let fatal_worker_error = Arc::new(AtomicBool::new(false));
     let active_queues: Arc<Mutex<BTreeMap<u16, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(BTreeMap::new()));
@@ -131,10 +156,12 @@ fn main() -> std::process::ExitCode {
     let bg_ti_path = ti_snapshot_path.clone();
     let bg_ja4_path = ti_ja4_path.clone();
     let bg_cfg_path = cfg_path.clone();
+    let bg_l7_obj_path = l7_objects_path.clone();
     std::thread::spawn(move || {
         let mut last_ti_mtime = None;
         let mut last_ja4_mtime = None;
         let mut last_cfg_mtime = None;
+        let mut last_obj_mtime = None;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             if let Ok(meta) = std::fs::metadata(&bg_ti_path)
@@ -150,6 +177,13 @@ fn main() -> std::process::ExitCode {
             {
                 try_reload_ja4_snapshot(&bg_ja4_path, &bg_guard);
                 last_ja4_mtime = Some(mt);
+            }
+            if let Ok(meta) = std::fs::metadata(&bg_l7_obj_path)
+                && let Ok(mt) = meta.modified()
+                && last_obj_mtime != Some(mt)
+            {
+                try_reload_l7_objects(&bg_l7_obj_path, &bg_guard);
+                last_obj_mtime = Some(mt);
             }
             if let Ok(meta) = std::fs::metadata(&bg_cfg_path)
                 && let Ok(mt) = meta.modified()

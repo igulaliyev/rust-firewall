@@ -4,9 +4,9 @@
 //! `Port Mirroring`, `L2 Storm Control`, `nf_flowtable`, двухконтурный `IPS`, `TI / Protective DNS`,
 //! `Split-Path Telemetry Push`, `Continuous Device Posture / OpenID SSF` и `HA Active/Passive`.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 
 use crate::p2_schema::{DnsRecursorEngine, RustRecursorConfig};
@@ -784,6 +784,35 @@ pub struct IpsProfileConfig {
     pub block_tls_ech: bool,
     #[serde(default)]
     pub force_no_fastpath: bool,
+    /// Stage 7: ссылки на `objects.domains` / `groups(domain)`, блокируемые на уровне SNI/HTTP Host.
+    #[serde(default)]
+    pub blocked_domain_objects: Vec<String>,
+    /// Stage 7: ссылки на `objects.domains` / `groups(domain)`, разрешённые (перекрывают блок-список).
+    #[serde(default)]
+    pub allowed_domain_objects: Vec<String>,
+    /// Stage 7: ссылки на `objects.urls` / `groups(url)` для L7 URL/Host-проверки.
+    #[serde(default)]
+    pub blocked_url_objects: Vec<String>,
+    /// Stage 7: ссылки на `objects.urls` / `groups(url)`, исключённые из L7-блокировки.
+    #[serde(default)]
+    pub allowed_url_objects: Vec<String>,
+}
+
+impl Default for IpsProfileConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            engine: IpsEngine::L7Guard,
+            fail_mode: IpsFailMode::Closed,
+            enforce_protocol_on_port: true,
+            block_tls_ech: false,
+            force_no_fastpath: false,
+            blocked_domain_objects: Vec::new(),
+            allowed_domain_objects: Vec::new(),
+            blocked_url_objects: Vec::new(),
+            allowed_url_objects: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -892,7 +921,7 @@ const fn default_max_delta_pct() -> u8 {
     35
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsProfileConfig {
     pub id: String,
@@ -906,6 +935,15 @@ pub struct DnsProfileConfig {
     pub strip_ech_svcb: bool,
     #[serde(default)]
     pub enable_dns_snoop_ip: bool,
+    /// Stage 7: ссылки на `objects.domains` / `groups(domain)`, блокируемые `NXDOMAIN + EDE 15`.
+    #[serde(default)]
+    pub blocked_domain_objects: Vec<String>,
+    /// Stage 7: ссылки на `objects.domains` / `groups(domain)`, разрешённые для профиля.
+    #[serde(default)]
+    pub allowed_domain_objects: Vec<String>,
+    /// Stage 7: ссылки на `objects.urls` / `groups(url)` (извлекаются домены для DNS-блокировки).
+    #[serde(default)]
+    pub blocked_url_objects: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1288,4 +1326,103 @@ pub struct DhcpRelayConfig {
     pub insert_option82: bool,
     #[serde(default)]
     pub circuit_id_prefix: String,
+}
+
+/// Статическая резервация IPv4 для локального сервера `Kea DHCPv4`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dhcpv4ReservationConfig {
+    pub mac: String,
+    pub ip: Ipv4Addr,
+    #[serde(default)]
+    pub hostname: Option<String>,
+}
+
+/// Декларативная подсеть и пул локального сервера `Kea DHCPv4`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dhcpv4SubnetConfig {
+    pub id: u32,
+    pub interface: String,
+    pub subnet: Ipv4Net,
+    pub pool_start: Ipv4Addr,
+    pub pool_end: Ipv4Addr,
+    #[serde(default)]
+    pub gateway: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub dns_servers: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub domain_name: Option<String>,
+    #[serde(default = "default_dhcp_valid_lft")]
+    pub valid_lifetime_sec: u32,
+    #[serde(default)]
+    pub reservations: Vec<Dhcpv4ReservationConfig>,
+}
+
+/// Статическая резервация IPv6 для локального сервера `Kea DHCPv6`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dhcpv6ReservationConfig {
+    pub duid_or_mac: String,
+    pub ip: Ipv6Addr,
+    #[serde(default)]
+    pub hostname: Option<String>,
+}
+
+/// Декларативная подсеть и пул локального сервера `Kea DHCPv6`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dhcpv6SubnetConfig {
+    pub id: u32,
+    pub interface: String,
+    pub subnet: Ipv6Net,
+    pub pool_start: Ipv6Addr,
+    pub pool_end: Ipv6Addr,
+    #[serde(default)]
+    pub dns_servers: Vec<Ipv6Addr>,
+    #[serde(default = "default_dhcp_valid_lft")]
+    pub valid_lifetime_sec: u32,
+    #[serde(default)]
+    pub reservations: Vec<Dhcpv6ReservationConfig>,
+}
+
+/// Декларативная конфигурация локального сервера `Kea DHCPv4 / DHCPv6` (пулы, резервации, лимиты).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpServerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub authoritative: bool,
+    #[serde(default = "default_dhcp_rate_limit")]
+    pub max_packets_per_client_per_sec: u32,
+    #[serde(default = "default_dhcp_max_leases")]
+    pub max_leases_per_subnet: u32,
+    #[serde(default)]
+    pub subnets4: Vec<Dhcpv4SubnetConfig>,
+    #[serde(default)]
+    pub subnets6: Vec<Dhcpv6SubnetConfig>,
+}
+
+const fn default_dhcp_valid_lft() -> u32 {
+    3600
+}
+const fn default_dhcp_rate_limit() -> u32 {
+    15
+}
+const fn default_dhcp_max_leases() -> u32 {
+    4096
+}
+
+impl Default for DhcpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            authoritative: true,
+            max_packets_per_client_per_sec: default_dhcp_rate_limit(),
+            max_leases_per_subnet: default_dhcp_max_leases(),
+            subnets4: Vec::new(),
+            subnets6: Vec::new(),
+        }
+    }
 }

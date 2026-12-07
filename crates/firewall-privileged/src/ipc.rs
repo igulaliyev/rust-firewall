@@ -8,21 +8,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use firewall_diag::{redact_text_secrets, sanitize_ansi_and_control, traceroute_mtr_pinned_ip};
 use firewall_netlink::{
     BRIDGE_DHCP_SNOOP_NFLOG_GROUP, ConntrackEntrySummary, ConntrackFilterSpec, CtNetlinkClient,
     GenlClient, NflogSocket, NftCompileEnv, NftNetlinkClient, NftraceEvent, NftraceFilter,
-    RtNetlinkClient, SetElemSpec, WgDeviceNetlinkSpec, build_bootstrap_lockdown_table,
-    compile_arp_table, compile_bridge_table, compile_policy_to_nft, truncate_ip_l3_l4,
-    uapi::{AF_INET, AF_INET6, IPS_ASSURED, IPS_CONFIRMED, TCP_CONNTRACK_ESTABLISHED},
+    RtNetlinkClient, RuleHitCounterDto, SetElemSpec, WgDeviceNetlinkSpec,
+    build_bootstrap_lockdown_table, compile_arp_table, compile_bridge_table, compile_policy_to_nft,
+    truncate_ip_l3_l4,
+    uapi::{
+        AF_INET, AF_INET6, IPS_ASSURED, IPS_CONFIRMED, NFPROTO_INET, TCP_CONNTRACK_ESTABLISHED,
+    },
 };
 use firewall_services::{
-    Bird2ControlClient, KeaControlClient, MultiWanHealthTracker, StrongSwanViciClient,
-    WanTransitionAction, build_icmpv6_ra_packet, extract_dhcpv4_giaddr, inject_dhcpv4_option82,
-    open_isolated_wan_probe_socket, probe_wan_icmp_isolated, render_bird2_config,
-    strip_dhcpv4_option82,
+    Bird2ControlClient, BirdLookingGlassQuery, KeaControlClient, MultiWanHealthTracker,
+    StrongSwanViciClient, WanTransitionAction, build_icmpv6_ra_packet, extract_dhcpv4_giaddr,
+    inject_dhcpv4_option82, open_isolated_wan_probe_socket, probe_wan_icmp_isolated,
+    render_bird2_config, strip_dhcpv4_option82,
 };
-use firewall_telemetry::{decode_ebpf_rtt_record, sd_notify};
+use firewall_telemetry::{SecurityEvent, decode_ebpf_rtt_record, sd_notify};
 use ipnet::IpNet;
+use packet_core::{
+    DEFAULT_COMMUNITY_ID_SEED, PROTO_TCP, PROTO_UDP, community_id_v1, parse_ipv4_nfq_slice,
+    parse_ipv6_nfq_slice, parse_tcp, parse_udp,
+};
 use policy_ir::{CtRuleLabel, PolicyIr};
 use rustix::net::sockopt::socket_peercred;
 use serde::{Deserialize, Serialize};
@@ -43,8 +51,9 @@ use crate::sysctl::{
 };
 use crate::trace_watchdog::{
     ActiveNfqHandoffConfig, DiagTelemetryDto, FULL_PAYLOAD_PCAP_COPY_RANGE, MAX_DIAG_PCAP_FRAMES,
-    MAX_DNS_SNOOP_IPS, MAX_FULL_PAYLOAD_PCAP_TTL_SECS, MAX_TC_RTT_SAMPLES,
-    PrivilegedRuntimeStatusDto, SharedDataplaneState, TraceWatchdog, VpnRuntimeStatusDto,
+    MAX_DNS_SNOOP_IPS, MAX_FULL_PAYLOAD_PCAP_TTL_SECS, MAX_KERNEL_SECURITY_EVENTS,
+    MAX_TC_RTT_SAMPLES, PrivilegedRuntimeStatusDto, SharedDataplaneState, Stage7PrivilegedData,
+    TraceWatchdog, VpnRuntimeStatusDto,
 };
 
 /// Максимальный размер одного JSON-кадра IPC (8 МиБ).
@@ -223,6 +232,48 @@ pub enum PrivilegedRequest {
     DrainNftraceEvents,
     /// Недеструктивный снимок VPN-подсистем (`WireGuard` GENL + `strongSwan` VICI `list-sas`).
     GetVpnRuntimeStatus,
+    /// Stage 7: Счётчики срабатываний правил из ядра (`NFT_MSG_GETRULE` + `NFTA_RULE_USERDATA`).
+    GetRuleCounters {
+        #[serde(default = "default_table_name")]
+        table_name: String,
+    },
+    /// Stage 7: Живые таблицы соседей ядра (`ARP` / `NDP` / `Bridge FDB` через `RTM_GETNEIGH`).
+    GetNeighbors,
+    /// Stage 7: Удаление активной аренды `Kea DHCPv4/v6` (`lease4-del` / `lease6-del`).
+    DeleteDhcpLease {
+        ip: IpAddr,
+    },
+    /// Stage 7: Таблицы маршрутов и правил RPDB ядра (`RTM_GETROUTE` + `RTM_GETRULE`).
+    GetKernelRouting {
+        #[serde(default)]
+        table_filter: Option<u32>,
+    },
+    /// Stage 7: Zero-Shell Traceroute / MTR с `CAP_NET_RAW` (`ICMP Time Exceeded`).
+    RunTraceroute {
+        target_ip: IpAddr,
+        #[serde(default)]
+        target_label: String,
+        #[serde(default = "default_trace_max_hops")]
+        max_hops: u8,
+        #[serde(default = "default_trace_probes")]
+        probes_per_hop: u8,
+        #[serde(default = "default_trace_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Stage 7: Безопасный read-only BIRD 2 Looking Glass (`bird.ctl`).
+    QueryBirdLookingGlass {
+        query: BirdLookingGlassQuery,
+    },
+}
+
+const fn default_trace_max_hops() -> u8 {
+    16
+}
+const fn default_trace_probes() -> u8 {
+    2
+}
+const fn default_trace_timeout_ms() -> u64 {
+    400
 }
 
 const fn default_ct_query_limit() -> usize {
@@ -268,6 +319,8 @@ pub enum PrivilegedResponse {
         nftrace_filter: Option<NftraceFilter>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vpn_status: Option<Box<VpnRuntimeStatusDto>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage7_data: Option<Box<Stage7PrivilegedData>>,
     },
     Error {
         message: String,
@@ -289,8 +342,71 @@ impl PrivilegedResponse {
             nftrace_events: None,
             nftrace_filter: None,
             vpn_status: None,
+            stage7_data: None,
         }
     }
+}
+
+type ParsedL3L4Tuple = (IpAddr, IpAddr, u8, Option<u16>, Option<u16>);
+
+/// Извлекает 5-кортеж `(src_ip, dst_ip, l4_proto, src_port, dst_port)` из сырого L3-пакета `NFLOG`.
+fn extract_l3_l4_tuple(raw_l3: &[u8]) -> Option<ParsedL3L4Tuple> {
+    let ver = raw_l3.first().map(|b| b >> 4)?;
+    let (src_ip, dst_ip, proto, l4) = if ver == 4 {
+        let (hdr, l4) = parse_ipv4_nfq_slice(raw_l3).ok()?;
+        (
+            IpAddr::V4(hdr.src_ip),
+            IpAddr::V4(hdr.dst_ip),
+            hdr.protocol,
+            l4,
+        )
+    } else if ver == 6 {
+        let (hdr, l4) = parse_ipv6_nfq_slice(raw_l3).ok()?;
+        (
+            IpAddr::V6(hdr.src_ip),
+            IpAddr::V6(hdr.dst_ip),
+            hdr.upper_layer_proto,
+            l4,
+        )
+    } else {
+        return None;
+    };
+    let (sp, dp) = match proto {
+        PROTO_TCP => parse_tcp(l4)
+            .ok()
+            .map_or((None, None), |t| (Some(t.src_port), Some(t.dst_port))),
+        PROTO_UDP => parse_udp(l4)
+            .ok()
+            .map_or((None, None), |u| (Some(u.src_port), Some(u.dst_port))),
+        132 if l4.len() >= 4 => (
+            Some(u16::from_be_bytes([l4[0], l4[1]])),
+            Some(u16::from_be_bytes([l4[2], l4[3]])),
+        ),
+        _ => (None, None),
+    };
+    Some((src_ip, dst_ip, proto, sp, dp))
+}
+
+/// Строит канонический `SecurityEvent` из события `NFLOG` (группа 10 ACL или группа 21 DAI/Rogue DHCP)
+/// и отправляет его неблокирующей датаграммой в `FW_TELEMETRY_SOCK` (best-effort).
+fn emit_kernel_security_event(
+    ring: &std::sync::Mutex<std::collections::VecDeque<SecurityEvent>>,
+    dgram_sock: Option<&std::os::unix::net::UnixDatagram>,
+    telemetry_sock_path: &Path,
+    ev: SecurityEvent,
+) {
+    if let Some(sock) = dgram_sock
+        && let Ok(bytes) = serde_json::to_vec(&ev)
+    {
+        let _ = sock.send_to(&bytes, telemetry_sock_path);
+    }
+    let mut q = ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while q.len() >= MAX_KERNEL_SECURITY_EVENTS {
+        q.pop_front();
+    }
+    q.push_back(ev);
 }
 
 /// Проверяет UID клиента на сокете `UnixStream` по списку `allowed_uids` через `SO_PEERCRED` (100% без `unsafe`).
@@ -733,11 +849,13 @@ pub async fn run_broker_server(cfg: BrokerConfig) -> Result<(), PrivilegedError>
     // по умолчанию строго 128B L3/L4 заголовков (0 байт L7), при активном `pcap_full_payload_until` (`DIAG-04`)
     // динамически расширяет `NFULA_CFG_MODE` до 16 KiB и автоматически сбрасывает обратно на 128B с очисткой буфера по TTL.
     {
-        let (pcap_buf_arc, full_until_arc) = {
+        let (pcap_buf_arc, full_until_arc, sec_events_arc, rule_verdicts_arc) = {
             let st = dp_state.lock().await;
             (
                 Arc::clone(&st.diag_pcap_frames),
                 Arc::clone(&st.pcap_full_payload_until),
+                Arc::clone(&st.kernel_security_events),
+                Arc::clone(&st.active_rule_verdicts),
             )
         };
         let _ = std::thread::Builder::new()
@@ -748,6 +866,14 @@ pub async fn run_broker_server(cfg: BrokerConfig) -> Result<(), PrivilegedError>
                 else {
                     return;
                 };
+                let telemetry_sock_path = std::env::var_os("FW_TELEMETRY_SOCK")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/run/firewall-telemetry/l7-guard.sock"));
+                let dgram = std::os::unix::net::UnixDatagram::unbound()
+                    .ok()
+                    .inspect(|s| {
+                        let _ = s.set_nonblocking(true);
+                    });
                 let mut rx = vec![0u8; 65_536];
                 let mut active_full_mode = false;
                 loop {
@@ -796,10 +922,76 @@ pub async fn run_broker_server(cfg: BrokerConfig) -> Result<(), PrivilegedError>
                             let ts_us = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+                            let ts_ms = ts_us / 1000;
                             let mut q = pcap_buf_arc
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             for ev in events {
+                                // Маршрутизируем ядерные ACL-вердикты (`NFLOG` group 10) в SecurityEventRing + SSE!
+                                if let Some((src_ip, dst_ip, proto, src_port, dst_port)) =
+                                    extract_l3_l4_tuple(&ev.raw_l3_packet)
+                                {
+                                    let pref = ev.prefix.trim();
+                                    let (rule_id, verdict, reason) =
+                                        if let Some(rid) = pref.strip_prefix("fw:") {
+                                            let rid_clean = rid.trim();
+                                            let v = rule_verdicts_arc
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .get(rid_clean)
+                                                .cloned()
+                                                .unwrap_or_else(|| "LOG".to_owned());
+                                            (
+                                                Some(rid_clean.to_owned()),
+                                                v,
+                                                Some("kernel_acl_nflog".to_owned()),
+                                            )
+                                        } else {
+                                            let v = if pref.to_ascii_lowercase().contains("drop")
+                                                || pref.to_ascii_lowercase().contains("deny")
+                                                || pref.to_ascii_lowercase().contains("bogon")
+                                            {
+                                                "DROP".to_owned()
+                                            } else {
+                                                "LOG".to_owned()
+                                            };
+                                            (
+                                                (!pref.is_empty()).then(|| pref.to_owned()),
+                                                v,
+                                                Some("kernel_nflog_group10".to_owned()),
+                                            )
+                                        };
+                                    let cid = community_id_v1(
+                                        DEFAULT_COMMUNITY_ID_SEED,
+                                        src_ip,
+                                        dst_ip,
+                                        proto,
+                                        src_port,
+                                        dst_port,
+                                    );
+                                    emit_kernel_security_event(
+                                        &sec_events_arc,
+                                        dgram.as_ref(),
+                                        &telemetry_sock_path,
+                                        SecurityEvent {
+                                            timestamp_utc_ms: ts_ms,
+                                            src_ip,
+                                            dst_ip,
+                                            proto,
+                                            src_port,
+                                            dst_port,
+                                            community_id: cid,
+                                            verdict,
+                                            rule_id,
+                                            reason,
+                                            sni: None,
+                                            alpn: None,
+                                            ja4: None,
+                                            ja4s: None,
+                                            ja4x: None,
+                                        },
+                                    );
+                                }
                                 let frame = if active_full_mode {
                                     ev.raw_l3_packet
                                 } else {
@@ -830,12 +1022,13 @@ pub async fn run_broker_server(cfg: BrokerConfig) -> Result<(), PrivilegedError>
     // Фоновый слушатель пассивного DHCP Snooping (`NFLOG` group 21 -> `@dai_bindings_v4` / `@ndp_bindings_v6`)
     // + периодический сброс просроченных динамических привязок DAI/NDP.
     {
-        let (bindings_arc, snoop_ctx_arc, nl_lock_arc) = {
+        let (bindings_arc, snoop_ctx_arc, nl_lock_arc, dai_sec_arc) = {
             let st = dp_state.lock().await;
             (
                 Arc::clone(&st.bridge_bindings),
                 Arc::clone(&st.bridge_snoop_ctx),
                 Arc::clone(&st.netlink_lock),
+                Arc::clone(&st.kernel_security_events),
             )
         };
         let bindings_snoop = Arc::clone(&bindings_arc);
@@ -851,6 +1044,14 @@ pub async fn run_broker_server(cfg: BrokerConfig) -> Result<(), PrivilegedError>
                 ) else {
                     return;
                 };
+                let telemetry_sock_path = std::env::var_os("FW_TELEMETRY_SOCK")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/run/firewall-telemetry/l7-guard.sock"));
+                let dgram = std::os::unix::net::UnixDatagram::unbound()
+                    .ok()
+                    .inspect(|s| {
+                        let _ = s.set_nonblocking(true);
+                    });
                 let mut rx = vec![0u8; 65_536];
                 let sysfs_dir = PathBuf::from("/sys/class/net");
                 loop {
@@ -868,15 +1069,60 @@ pub async fn run_broker_server(cfg: BrokerConfig) -> Result<(), PrivilegedError>
                             if profiles.is_empty() {
                                 continue;
                             }
-                            let now_unix = SystemTime::now()
+                            let now_ms = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
-                                .map_or(0, |d| d.as_secs());
+                                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                            let now_unix = now_ms / 1000;
                             let mut combined = firewall_services::BindingSyncDiff::default();
                             {
                                 let mut table = bindings_snoop
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 for ev in &events {
+                                    let pref = ev.prefix.trim();
+                                    if pref.contains("ROGUE")
+                                        || pref.contains("DAI")
+                                        || pref.contains("RA_GUARD")
+                                    {
+                                        let (src_ip, dst_ip, proto, sp, dp) =
+                                            extract_l3_l4_tuple(&ev.raw_l3_packet).unwrap_or((
+                                                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                                                IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
+                                                PROTO_UDP,
+                                                Some(67),
+                                                Some(68),
+                                            ));
+                                        let cid = community_id_v1(
+                                            DEFAULT_COMMUNITY_ID_SEED,
+                                            src_ip,
+                                            dst_ip,
+                                            proto,
+                                            sp,
+                                            dp,
+                                        );
+                                        emit_kernel_security_event(
+                                            &dai_sec_arc,
+                                            dgram.as_ref(),
+                                            &telemetry_sock_path,
+                                            SecurityEvent {
+                                                timestamp_utc_ms: now_ms,
+                                                src_ip,
+                                                dst_ip,
+                                                proto,
+                                                src_port: sp,
+                                                dst_port: dp,
+                                                community_id: cid,
+                                                verdict: "DROP".to_owned(),
+                                                rule_id: Some("l2-dai-dhcp-guard".to_owned()),
+                                                reason: Some(format!("l2_alert:{pref}")),
+                                                sni: None,
+                                                alpn: None,
+                                                ja4: None,
+                                                ja4s: None,
+                                                ja4x: None,
+                                            },
+                                        );
+                                    }
                                     combined.merge(process_trusted_dhcp_nflog_event(
                                         ev, &profiles, &mut table, now_unix, &sysfs_dir,
                                     ));
@@ -1682,6 +1928,22 @@ async fn process_request_inner(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         *snoop_ctx = (table_name.clone(), ir.bridge_profiles.clone());
+                    }
+                    {
+                        let mut verdicts = st
+                            .active_rule_verdicts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        verdicts.clear();
+                        for r in &ir.rules {
+                            let label = match r.action {
+                                firewall_config::RuleAction::Allow => "ALLOW",
+                                firewall_config::RuleAction::Deny => "DENY",
+                                firewall_config::RuleAction::Drop => "DROP",
+                                firewall_config::RuleAction::Reject => "REJECT",
+                            };
+                            verdicts.insert(r.id.clone(), label.to_owned());
+                        }
                     }
                     st.last_ir = Some(*ir);
                     st.last_env = Some(*env);
@@ -2522,6 +2784,7 @@ async fn process_request_inner(
                 nftrace_events: None,
                 nftrace_filter: None,
                 vpn_status: None,
+                stage7_data: None,
             }
         }
         PrivilegedRequest::DrainPcapFrames => {
@@ -2563,6 +2826,7 @@ async fn process_request_inner(
                 nftrace_events: None,
                 nftrace_filter: None,
                 vpn_status: None,
+                stage7_data: None,
             }
         }
         PrivilegedRequest::SetPcapFullPayload { enabled, ttl_secs } => {
@@ -2719,6 +2983,7 @@ async fn process_request_inner(
                     nftrace_events: None,
                     nftrace_filter: None,
                     vpn_status: None,
+                    stage7_data: None,
                 },
                 Ok(Err(e)) => PrivilegedResponse::Error {
                     message: e.to_string(),
@@ -2771,6 +3036,15 @@ async fn process_request_inner(
                     Some(cfg) if !cfg.queue_ids.is_empty() => (true, cfg.queue_ids.len()),
                     _ => (false, 0),
                 };
+                let recent_security_events: Vec<SecurityEvent> = st
+                    .kernel_security_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .rev()
+                    .take(256)
+                    .cloned()
+                    .collect();
                 (
                     PrivilegedRuntimeStatusDto {
                         wan_gateways,
@@ -2778,6 +3052,8 @@ async fn process_request_inner(
                         bird_reachable: false,
                         bird_protocols: Vec::new(),
                         kea_leases: Vec::new(),
+                        kea6_leases: Vec::new(),
+                        recent_security_events,
                         dai_bindings_v4_count: dai_v4,
                         ndp_bindings_v6_count: ndp_v6,
                         xdp_active_gen,
@@ -2798,38 +3074,53 @@ async fn process_request_inner(
                     st.last_ir.is_some(),
                 )
             };
-            let (bird_reachable, bird_protocols, kea_leases) = tokio::task::spawn_blocking(|| {
-                let bird_sock = std::env::var_os("FIREWALL_BIRD_SOCK")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("/run/bird/bird.ctl"));
-                let (bird_ok, bird_lines) = if bird_sock.exists() {
-                    match Bird2ControlClient::new(&bird_sock).show_protocols_all() {
-                        Ok(reply) => (true, reply.lines.into_iter().take(128).collect()),
-                        Err(_) => (false, Vec::new()),
-                    }
-                } else {
-                    (false, Vec::new())
-                };
-                let kea_sock = std::env::var_os("FIREWALL_KEA4_SOCK")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("/run/kea/kea4-ctrl-socket"));
-                let leases = if kea_sock.exists() {
-                    KeaControlClient::new(&kea_sock)
-                        .list_leases4()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .take(256)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (bird_ok, bird_lines, leases)
-            })
-            .await
-            .unwrap_or((false, Vec::new(), Vec::new()));
+            let (bird_reachable, bird_protocols, kea_leases, kea6_leases) =
+                tokio::task::spawn_blocking(|| {
+                    let bird_sock = std::env::var_os("FIREWALL_BIRD_SOCK")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/run/bird/bird.ctl"));
+                    let (bird_ok, bird_lines) = if bird_sock.exists() {
+                        match Bird2ControlClient::new(&bird_sock).show_protocols_all() {
+                            Ok(reply) => (true, reply.lines.into_iter().take(128).collect()),
+                            Err(_) => (false, Vec::new()),
+                        }
+                    } else {
+                        (false, Vec::new())
+                    };
+                    let kea_sock = std::env::var_os("FIREWALL_KEA4_SOCK")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/run/kea/kea4-ctrl-socket"));
+                    let leases = if kea_sock.exists() {
+                        KeaControlClient::new(&kea_sock)
+                            .list_leases4()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .take(256)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let kea6_sock = std::env::var_os("FIREWALL_KEA6_SOCK")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/run/kea/kea6-ctrl-socket"));
+                    let leases6 = if kea6_sock.exists() {
+                        KeaControlClient::new(&kea6_sock)
+                            .list_leases6()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .take(256)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (bird_ok, bird_lines, leases, leases6)
+                })
+                .await
+                .unwrap_or((false, Vec::new(), Vec::new(), Vec::new()));
             dto.bird_reachable = bird_reachable;
             dto.bird_protocols = bird_protocols;
             dto.kea_leases = kea_leases;
+            dto.kea6_leases = kea6_leases;
             PrivilegedResponse::Ok {
                 detail: "runtime status snapshot".to_owned(),
                 ct_deleted: 0,
@@ -2843,6 +3134,7 @@ async fn process_request_inner(
                 nftrace_events: None,
                 nftrace_filter: None,
                 vpn_status: None,
+                stage7_data: None,
             }
         }
         PrivilegedRequest::QueryConntrack { filter, limit } => {
@@ -2876,6 +3168,7 @@ async fn process_request_inner(
                     nftrace_events: None,
                     nftrace_filter: None,
                     vpn_status: None,
+                    stage7_data: None,
                 },
                 Ok(Err(e)) => PrivilegedResponse::Error {
                     message: e.to_string(),
@@ -2938,6 +3231,7 @@ async fn process_request_inner(
                 nftrace_events: Some(events),
                 nftrace_filter: st.nftrace_filter.clone(),
                 vpn_status: None,
+                stage7_data: None,
             }
         }
         PrivilegedRequest::GetVpnRuntimeStatus => {
@@ -3017,6 +3311,315 @@ async fn process_request_inner(
                 nftrace_events: None,
                 nftrace_filter: None,
                 vpn_status: Some(Box::new(vpn_dto)),
+                stage7_data: None,
+            }
+        }
+        PrivilegedRequest::GetRuleCounters { table_name } => {
+            let (nl_lock, fallback_rule_ids, boot_lockdown, nftrace_active, has_active_policy) = {
+                let st = dp_state.lock().await;
+                let ids: Vec<String> = st
+                    .last_ir
+                    .as_ref()
+                    .map(|ir| ir.rules.iter().map(|r| r.id.clone()).collect())
+                    .unwrap_or_default();
+                (
+                    Arc::clone(&st.netlink_lock),
+                    ids,
+                    st.boot_lockdown_active,
+                    st.nftrace_active,
+                    st.last_ir.is_some(),
+                )
+            };
+            let counters = tokio::task::spawn_blocking(move || {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match NftNetlinkClient::open()
+                    .and_then(|mut c| c.dump_rule_counters(&table_name, NFPROTO_INET))
+                {
+                    Ok(list) => list,
+                    Err(_) => fallback_rule_ids
+                        .into_iter()
+                        .map(|rule_id| RuleHitCounterDto {
+                            rule_id,
+                            kind: "acl".to_owned(),
+                            packets: 0,
+                            bytes: 0,
+                        })
+                        .collect(),
+                }
+            })
+            .await
+            .unwrap_or_default();
+            PrivilegedResponse::Ok {
+                detail: format!("dumped {} nft rule counters", counters.len()),
+                ct_deleted: 0,
+                boot_lockdown,
+                nftrace_active,
+                has_active_policy,
+                diag_telemetry: None,
+                conntrack_entries: None,
+                ct_total_matched: None,
+                runtime_status: None,
+                nftrace_events: None,
+                nftrace_filter: None,
+                vpn_status: None,
+                stage7_data: Some(Box::new(Stage7PrivilegedData::RuleCounters { counters })),
+            }
+        }
+        PrivilegedRequest::GetNeighbors => {
+            let (nl_lock, boot_lockdown, nftrace_active, has_active_policy) = {
+                let st = dp_state.lock().await;
+                (
+                    Arc::clone(&st.netlink_lock),
+                    st.boot_lockdown_active,
+                    st.nftrace_active,
+                    st.last_ir.is_some(),
+                )
+            };
+            let neighbors = tokio::task::spawn_blocking(move || {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                RtNetlinkClient::open()
+                    .and_then(|mut rt| rt.list_neighbors())
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            PrivilegedResponse::Ok {
+                detail: format!("dumped {} kernel neighbor/FDB entries", neighbors.len()),
+                ct_deleted: 0,
+                boot_lockdown,
+                nftrace_active,
+                has_active_policy,
+                diag_telemetry: None,
+                conntrack_entries: None,
+                ct_total_matched: None,
+                runtime_status: None,
+                nftrace_events: None,
+                nftrace_filter: None,
+                vpn_status: None,
+                stage7_data: Some(Box::new(Stage7PrivilegedData::Neighbors { neighbors })),
+            }
+        }
+        PrivilegedRequest::DeleteDhcpLease { ip } => {
+            let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                match ip {
+                    IpAddr::V4(v4) => {
+                        let kea_sock = std::env::var_os("FIREWALL_KEA4_SOCK")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("/run/kea/kea4-ctrl-socket"));
+                        if !kea_sock.exists() {
+                            return Err("Kea DHCPv4 control socket is not active".to_owned());
+                        }
+                        KeaControlClient::new(&kea_sock)
+                            .delete_lease4(v4)
+                            .map_err(|e| e.to_string())
+                    }
+                    IpAddr::V6(v6) => {
+                        let kea6_sock = std::env::var_os("FIREWALL_KEA6_SOCK")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("/run/kea/kea6-ctrl-socket"));
+                        if !kea6_sock.exists() {
+                            return Err("Kea DHCPv6 control socket is not active".to_owned());
+                        }
+                        KeaControlClient::new(&kea6_sock)
+                            .delete_lease6(v6)
+                            .map_err(|e| e.to_string())
+                    }
+                }
+            })
+            .await;
+            let st = dp_state.lock().await;
+            match res {
+                Ok(Ok(())) => {
+                    PrivilegedResponse::basic_ok(format!("deleted DHCP lease {ip}"), 0, &st)
+                }
+                Ok(Err(e)) => PrivilegedResponse::Error { message: e },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("spawn_blocking error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::GetKernelRouting { table_filter } => {
+            let (nl_lock, boot_lockdown, nftrace_active, has_active_policy) = {
+                let st = dp_state.lock().await;
+                (
+                    Arc::clone(&st.netlink_lock),
+                    st.boot_lockdown_active,
+                    st.nftrace_active,
+                    st.last_ir.is_some(),
+                )
+            };
+            let (routes, rpdb_rules) = tokio::task::spawn_blocking(move || {
+                let _guard = nl_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match RtNetlinkClient::open() {
+                    Ok(mut rt) => (
+                        rt.dump_routes(table_filter).unwrap_or_default(),
+                        rt.dump_rpdb_rules().unwrap_or_default(),
+                    ),
+                    Err(_) => (Vec::new(), Vec::new()),
+                }
+            })
+            .await
+            .unwrap_or_default();
+            PrivilegedResponse::Ok {
+                detail: format!(
+                    "dumped {} kernel routes and {} RPDB rules",
+                    routes.len(),
+                    rpdb_rules.len()
+                ),
+                ct_deleted: 0,
+                boot_lockdown,
+                nftrace_active,
+                has_active_policy,
+                diag_telemetry: None,
+                conntrack_entries: None,
+                ct_total_matched: None,
+                runtime_status: None,
+                nftrace_events: None,
+                nftrace_filter: None,
+                vpn_status: None,
+                stage7_data: Some(Box::new(Stage7PrivilegedData::KernelRouting {
+                    routes,
+                    rpdb_rules,
+                })),
+            }
+        }
+        PrivilegedRequest::RunTraceroute {
+            target_ip,
+            target_label,
+            max_hops,
+            probes_per_hop,
+            timeout_ms,
+        } => {
+            let (boot_lockdown, nftrace_active, has_active_policy) = {
+                let st = dp_state.lock().await;
+                (
+                    st.boot_lockdown_active,
+                    st.nftrace_active,
+                    st.last_ir.is_some(),
+                )
+            };
+            let label = if target_label.trim().is_empty() {
+                target_ip.to_string()
+            } else {
+                target_label
+            };
+            let res = tokio::task::spawn_blocking(move || {
+                traceroute_mtr_pinned_ip(target_ip, &label, max_hops, probes_per_hop, timeout_ms)
+            })
+            .await;
+            match res {
+                Ok(Ok(report)) => PrivilegedResponse::Ok {
+                    detail: format!(
+                        "traceroute to {} completed ({} hops, reached={})",
+                        report.resolved_ip,
+                        report.hops.len(),
+                        report.reached
+                    ),
+                    ct_deleted: 0,
+                    boot_lockdown,
+                    nftrace_active,
+                    has_active_policy,
+                    diag_telemetry: None,
+                    conntrack_entries: None,
+                    ct_total_matched: None,
+                    runtime_status: None,
+                    nftrace_events: None,
+                    nftrace_filter: None,
+                    vpn_status: None,
+                    stage7_data: Some(Box::new(Stage7PrivilegedData::Traceroute { report })),
+                },
+                Ok(Err(e)) => PrivilegedResponse::Error { message: e },
+                Err(e) => PrivilegedResponse::Error {
+                    message: format!("traceroute task error: {e}"),
+                },
+            }
+        }
+        PrivilegedRequest::QueryBirdLookingGlass { query } => {
+            let (boot_lockdown, nftrace_active, has_active_policy) = {
+                let st = dp_state.lock().await;
+                (
+                    st.boot_lockdown_active,
+                    st.nftrace_active,
+                    st.last_ir.is_some(),
+                )
+            };
+            let cmd = match query.to_safe_bird_command() {
+                Ok(c) => c,
+                Err(e) => {
+                    return PrivilegedResponse::Error {
+                        message: e.to_string(),
+                    };
+                }
+            };
+            let cmd_clone = cmd.clone();
+            let lg_res = tokio::task::spawn_blocking(move || {
+                let bird_sock = std::env::var_os("FIREWALL_BIRD_SOCK")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/run/bird/bird.ctl"));
+                if !bird_sock.exists() {
+                    return Stage7PrivilegedData::BirdLookingGlass {
+                        available: false,
+                        command: cmd_clone,
+                        code: 0,
+                        lines: Vec::new(),
+                        detail:
+                            "BIRD 2 control socket (/run/bird/bird.ctl) is not active on this node."
+                                .to_owned(),
+                    };
+                }
+                match Bird2ControlClient::new(&bird_sock).query_looking_glass(&query) {
+                    Ok(reply) => {
+                        let sanitized: Vec<String> = reply
+                            .lines
+                            .into_iter()
+                            .take(512)
+                            .map(|l| redact_text_secrets(&sanitize_ansi_and_control(&l)))
+                            .collect();
+                        Stage7PrivilegedData::BirdLookingGlass {
+                            available: true,
+                            command: cmd_clone,
+                            code: reply.code,
+                            lines: sanitized,
+                            detail: "ok".to_owned(),
+                        }
+                    }
+                    Err(e) => Stage7PrivilegedData::BirdLookingGlass {
+                        available: false,
+                        command: cmd_clone,
+                        code: 0,
+                        lines: Vec::new(),
+                        detail: sanitize_ansi_and_control(&e.to_string()),
+                    },
+                }
+            })
+            .await
+            .unwrap_or(Stage7PrivilegedData::BirdLookingGlass {
+                available: false,
+                command: cmd,
+                code: 0,
+                lines: Vec::new(),
+                detail: "BIRD 2 task failed".to_owned(),
+            });
+            PrivilegedResponse::Ok {
+                detail: "bird2 looking glass query completed".to_owned(),
+                ct_deleted: 0,
+                boot_lockdown,
+                nftrace_active,
+                has_active_policy,
+                diag_telemetry: None,
+                conntrack_entries: None,
+                ct_total_matched: None,
+                runtime_status: None,
+                nftrace_events: None,
+                nftrace_filter: None,
+                vpn_status: None,
+                stage7_data: Some(Box::new(lg_res)),
             }
         }
         PrivilegedRequest::EnablePwruTrace {

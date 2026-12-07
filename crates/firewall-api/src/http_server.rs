@@ -1,15 +1,15 @@
 //! HTTP/1.1 REST Control Plane, потоковый разбор запросов, аутентифицированный mTLS UDS,
 //! SSE `/api/v1/events/stream` с мгновенным обрывом при отзыве, `DualBindListenerManager` и SPA (`ui/gateway-ui/dist`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest;
 use base64::Engine as _;
@@ -36,21 +36,32 @@ use firewall_crypto::{
 };
 use firewall_diag::{
     DiagnosticEventMeta, FilterAst, FullPayloadCaptureGrant, HeadersOnlyPcapRing, SsrfPolicy,
-    build_sanitized_support_bundle, check_bridge_netfilter_disabled, icmp_ping_unprivileged_async,
-    run_sysctl_self_check, tcping_pinned,
+    TracerouteReportDto, build_sanitized_support_bundle, check_bridge_netfilter_disabled,
+    icmp_ping_unprivileged_async, resolve_and_pin_target_async, run_sysctl_self_check,
+    tcping_pinned, traceroute_mtr_pinned_ip, validate_probe_ip,
+};
+use firewall_dns_proxy::{
+    DNS_FLAG_AA, DNS_FLAG_AD, DNS_FLAG_CD, DNS_FLAG_RA, DNS_FLAG_RD, DNS_FLAG_TC, DNS_TYPE_A,
+    DNS_TYPE_AAAA, DNS_TYPE_CNAME, DNS_TYPE_DNSKEY, DNS_TYPE_DS, DNS_TYPE_HTTPS, DNS_TYPE_MX,
+    DNS_TYPE_NS, DNS_TYPE_OPT, DNS_TYPE_PTR, DNS_TYPE_RRSIG, DNS_TYPE_SOA, DNS_TYPE_SRV,
+    DNS_TYPE_SVCB, ParsedDnsRr, SafeRustRecursor, build_iterative_edns0_query,
+    decode_uncompressed_dns_name, extract_ede_option, parse_dnskey_rdata, parse_ds_rdata,
+    parse_full_dns_packet, parse_rrsig_rdata, parse_soa_rdata, query_tcp_dns,
 };
 use firewall_ha::{ForcePromoteRequest, HaNodeState, HaStateMachine};
 use firewall_l7_guard::tls_quic_ja4::{
     decrypt_and_parse_quic_initial, parse_tls_record_client_hello,
 };
 use firewall_netlink::{
-    ConntrackEntrySummary, ConntrackFilterSpec, NftCompileEnv, NftraceFilter, RtNetlinkClient,
+    ConntrackEntrySummary, ConntrackFilterSpec, KernelRouteEntryDto, KernelRpdbRuleDto,
+    NeighborEntryDto, NftCompileEnv, NftraceFilter, RtNetlinkClient, RuleHitCounterDto,
     uapi::RT_SCOPE_UNIVERSE,
 };
 use firewall_privileged::{
-    DiagTelemetryDto, VpnRuntimeStatusDto, plan_boot_lockdown, plan_policy_sysctls,
-    read_total_ram_mb,
+    DiagTelemetryDto, Stage7PrivilegedData, VpnRuntimeStatusDto, plan_boot_lockdown,
+    plan_policy_sysctls, read_total_ram_mb,
 };
+use firewall_services::BirdLookingGlassQuery;
 use firewall_telemetry::{
     AuditRing, InterfacePrometheusMetric, InterfaceRateTracker, SecurityEvent,
     TelemetryMetricsSnapshot, collect_sysfs_interface_counters, collect_system_health,
@@ -74,7 +85,7 @@ use rustls::{RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::{TcpListener, UdpSocket, UnixListener};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
@@ -581,6 +592,40 @@ pub trait ControlPlaneBackend: Clone + Send + Sync + 'static {
         generate_psk: bool,
         tunnel_interface: Option<String>,
     ) -> impl Future<Output = Result<WgGeneratedMaterialDto, BackendError>> + Send;
+
+    fn get_rule_counters(
+        &self,
+    ) -> impl Future<Output = Result<Vec<RuleHitCounterDto>, BackendError>> + Send;
+
+    fn get_neighbors(
+        &self,
+    ) -> impl Future<Output = Result<Vec<NeighborEntryDto>, BackendError>> + Send;
+
+    fn delete_dhcp_lease(
+        &self,
+        ip: IpAddr,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn get_kernel_routing(
+        &self,
+        table_filter: Option<u32>,
+    ) -> impl Future<
+        Output = Result<(Vec<KernelRouteEntryDto>, Vec<KernelRpdbRuleDto>), BackendError>,
+    > + Send;
+
+    fn run_traceroute(
+        &self,
+        target_ip: IpAddr,
+        target_label: String,
+        max_hops: u8,
+        probes_per_hop: u8,
+        timeout_ms: u64,
+    ) -> impl Future<Output = Result<TracerouteReportDto, BackendError>> + Send;
+
+    fn query_bird_looking_glass(
+        &self,
+        query: BirdLookingGlassQuery,
+    ) -> impl Future<Output = Result<Stage7PrivilegedData, BackendError>> + Send;
 }
 
 /// Боевой бэкенд `firewall-api`, проксирующий все запросы к `firewall-agent` по асинхронному UDS.
@@ -1534,6 +1579,109 @@ impl ControlPlaneBackend for AgentRpcBackend {
             Ok(_) => Err(BackendError::Internal(
                 "missing wg_material in agent response".to_owned(),
             )),
+            Err(e) => Err(BackendError::Unavailable(e.to_string())),
+        }
+    }
+
+    async fn get_rule_counters(&self) -> Result<Vec<RuleHitCounterDto>, BackendError> {
+        match send_agent_rpc_async(&self.agent_sock, &AgentRequest::GetRuleCounters).await {
+            Ok(AgentResponse::Ok { stage7_data, .. }) => match stage7_data.map(|b| *b) {
+                Some(Stage7PrivilegedData::RuleCounters { counters }) => Ok(counters),
+                _ => Ok(Vec::new()),
+            },
+            Ok(AgentResponse::Error { message }) => Err(BackendError::BadRequest(message)),
+            Err(e) => Err(BackendError::Unavailable(e.to_string())),
+        }
+    }
+
+    async fn get_neighbors(&self) -> Result<Vec<NeighborEntryDto>, BackendError> {
+        match send_agent_rpc_async(&self.agent_sock, &AgentRequest::GetNeighbors).await {
+            Ok(AgentResponse::Ok { stage7_data, .. }) => match stage7_data.map(|b| *b) {
+                Some(Stage7PrivilegedData::Neighbors { neighbors }) => Ok(neighbors),
+                _ => Ok(Vec::new()),
+            },
+            Ok(AgentResponse::Error { message }) => Err(BackendError::BadRequest(message)),
+            Err(e) => Err(BackendError::Unavailable(e.to_string())),
+        }
+    }
+
+    async fn delete_dhcp_lease(&self, ip: IpAddr) -> Result<(), BackendError> {
+        match send_agent_rpc_async(&self.agent_sock, &AgentRequest::DeleteDhcpLease { ip }).await {
+            Ok(AgentResponse::Ok { .. }) => Ok(()),
+            Ok(AgentResponse::Error { message }) => Err(BackendError::BadRequest(message)),
+            Err(e) => Err(BackendError::Unavailable(e.to_string())),
+        }
+    }
+
+    async fn get_kernel_routing(
+        &self,
+        table_filter: Option<u32>,
+    ) -> Result<(Vec<KernelRouteEntryDto>, Vec<KernelRpdbRuleDto>), BackendError> {
+        match send_agent_rpc_async(
+            &self.agent_sock,
+            &AgentRequest::GetKernelRouting { table_filter },
+        )
+        .await
+        {
+            Ok(AgentResponse::Ok { stage7_data, .. }) => match stage7_data.map(|b| *b) {
+                Some(Stage7PrivilegedData::KernelRouting { routes, rpdb_rules }) => {
+                    Ok((routes, rpdb_rules))
+                }
+                _ => Ok((Vec::new(), Vec::new())),
+            },
+            Ok(AgentResponse::Error { message }) => Err(BackendError::BadRequest(message)),
+            Err(e) => Err(BackendError::Unavailable(e.to_string())),
+        }
+    }
+
+    async fn run_traceroute(
+        &self,
+        target_ip: IpAddr,
+        target_label: String,
+        max_hops: u8,
+        probes_per_hop: u8,
+        timeout_ms: u64,
+    ) -> Result<TracerouteReportDto, BackendError> {
+        match send_agent_rpc_async(
+            &self.agent_sock,
+            &AgentRequest::RunTraceroute {
+                target_ip,
+                target_label,
+                max_hops,
+                probes_per_hop,
+                timeout_ms,
+            },
+        )
+        .await
+        {
+            Ok(AgentResponse::Ok { stage7_data, .. }) => match stage7_data.map(|b| *b) {
+                Some(Stage7PrivilegedData::Traceroute { report }) => Ok(report),
+                _ => Err(BackendError::Internal(
+                    "missing traceroute report in agent response".to_owned(),
+                )),
+            },
+            Ok(AgentResponse::Error { message }) => Err(BackendError::BadRequest(message)),
+            Err(e) => Err(BackendError::Unavailable(e.to_string())),
+        }
+    }
+
+    async fn query_bird_looking_glass(
+        &self,
+        query: BirdLookingGlassQuery,
+    ) -> Result<Stage7PrivilegedData, BackendError> {
+        match send_agent_rpc_async(
+            &self.agent_sock,
+            &AgentRequest::QueryBirdLookingGlass { query },
+        )
+        .await
+        {
+            Ok(AgentResponse::Ok { stage7_data, .. }) => match stage7_data.map(|b| *b) {
+                Some(data @ Stage7PrivilegedData::BirdLookingGlass { .. }) => Ok(data),
+                _ => Err(BackendError::Internal(
+                    "missing bird looking glass data in agent response".to_owned(),
+                )),
+            },
+            Ok(AgentResponse::Error { message }) => Err(BackendError::BadRequest(message)),
             Err(e) => Err(BackendError::Unavailable(e.to_string())),
         }
     }
@@ -2642,6 +2790,101 @@ where
         )
         .map_err(BackendError::from_agent_draft_message)
     }
+
+    async fn get_rule_counters(&self) -> Result<Vec<RuleHitCounterDto>, BackendError> {
+        let mut guard = self.inner.lock().await;
+        guard
+            .executor
+            .get_rule_counters()
+            .map_err(|e| BackendError::BadRequest(e.to_string()))
+    }
+
+    async fn get_neighbors(&self) -> Result<Vec<NeighborEntryDto>, BackendError> {
+        let from_exec = {
+            let mut guard = self.inner.lock().await;
+            guard.executor.get_neighbors().unwrap_or_default()
+        };
+        if !from_exec.is_empty() {
+            return Ok(from_exec);
+        }
+        let fallback = tokio::task::spawn_blocking(|| {
+            RtNetlinkClient::open()
+                .and_then(|mut rt| rt.list_neighbors())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        Ok(fallback)
+    }
+
+    async fn delete_dhcp_lease(&self, ip: IpAddr) -> Result<(), BackendError> {
+        let mut guard = self.inner.lock().await;
+        guard
+            .executor
+            .delete_dhcp_lease(ip)
+            .map_err(|e| BackendError::BadRequest(e.to_string()))
+    }
+
+    async fn get_kernel_routing(
+        &self,
+        table_filter: Option<u32>,
+    ) -> Result<(Vec<KernelRouteEntryDto>, Vec<KernelRpdbRuleDto>), BackendError> {
+        let (routes, rules) = {
+            let mut guard = self.inner.lock().await;
+            guard
+                .executor
+                .get_kernel_routing(table_filter)
+                .unwrap_or_default()
+        };
+        if !routes.is_empty() || !rules.is_empty() {
+            return Ok((routes, rules));
+        }
+        let fallback = tokio::task::spawn_blocking(move || {
+            RtNetlinkClient::open()
+                .map(|mut rt| {
+                    let r = rt.dump_routes(table_filter).unwrap_or_default();
+                    let rl = rt.dump_rpdb_rules().unwrap_or_default();
+                    (r, rl)
+                })
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        Ok(fallback)
+    }
+
+    async fn run_traceroute(
+        &self,
+        target_ip: IpAddr,
+        target_label: String,
+        max_hops: u8,
+        probes_per_hop: u8,
+        timeout_ms: u64,
+    ) -> Result<TracerouteReportDto, BackendError> {
+        tokio::task::spawn_blocking(move || {
+            traceroute_mtr_pinned_ip(
+                target_ip,
+                &target_label,
+                max_hops,
+                probes_per_hop,
+                timeout_ms,
+            )
+            .map_err(|e| BackendError::BadRequest(e.to_string()))
+        })
+        .await
+        .map_err(|e| BackendError::Internal(format!("traceroute task error: {e}")))?
+    }
+
+    async fn query_bird_looking_glass(
+        &self,
+        query: BirdLookingGlassQuery,
+    ) -> Result<Stage7PrivilegedData, BackendError> {
+        let mut guard = self.inner.lock().await;
+        guard
+            .executor
+            .query_bird_looking_glass(&query)
+            .map_err(|e| BackendError::BadRequest(e.to_string()))
+    }
 }
 
 impl<E: DataplaneExecutor, H: HardwareSecurityModule> InProcessBackend<E, H> {
@@ -3311,6 +3554,8 @@ struct SimulateReq {
     draft_id: Option<String>,
     #[serde(default)]
     candidate_config: Option<Box<FirewallConfig>>,
+    #[serde(default)]
+    eval_unix_sec: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -3349,6 +3594,64 @@ struct DecisionsQueryReq {
     filter: Option<FilterAst>,
     #[serde(default = "default_pcap_frames_limit")]
     limit: usize,
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    rule_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteDhcpLeaseReq {
+    ip: IpAddr,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TracerouteLookingGlassReq {
+    target: String,
+    #[serde(default = "default_lg_max_hops")]
+    max_hops: u8,
+    #[serde(default = "default_lg_probes")]
+    probes_per_hop: u8,
+    #[serde(default = "default_lg_tr_timeout_ms")]
+    timeout_ms: u64,
+}
+
+const fn default_lg_max_hops() -> u8 {
+    16
+}
+const fn default_lg_probes() -> u8 {
+    2
+}
+const fn default_lg_tr_timeout_ms() -> u64 {
+    400
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsLookingGlassReq {
+    qname: String,
+    #[serde(default = "default_dns_lg_qtype")]
+    qtype: String,
+    #[serde(default = "default_dns_lg_mode")]
+    mode: String,
+    #[serde(default)]
+    server: Option<String>,
+    #[serde(default = "default_true_api")]
+    dnssec_do: bool,
+    #[serde(default = "default_probe_timeout_ms")]
+    timeout_ms: u64,
+}
+
+fn default_dns_lg_qtype() -> String {
+    "A".to_owned()
+}
+fn default_dns_lg_mode() -> String {
+    "upstream".to_owned()
+}
+const fn default_true_api() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -6252,13 +6555,45 @@ async fn route_http_request<B: ControlPlaneBackend>(
                 );
             }
             let limit = qreq.limit.clamp(1, 500);
-            let file_metrics = read_live_telemetry_file();
-            let all_events: Vec<SecurityEvent> =
-                file_metrics.map(|f| f.recent_events).unwrap_or_default();
+            let mut all_events = collect_merged_security_events_raw(&backend).await;
+            state
+                .with_ref(|st| {
+                    if let Some(cp) = st.crypto_pan.as_ref() {
+                        anonymize_security_events(&mut all_events, cp);
+                    }
+                })
+                .await;
+            let verdict_filter = qreq
+                .verdict
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let rule_filter = qreq
+                .rule_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
             let total_events = all_events.len();
             let mut matched_total = 0usize;
             let mut events = Vec::new();
             for ev in all_events {
+                if let Some(ref vf) = verdict_filter
+                    && !ev.verdict.to_ascii_lowercase().contains(vf)
+                {
+                    continue;
+                }
+                if let Some(ref rf) = rule_filter
+                    && !ev
+                        .rule_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(rf)
+                {
+                    continue;
+                }
                 let meta = DiagnosticEventMeta {
                     src_ip: Some(ev.src_ip),
                     dst_ip: Some(ev.dst_ip),
@@ -6286,6 +6621,306 @@ async fn route_http_request<B: ControlPlaneBackend>(
                 ),
                 None,
             )
+        }
+        ("GET", "/api/v1/runtime/rule-counters") => match backend.get_rule_counters().await {
+            Ok(counters) => {
+                let mut acl_packets: BTreeMap<String, u64> = BTreeMap::new();
+                for c in &counters {
+                    if c.kind == "acl" && !c.rule_id.is_empty() {
+                        *acl_packets.entry(c.rule_id.clone()).or_insert(0) += c.packets;
+                    }
+                }
+                let unused_acl_rule_ids: Vec<String> = view
+                    .active_config
+                    .as_ref()
+                    .map(|cfg| {
+                        cfg.cluster_shared
+                            .rules
+                            .iter()
+                            .filter(|r| {
+                                r.enabled && acl_packets.get(&r.id).copied().unwrap_or(0) == 0
+                            })
+                            .map(|r| r.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "counters": counters,
+                            "unused_acl_rule_ids": unused_acl_rule_ids,
+                        }),
+                    ),
+                    None,
+                )
+            }
+            Err(err) => (err.into_http_response(), None),
+        },
+        ("GET", "/api/v1/runtime/neighbors") => {
+            let params = parse_query_params(query_str);
+            let table_filter = params
+                .get("table")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if let Some(ref tf) = table_filter
+                && !matches!(tf.as_str(), "arp" | "ndp" | "fdb")
+            {
+                return (
+                    HttpResponse::json(
+                        400,
+                        &serde_json::json!({"error": "invalid table filter: expected arp, ndp, or fdb"}),
+                    ),
+                    None,
+                );
+            }
+            match backend.get_neighbors().await {
+                Ok(mut neighbors) => {
+                    if let Some(ref tf) = table_filter {
+                        neighbors.retain(|n| n.table.eq_ignore_ascii_case(tf));
+                    }
+                    (
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "count": neighbors.len(),
+                                "neighbors": neighbors,
+                            }),
+                        ),
+                        None,
+                    )
+                }
+                Err(err) => (err.into_http_response(), None),
+            }
+        }
+        ("POST", "/api/v1/runtime/dhcp/lease/delete") => {
+            let Ok(dreq) = serde_json::from_slice::<DeleteDhcpLeaseReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            match backend.delete_dhcp_lease(dreq.ip).await {
+                Ok(()) => {
+                    state
+                        .with_mut(|st| {
+                            let _ = st.audit.append_event(
+                                now_unix.saturating_mul(1000),
+                                0,
+                                "dhcp_lease_deleted",
+                                &sess.username,
+                                &serde_json::json!({ "ip": dreq.ip.to_string() }),
+                            );
+                        })
+                        .await;
+                    (
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "deleted": true,
+                                "ip": dreq.ip.to_string(),
+                            }),
+                        ),
+                        None,
+                    )
+                }
+                Err(err) => (err.into_http_response(), None),
+            }
+        }
+        ("POST", "/api/v1/diag/looking-glass/traceroute") => {
+            let Ok(treq) = serde_json::from_slice::<TracerouteLookingGlassReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let target = treq.target.trim().to_owned();
+            if target.is_empty() || target.len() > 253 {
+                return (
+                    HttpResponse::json(
+                        400,
+                        &serde_json::json!({"error": "specify a valid target host or IP"}),
+                    ),
+                    None,
+                );
+            }
+            let policy = build_ssrf_policy_from_config(view.active_config.as_ref());
+            let pinned = match resolve_and_pin_target_async(&target, 1, &policy).await {
+                Ok(addr) => addr,
+                Err(msg) => {
+                    let status = if msg.starts_with("SSRF blocked") {
+                        403
+                    } else {
+                        400
+                    };
+                    return (
+                        HttpResponse::json(status, &serde_json::json!({"error": msg})),
+                        None,
+                    );
+                }
+            };
+            match backend
+                .run_traceroute(
+                    pinned.ip(),
+                    target.clone(),
+                    treq.max_hops.clamp(1, 30),
+                    treq.probes_per_hop.clamp(1, 3),
+                    treq.timeout_ms.clamp(100, 1_500),
+                )
+                .await
+            {
+                Ok(report) => {
+                    state
+                        .with_mut(|st| {
+                            let _ = st.audit.append_event(
+                                now_unix.saturating_mul(1000),
+                                0,
+                                "looking_glass_traceroute",
+                                &sess.username,
+                                &serde_json::json!({
+                                    "target": target,
+                                    "resolved_ip": report.resolved_ip.to_string(),
+                                    "hops": report.hops.len(),
+                                    "reached": report.reached,
+                                }),
+                            );
+                        })
+                        .await;
+                    (HttpResponse::json(200, &report), None)
+                }
+                Err(err) => (err.into_http_response(), None),
+            }
+        }
+        ("POST", "/api/v1/diag/looking-glass/dns") => {
+            let Ok(dreq) = serde_json::from_slice::<DnsLookingGlassReq>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            let policy = build_ssrf_policy_from_config(view.active_config.as_ref());
+            let qname_for_audit = dreq.qname.trim().to_owned();
+            let qtype_for_audit = dreq.qtype.trim().to_ascii_uppercase();
+            let mode_for_audit = dreq.mode.trim().to_ascii_lowercase();
+            match run_dns_looking_glass(dreq, view.active_config.as_ref(), &policy).await {
+                Ok(report) => {
+                    state
+                        .with_mut(|st| {
+                            let _ = st.audit.append_event(
+                                now_unix.saturating_mul(1000),
+                                0,
+                                "looking_glass_dns",
+                                &sess.username,
+                                &serde_json::json!({
+                                    "qname": qname_for_audit,
+                                    "qtype": qtype_for_audit,
+                                    "mode": mode_for_audit,
+                                }),
+                            );
+                        })
+                        .await;
+                    (HttpResponse::json(200, &report), None)
+                }
+                Err((status, msg)) => (
+                    HttpResponse::json(status, &serde_json::json!({"error": msg})),
+                    None,
+                ),
+            }
+        }
+        ("GET", "/api/v1/diag/looking-glass/routes") => {
+            let params = parse_query_params(query_str);
+            let table_filter = match params.get("table").filter(|s| !s.trim().is_empty()) {
+                Some(raw) => match raw.trim().parse::<u32>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return (
+                            HttpResponse::json(
+                                400,
+                                &serde_json::json!({"error": "invalid table parameter"}),
+                            ),
+                            None,
+                        );
+                    }
+                },
+                None => None,
+            };
+            match backend.get_kernel_routing(table_filter).await {
+                Ok((routes, rpdb_rules)) => (
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "routes": routes,
+                            "rpdb_rules": rpdb_rules,
+                        }),
+                    ),
+                    None,
+                ),
+                Err(err) => (err.into_http_response(), None),
+            }
+        }
+        ("POST", "/api/v1/diag/looking-glass/bird") => {
+            let Ok(query) = serde_json::from_slice::<BirdLookingGlassQuery>(&req.body) else {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": "invalid json"})),
+                    None,
+                );
+            };
+            if let Err(msg) = query.to_safe_bird_command() {
+                return (
+                    HttpResponse::json(400, &serde_json::json!({"error": msg.to_string()})),
+                    None,
+                );
+            }
+            match backend.query_bird_looking_glass(query).await {
+                Ok(data) => {
+                    if let Stage7PrivilegedData::BirdLookingGlass {
+                        available,
+                        command,
+                        code,
+                        lines,
+                        detail,
+                    } = data
+                    {
+                        state
+                            .with_mut(|st| {
+                                let _ = st.audit.append_event(
+                                    now_unix.saturating_mul(1000),
+                                    0,
+                                    "looking_glass_bird",
+                                    &sess.username,
+                                    &serde_json::json!({
+                                        "command": command,
+                                        "available": available,
+                                        "code": code,
+                                    }),
+                                );
+                            })
+                            .await;
+                        (
+                            HttpResponse::json(
+                                200,
+                                &serde_json::json!({
+                                    "available": available,
+                                    "command": command,
+                                    "code": code,
+                                    "lines": lines,
+                                    "detail": detail,
+                                }),
+                            ),
+                            None,
+                        )
+                    } else {
+                        (
+                            HttpResponse::json(
+                                500,
+                                &serde_json::json!({"error": "unexpected looking glass response"}),
+                            ),
+                            None,
+                        )
+                    }
+                }
+                Err(err) => (err.into_http_response(), None),
+            }
         }
         ("GET", "/api/v1/runtime/status") => match backend.get_runtime_status().await {
             Ok(agent_rt) => {
@@ -6943,6 +7578,7 @@ async fn route_http_request<B: ControlPlaneBackend>(
             };
             let draft_id = sim.draft_id.clone();
             let candidate_cfg_opt = sim.candidate_config.clone();
+            let sim_eval_ts = sim.eval_unix_sec.unwrap_or(now_unix);
             let spec = sim_req_to_spec(sim);
 
             let resolved_candidate = if let Some(cfg) = candidate_cfg_opt {
@@ -6957,7 +7593,11 @@ async fn route_http_request<B: ControlPlaneBackend>(
             };
 
             if let Some(cand_cfg) = resolved_candidate {
-                let cand_ir = match compile_policy(&cand_cfg, &CompileContext::default()) {
+                let sim_ctx = CompileContext {
+                    eval_unix_sec: Some(sim_eval_ts),
+                    ..CompileContext::default()
+                };
+                let cand_ir = match compile_policy(&cand_cfg, &sim_ctx) {
                     Ok(ir) => ir,
                     Err(errs) => {
                         return (
@@ -6971,11 +7611,14 @@ async fn route_http_request<B: ControlPlaneBackend>(
                         );
                     }
                 };
-                let active_trace = backend.simulate_packet(spec.clone(), now_unix).await.ok();
+                let active_trace = backend
+                    .simulate_packet(spec.clone(), sim_eval_ts)
+                    .await
+                    .ok();
                 let pkt = sim_spec_to_packet(spec);
                 let env = RuntimeEvaluationEnv {
                     revocation_overlay: view.revocation_overlay.clone(),
-                    now_unix: Some(now_unix),
+                    now_unix: Some(sim_eval_ts),
                     ..RuntimeEvaluationEnv::default()
                 };
                 let candidate_trace = evaluate_packet(&cand_ir, &env, &pkt);
@@ -6998,7 +7641,7 @@ async fn route_http_request<B: ControlPlaneBackend>(
                 );
             }
 
-            match backend.simulate_packet(spec, now_unix).await {
+            match backend.simulate_packet(spec, sim_eval_ts).await {
                 Ok(tr) => (HttpResponse::json(200, &tr), None),
                 Err(err) => (err.into_http_response(), None),
             }
@@ -9220,6 +9863,7 @@ fn check_endpoint_rbac(
             | ("GET", "/api/v1/policy/active")
             | ("GET", "/api/v1/runtime/status")
             | ("GET", "/api/v1/runtime/vpn")
+            | ("GET", "/api/v1/runtime/neighbors")
             | ("GET", "/api/v1/system/update/status")
             | ("GET", "/api/v1/revisions")
             | ("GET", "/api/v1/network/host-interfaces")
@@ -9242,7 +9886,8 @@ fn check_endpoint_rbac(
             | ("POST", "/api/v1/system/crypto-shred") => Some(Permission::ManageAuth),
             ("GET", "/api/v1/metrics")
             | ("GET", "/api/v1/telemetry/live")
-            | ("GET", "/api/v1/telemetry/interfaces") => Some(Permission::ReadMetrics),
+            | ("GET", "/api/v1/telemetry/interfaces")
+            | ("GET", "/api/v1/runtime/rule-counters") => Some(Permission::ReadMetrics),
             ("GET", "/api/v1/audit")
             | ("POST", "/api/v1/logs/decisions")
             | ("GET", "/api/v1/runtime/conntrack")
@@ -9250,6 +9895,10 @@ fn check_endpoint_rbac(
             | ("GET", "/api/v1/diag/bundle")
             | ("GET", "/api/v1/diag/self-check")
             | ("POST", "/api/v1/diag/probe")
+            | ("POST", "/api/v1/diag/looking-glass/traceroute")
+            | ("POST", "/api/v1/diag/looking-glass/dns")
+            | ("GET", "/api/v1/diag/looking-glass/routes")
+            | ("POST", "/api/v1/diag/looking-glass/bird")
             | ("GET", "/api/v1/diag/pcap/banner")
             | ("GET", "/api/v1/diag/pcap/export")
             | ("GET", "/api/v1/diag/pcapng")
@@ -9282,6 +9931,7 @@ fn check_endpoint_rbac(
             ("POST", "/api/v1/policy/revoke")
             | ("POST", "/api/v1/policy/unrevoke")
             | ("POST", "/api/v1/runtime/conntrack/kill")
+            | ("POST", "/api/v1/runtime/dhcp/lease/delete")
             | ("POST", "/api/v1/ha/force-promote") => Some(Permission::EmergencyRevoke),
             ("POST", "/api/v1/backup/export") | ("POST", "/api/v1/backup/verify") => {
                 Some(Permission::BackupExport)
@@ -10438,6 +11088,21 @@ async fn handle_connection_ext<S: AsyncRead + AsyncWrite + Unpin, B: ControlPlan
         let session_deadline = tokio::time::sleep(Duration::from_secs(abs_ttl_remaining));
         tokio::pin!(session_deadline);
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        let mut decision_tick = tokio::time::interval(Duration::from_secs(2));
+        decision_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut seen_event_keys: BTreeSet<String> = BTreeSet::new();
+        let mut seen_event_order: VecDeque<String> = VecDeque::new();
+        for ev in collect_merged_security_events_raw(&backend).await {
+            let key = security_event_dedup_key(&ev);
+            if seen_event_keys.insert(key.clone()) {
+                seen_event_order.push_back(key);
+                if seen_event_order.len() > 2048
+                    && let Some(old) = seen_event_order.pop_front()
+                {
+                    seen_event_keys.remove(&old);
+                }
+            }
+        }
         loop {
             tokio::select! {
                 _ = &mut revoke_rx => {
@@ -10463,6 +11128,49 @@ async fn handle_connection_ext<S: AsyncRead + AsyncWrite + Unpin, B: ControlPlan
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = decision_tick.tick() => {
+                    let mut fresh = Vec::new();
+                    for ev in collect_merged_security_events_raw(&backend).await.into_iter().rev() {
+                        let key = security_event_dedup_key(&ev);
+                        if seen_event_keys.insert(key.clone()) {
+                            seen_event_order.push_back(key);
+                            if seen_event_order.len() > 2048
+                                && let Some(old) = seen_event_order.pop_front()
+                            {
+                                seen_event_keys.remove(&old);
+                            }
+                            fresh.push(ev);
+                        }
+                    }
+                    if !fresh.is_empty() {
+                        {
+                            let guard = state.lock().await;
+                            if let Some(cp) = guard.crypto_pan.as_ref() {
+                                anonymize_security_events(&mut fresh, cp);
+                            }
+                        }
+                        let mut failed = false;
+                        for ev in fresh.into_iter().take(32) {
+                            let payload = serde_json::json!({
+                                "event": "security_decision",
+                                "decision": ev,
+                            });
+                            let frame = format!("data: {payload}\n\n");
+                            let write_res = tokio::time::timeout(write_timeout, async {
+                                stream.write_all(frame.as_bytes()).await?;
+                                stream.flush().await
+                            })
+                            .await;
+                            if !matches!(write_res, Ok(Ok(()))) {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
                     }
                 }
                 _ = heartbeat.tick() => {
@@ -10726,4 +11434,437 @@ pub fn parse_http1_request(raw: &[u8]) -> Option<HttpRequest> {
 fn _compile_smoke(cfg: &FirewallConfig) -> Result<(), String> {
     let _ = compile_policy(cfg, &CompileContext::default());
     Ok(())
+}
+
+fn security_event_dedup_key(ev: &SecurityEvent) -> String {
+    format!(
+        "{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}",
+        ev.timestamp_utc_ms,
+        ev.src_ip,
+        ev.dst_ip,
+        ev.proto,
+        ev.src_port,
+        ev.dst_port,
+        ev.verdict,
+        ev.rule_id,
+        ev.reason
+    )
+}
+
+async fn collect_merged_security_events_raw<B: ControlPlaneBackend>(
+    backend: &B,
+) -> Vec<SecurityEvent> {
+    let mut merged = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(file_metrics) = read_live_telemetry_file() {
+        for ev in file_metrics.recent_events {
+            if seen.insert(security_event_dedup_key(&ev)) {
+                merged.push(ev);
+            }
+        }
+    }
+    if let Ok(rt) = backend.get_runtime_status().await {
+        for ev in rt.dataplane.recent_security_events {
+            if seen.insert(security_event_dedup_key(&ev)) {
+                merged.push(ev);
+            }
+        }
+    }
+    merged.sort_by_key(|a| std::cmp::Reverse(a.timestamp_utc_ms));
+    merged
+}
+
+fn anonymize_security_events(events: &mut [SecurityEvent], cp: &CryptoPan) {
+    for ev in events {
+        if let Ok(src) = cp.anonymize_ip(ev.src_ip) {
+            ev.src_ip = src;
+        }
+        if let Ok(dst) = cp.anonymize_ip(ev.dst_ip) {
+            ev.dst_ip = dst;
+        }
+    }
+}
+
+fn parse_dns_qtype(raw: &str) -> Result<(u16, String), String> {
+    let up = raw.trim().to_ascii_uppercase();
+    let code = match up.as_str() {
+        "" | "A" => DNS_TYPE_A,
+        "NS" => DNS_TYPE_NS,
+        "CNAME" => DNS_TYPE_CNAME,
+        "SOA" => DNS_TYPE_SOA,
+        "PTR" => DNS_TYPE_PTR,
+        "MX" => DNS_TYPE_MX,
+        "TXT" => 16,
+        "AAAA" => DNS_TYPE_AAAA,
+        "SRV" => DNS_TYPE_SRV,
+        "DS" => DNS_TYPE_DS,
+        "RRSIG" => DNS_TYPE_RRSIG,
+        "DNSKEY" => DNS_TYPE_DNSKEY,
+        "SVCB" => DNS_TYPE_SVCB,
+        "HTTPS" => DNS_TYPE_HTTPS,
+        "CAA" => 257,
+        other => match other.parse::<u16>() {
+            Ok(v) if v >= 1 => v,
+            _ => {
+                return Err(format!(
+                    "unsupported DNS qtype '{raw}' (use A, AAAA, CNAME, MX, NS, TXT, SOA, PTR, SRV, DS, DNSKEY, RRSIG, HTTPS, CAA, or numeric 1..=65535)"
+                ));
+            }
+        },
+    };
+    Ok((code, dns_rr_type_name(code)))
+}
+
+fn dns_rr_type_name(rtype: u16) -> String {
+    match rtype {
+        DNS_TYPE_A => "A".to_owned(),
+        DNS_TYPE_NS => "NS".to_owned(),
+        DNS_TYPE_CNAME => "CNAME".to_owned(),
+        DNS_TYPE_SOA => "SOA".to_owned(),
+        DNS_TYPE_PTR => "PTR".to_owned(),
+        DNS_TYPE_MX => "MX".to_owned(),
+        16 => "TXT".to_owned(),
+        DNS_TYPE_AAAA => "AAAA".to_owned(),
+        DNS_TYPE_SRV => "SRV".to_owned(),
+        DNS_TYPE_DS => "DS".to_owned(),
+        DNS_TYPE_RRSIG => "RRSIG".to_owned(),
+        DNS_TYPE_DNSKEY => "DNSKEY".to_owned(),
+        DNS_TYPE_SVCB => "SVCB".to_owned(),
+        DNS_TYPE_HTTPS => "HTTPS".to_owned(),
+        257 => "CAA".to_owned(),
+        DNS_TYPE_OPT => "OPT".to_owned(),
+        other => format!("TYPE{other}"),
+    }
+}
+
+fn dns_rcode_name(rcode: u16) -> &'static str {
+    match rcode {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        _ => "OTHER",
+    }
+}
+
+fn format_dns_rr_summary(rr: &ParsedDnsRr) -> serde_json::Value {
+    let data = match rr.rtype {
+        DNS_TYPE_A if rr.rdata.len() == 4 => {
+            Ipv4Addr::new(rr.rdata[0], rr.rdata[1], rr.rdata[2], rr.rdata[3]).to_string()
+        }
+        DNS_TYPE_AAAA if rr.rdata.len() == 16 => {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&rr.rdata);
+            Ipv6Addr::from(b).to_string()
+        }
+        DNS_TYPE_CNAME | DNS_TYPE_NS | DNS_TYPE_PTR => decode_uncompressed_dns_name(&rr.rdata, 0)
+            .map_or_else(|| hex::encode(&rr.rdata), |(name, _)| name),
+        DNS_TYPE_MX if rr.rdata.len() >= 3 => {
+            let pref = u16::from_be_bytes([rr.rdata[0], rr.rdata[1]]);
+            let exch = decode_uncompressed_dns_name(&rr.rdata, 2)
+                .map_or_else(|| hex::encode(&rr.rdata[2..]), |(n, _)| n);
+            format!("{pref} {exch}")
+        }
+        16 => {
+            // TXT record: one or more <len><bytes> chunks
+            let mut parts = Vec::new();
+            let mut pos = 0usize;
+            while pos < rr.rdata.len() {
+                let len = usize::from(rr.rdata[pos]);
+                pos += 1;
+                if pos + len > rr.rdata.len() {
+                    break;
+                }
+                parts.push(String::from_utf8_lossy(&rr.rdata[pos..pos + len]).into_owned());
+                pos += len;
+            }
+            if parts.is_empty() {
+                hex::encode(&rr.rdata)
+            } else {
+                parts.join(" ")
+            }
+        }
+        DNS_TYPE_SOA => parse_soa_rdata(&rr.rdata).map_or_else(
+            || hex::encode(&rr.rdata),
+            |s| {
+                format!(
+                    "{} {} serial={} refresh={} retry={} expire={} min={}",
+                    s.mname, s.rname, s.serial, s.refresh, s.retry, s.expire, s.minimum
+                )
+            },
+        ),
+        DNS_TYPE_SRV if rr.rdata.len() >= 7 => {
+            let prio = u16::from_be_bytes([rr.rdata[0], rr.rdata[1]]);
+            let weight = u16::from_be_bytes([rr.rdata[2], rr.rdata[3]]);
+            let port = u16::from_be_bytes([rr.rdata[4], rr.rdata[5]]);
+            let target = decode_uncompressed_dns_name(&rr.rdata, 6)
+                .map_or_else(|| hex::encode(&rr.rdata[6..]), |(n, _)| n);
+            format!("{prio} {weight} {port} {target}")
+        }
+        DNS_TYPE_DS => parse_ds_rdata(&rr.rdata).map_or_else(
+            || hex::encode(&rr.rdata),
+            |ds| {
+                format!(
+                    "key_tag={} alg={} digest_type={} {}",
+                    ds.key_tag,
+                    ds.algorithm,
+                    ds.digest_type,
+                    hex::encode(&ds.digest)
+                )
+            },
+        ),
+        DNS_TYPE_DNSKEY => parse_dnskey_rdata(&rr.rdata).map_or_else(
+            || hex::encode(&rr.rdata),
+            |dk| {
+                format!(
+                    "flags={} proto={} alg={} key_len={}",
+                    dk.flags,
+                    dk.protocol,
+                    dk.algorithm,
+                    dk.public_key.len()
+                )
+            },
+        ),
+        DNS_TYPE_RRSIG => parse_rrsig_rdata(&rr.rdata).map_or_else(
+            || hex::encode(&rr.rdata),
+            |sig| {
+                format!(
+                    "covered={} alg={} key_tag={} signer={}",
+                    dns_rr_type_name(sig.type_covered),
+                    sig.algorithm,
+                    sig.key_tag,
+                    sig.signer_name
+                )
+            },
+        ),
+        _ => format!("hex:{}", hex::encode(&rr.rdata)),
+    };
+    serde_json::json!({
+        "name": rr.name,
+        "type": dns_rr_type_name(rr.rtype),
+        "rtype": rr.rtype,
+        "ttl": rr.ttl,
+        "data": data,
+    })
+}
+
+async fn run_dns_looking_glass(
+    req: DnsLookingGlassReq,
+    active_cfg: Option<&FirewallConfig>,
+    policy: &SsrfPolicy,
+) -> Result<serde_json::Value, (u16, String)> {
+    let qname = req.qname.trim().trim_end_matches('.').to_ascii_lowercase();
+    if qname.is_empty()
+        || qname.len() > 253
+        || !qname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err((
+            400,
+            "invalid DNS qname (allowed ASCII labels 1..=253)".to_owned(),
+        ));
+    }
+    let (qtype, qtype_label) = parse_dns_qtype(&req.qtype).map_err(|e| (400, e))?;
+    let mode = req.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "upstream" | "rust_recursor") {
+        return Err((
+            400,
+            "unsupported mode: expected 'upstream' or 'rust_recursor'".to_owned(),
+        ));
+    }
+
+    let timeout = Duration::from_millis(req.timeout_ms.clamp(250, 8_000));
+    let mut txid_bytes = [0u8; 2];
+    let _ = aws_lc_rs::rand::fill(&mut txid_bytes);
+    let txid = u16::from_be_bytes(txid_bytes);
+    let mut wire_query = build_iterative_edns0_query(txid, &qname, qtype, req.dnssec_do);
+    // Set RD=1 for standard recursive lookup (SafeRustRecursor also accepts RD=1).
+    if wire_query.len() >= 4 {
+        wire_query[2..4].copy_from_slice(&DNS_FLAG_RD.to_be_bytes());
+    }
+
+    let started = Instant::now();
+    let (resp_wire, server_label, truncated_tcp_fallback, recursor_stats_json) =
+        if mode == "rust_recursor" {
+            let rec_cfg = active_cfg
+                .map(|c| c.cluster_shared.ti_and_dns.dns_proxy.rust_recursor.clone())
+                .unwrap_or_default();
+            let recursor = SafeRustRecursor::new(rec_cfg);
+            let (raw, stats) = tokio::time::timeout(
+                timeout,
+                recursor.resolve_iterative(&wire_query, Some(current_unix_sec())),
+            )
+            .await
+            .map_err(|_| (504, "rust_recursor DNS lookup timed out".to_owned()))?
+            .map_err(|e| (502, format!("rust_recursor lookup failed: {e}")))?;
+            let stats_val = serde_json::json!({
+                "total_queries_sent": stats.total_queries_sent,
+                "dnssec_validated": stats.dnssec_validated,
+                "blocked_by_rpz_ns": stats.blocked_by_rpz_ns,
+                "rejected_out_of_bailiwick_glue": stats.rejected_out_of_bailiwick_glue,
+            });
+            (
+                raw,
+                "rust_recursor(iterative)".to_owned(),
+                false,
+                Some(stats_val),
+            )
+        } else {
+            let target_addr: SocketAddr = if let Some(raw_srv) = req
+                .server
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(sa) = raw_srv.parse::<SocketAddr>() {
+                    if sa.port() == 0 {
+                        return Err((400, "DNS server port must be 1..=65535".to_owned()));
+                    }
+                    validate_probe_ip(sa.ip(), policy).map_err(|e| (403, e))?;
+                    sa
+                } else if let Ok(ip) = raw_srv.parse::<IpAddr>() {
+                    validate_probe_ip(ip, policy).map_err(|e| (403, e))?;
+                    SocketAddr::new(ip, 53)
+                } else {
+                    resolve_and_pin_target_async(raw_srv, 53, policy)
+                        .await
+                        .map_err(|e| {
+                            let code = if e.starts_with("SSRF blocked") {
+                                403
+                            } else {
+                                400
+                            };
+                            (code, e)
+                        })?
+                }
+            } else {
+                let default_srv = active_cfg
+                    .map(|c| {
+                        c.cluster_shared
+                            .ti_and_dns
+                            .dns_proxy
+                            .unbound_upstream
+                            .clone()
+                    })
+                    .unwrap_or_else(|| "127.0.0.1:5353".to_owned());
+                default_srv
+                    .parse::<SocketAddr>()
+                    .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353))
+            };
+
+            let bind_addr: SocketAddr = match target_addr {
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            };
+            let sock = UdpSocket::bind(bind_addr)
+                .await
+                .map_err(|e| (500, format!("UDP bind failed: {e}")))?;
+            sock.connect(target_addr)
+                .await
+                .map_err(|e| (502, format!("UDP connect to {target_addr} failed: {e}")))?;
+            sock.send(&wire_query)
+                .await
+                .map_err(|e| (502, format!("UDP send failed: {e}")))?;
+            let mut buf = [0u8; 4096];
+            let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
+                .await
+                .map_err(|_| {
+                    (
+                        504,
+                        format!(
+                            "DNS upstream {target_addr} timed out after {} ms",
+                            timeout.as_millis()
+                        ),
+                    )
+                })?
+                .map_err(|e| (502, format!("UDP recv failed: {e}")))?;
+            let mut raw = buf[..n].to_vec();
+            let mut used_tcp = false;
+            if let Some(parsed_udp) = parse_full_dns_packet(&raw)
+                && (parsed_udp.header.flags & DNS_FLAG_TC) != 0
+                && let Ok(Ok(tcp_raw)) =
+                    tokio::time::timeout(timeout, query_tcp_dns(target_addr, &wire_query)).await
+            {
+                raw = tcp_raw;
+                used_tcp = true;
+            }
+            (raw, target_addr.to_string(), used_tcp, None)
+        };
+
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let parsed = parse_full_dns_packet(&resp_wire)
+        .ok_or_else(|| (502, "failed to parse DNS wire response".to_owned()))?;
+    let flags = parsed.header.flags;
+    let rcode = flags & 0x000F;
+    let ad = (flags & DNS_FLAG_AD) != 0;
+    let cd = (flags & DNS_FLAG_CD) != 0;
+    let aa = (flags & DNS_FLAG_AA) != 0;
+    let tc = (flags & DNS_FLAG_TC) != 0;
+    let rd = (flags & DNS_FLAG_RD) != 0;
+    let ra = (flags & DNS_FLAG_RA) != 0;
+    let ede = extract_ede_option(&resp_wire);
+    let has_rrsig = parsed.answers.iter().any(|r| r.rtype == DNS_TYPE_RRSIG)
+        || parsed.authorities.iter().any(|r| r.rtype == DNS_TYPE_RRSIG);
+    let dnssec_status = if ede.as_ref().is_some_and(|e| {
+        e.info_code == 6 || e.info_code == 7 || e.info_code == 9 || e.info_code == 10
+    }) {
+        "bogus"
+    } else if ad {
+        "secure"
+    } else if has_rrsig {
+        "signed_unvalidated"
+    } else {
+        "insecure_or_unsigned"
+    };
+
+    let answers: Vec<serde_json::Value> = parsed
+        .answers
+        .iter()
+        .filter(|rr| rr.rtype != DNS_TYPE_OPT)
+        .map(format_dns_rr_summary)
+        .collect();
+    let authorities: Vec<serde_json::Value> = parsed
+        .authorities
+        .iter()
+        .filter(|rr| rr.rtype != DNS_TYPE_OPT)
+        .map(format_dns_rr_summary)
+        .collect();
+    let additionals: Vec<serde_json::Value> = parsed
+        .additionals
+        .iter()
+        .filter(|rr| rr.rtype != DNS_TYPE_OPT)
+        .map(format_dns_rr_summary)
+        .collect();
+
+    Ok(serde_json::json!({
+        "qname": qname,
+        "qtype": qtype_label,
+        "mode": mode,
+        "server": server_label,
+        "latency_ms": latency_ms,
+        "truncated_tcp_fallback": truncated_tcp_fallback,
+        "rcode": rcode,
+        "rcode_name": dns_rcode_name(rcode),
+        "flags": {
+            "aa": aa,
+            "tc": tc,
+            "rd": rd,
+            "ra": ra,
+            "ad": ad,
+            "cd": cd,
+            "do_dnssec_ok": req.dnssec_do,
+        },
+        "dnssec_status": dnssec_status,
+        "ede": ede.map(|e| serde_json::json!({
+            "code": e.info_code,
+            "text": e.extra_text,
+        })),
+        "answers": answers,
+        "authorities": authorities,
+        "additionals": additionals,
+        "recursor_stats": recursor_stats_json,
+    }))
 }

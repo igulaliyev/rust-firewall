@@ -38,13 +38,15 @@ use crate::uapi::{
     IFLA_VLAN_PROTOCOL, IFLA_VRF_TABLE, IFLA_XDP, IFLA_XDP_FD, IFLA_XDP_FLAGS, IFLA_XFRM_IF_ID,
     IFLA_XFRM_LINK, IN6_ADDR_GEN_MODE_EUI64, IN6_ADDR_GEN_MODE_NONE,
     IN6_ADDR_GEN_MODE_STABLE_PRIVACY, MARK_STRICT_OVERRIDE, MARK_WAN_BLACKHOLE, MARK_WAN_ID_MASK,
-    NDA_DST, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE,
-    NLM_F_REQUEST, NTF_PROXY, NUD_PERMANENT, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
-    RT_TABLE_LOCAL, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY, RTA_TABLE,
-    RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_DELRULE, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE,
-    RTM_GETRULE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH, RTM_NEWROUTE, RTM_NEWRULE, RTM_SETLINK,
-    RTN_BLACKHOLE, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_FIREWALL, XDP_FLAGS_DRV_MODE,
-    XDP_FLAGS_SKB_MODE,
+    NDA_DST, NDA_LLADDR, NDA_MASTER, NDA_VLAN, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE, NLM_F_DUMP,
+    NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NTF_EXT_LEARNED, NTF_MASTER, NTF_OFFLOADED,
+    NTF_PROXY, NTF_ROUTER, NTF_SELF, NTF_STICKY, NUD_DELAY, NUD_FAILED, NUD_INCOMPLETE, NUD_NOARP,
+    NUD_PERMANENT, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RT_SCOPE_LINK, RT_SCOPE_NOWHERE,
+    RT_SCOPE_UNIVERSE, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY,
+    RTA_TABLE, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_DELRULE, RTM_GETADDR, RTM_GETLINK,
+    RTM_GETNEIGH, RTM_GETROUTE, RTM_GETRULE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH, RTM_NEWROUTE,
+    RTM_NEWRULE, RTM_SETLINK, RTN_BLACKHOLE, RTN_BROADCAST, RTN_LOCAL, RTN_UNICAST,
+    RTN_UNREACHABLE, RTPROT_FIREWALL, XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE,
 };
 
 pub const TABLE_MULTI_WAN_BLACKHOLE: u32 = 249;
@@ -393,6 +395,61 @@ pub struct RtNetlinkClient {
     sock: NetlinkSocket,
 }
 
+/// Живая запись таблиц соседей ядра (`ARP` / `NDP` / `Bridge FDB`, `RTM_GETNEIGH`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeighborEntryDto {
+    /// `"arp"` | `"ndp"` | `"fdb"`
+    pub table: String,
+    pub family: String,
+    pub interface: String,
+    pub ifindex: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_interface: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub flags: Vec<String>,
+}
+
+/// Запись таблицы маршрутизации ядра (`RTM_GETROUTE` dump, Looking Glass).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelRouteEntryDto {
+    pub family: String,
+    pub table_id: u32,
+    pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    pub protocol: String,
+    pub scope: String,
+    pub route_type: String,
+    pub metric: u32,
+}
+
+/// Запись таблицы правил маршрутизации ядра RPDB (`RTM_GETRULE` dump, Looking Glass).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelRpdbRuleDto {
+    pub family: String,
+    pub priority: u32,
+    pub table_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fwmark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iifname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oifname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_prefixlen: Option<u32>,
+    #[serde(default)]
+    pub l3mdev: bool,
+}
+
 impl RtNetlinkClient {
     pub fn open() -> Result<Self, NetlinkError> {
         Ok(Self {
@@ -443,6 +500,98 @@ impl RtNetlinkClient {
             .into_iter()
             .map(|(name, info)| (name, info.ifindex))
             .collect())
+    }
+
+    /// Возвращает живые таблицы соседей ядра (`ARP` IPv4, `NDP` IPv6, `Bridge FDB` MAC) через `RTM_GETNEIGH`.
+    pub fn list_neighbors(&mut self) -> Result<Vec<NeighborEntryDto>, NetlinkError> {
+        let links = self.list_links().unwrap_or_default();
+        let ifnames_by_idx: BTreeMap<i32, String> = links
+            .into_iter()
+            .map(|(name, info)| (info.ifindex, name))
+            .collect();
+        let mut out = Vec::new();
+        for family in [AF_INET, AF_INET6, AF_BRIDGE] {
+            let mut buf = NlBuf::new();
+            let seq = self.sock.next_seq();
+            let m = buf.begin_nlmsg(RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            buf.push_ndmsg(family, 0, 0, 0, 0);
+            buf.end_nlmsg(m);
+            let Ok(replies) = self.sock.dump(buf.as_slice(), seq) else {
+                continue;
+            };
+            for (_t, payload) in replies {
+                if let Some(entry) = parse_rtm_neigh_payload(&payload, &ifnames_by_idx) {
+                    out.push(entry);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Возвращает таблицу маршрутов ядра Linux (`RTM_GETROUTE` dump, опционально с фильтром `table_filter`).
+    pub fn dump_routes(
+        &mut self,
+        table_filter: Option<u32>,
+    ) -> Result<Vec<KernelRouteEntryDto>, NetlinkError> {
+        let links = self.list_links().unwrap_or_default();
+        let ifnames_by_idx: BTreeMap<i32, String> = links
+            .into_iter()
+            .map(|(name, info)| (info.ifindex, name))
+            .collect();
+        let mut out = Vec::new();
+        for family in [AF_INET, AF_INET6] {
+            let mut buf = NlBuf::new();
+            let seq = self.sock.next_seq();
+            let m = buf.begin_nlmsg(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            buf.push_rtmsg(family, 0, 0, 0, 0, 0, 0, 0);
+            buf.end_nlmsg(m);
+            let Ok(replies) = self.sock.dump(buf.as_slice(), seq) else {
+                continue;
+            };
+            for (_t, payload) in replies {
+                if let Some(entry) = parse_rtm_route_payload(&payload, &ifnames_by_idx) {
+                    if table_filter.is_some_and(|t| entry.table_id != t) {
+                        continue;
+                    }
+                    out.push(entry);
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.table_id
+                .cmp(&b.table_id)
+                .then_with(|| a.family.cmp(&b.family))
+                .then_with(|| a.destination.cmp(&b.destination))
+                .then_with(|| a.metric.cmp(&b.metric))
+        });
+        Ok(out)
+    }
+
+    /// Возвращает таблицу правил маршрутизации RPDB (`RTM_GETRULE` dump для IPv4 и IPv6).
+    pub fn dump_rpdb_rules(&mut self) -> Result<Vec<KernelRpdbRuleDto>, NetlinkError> {
+        let mut out = Vec::new();
+        for family in [AF_INET, AF_INET6] {
+            let mut buf = NlBuf::new();
+            let seq = self.sock.next_seq();
+            let m = buf.begin_nlmsg(RTM_GETRULE, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            buf.push_fib_rule_hdr(family, 0, 0, 0);
+            buf.end_nlmsg(m);
+            let Ok(replies) = self.sock.dump(buf.as_slice(), seq) else {
+                continue;
+            };
+            for (_t, payload) in replies {
+                if let Some(rule) = parse_rtm_rule_payload(&payload) {
+                    out.push(rule);
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.family
+                .cmp(&b.family)
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.table_id.cmp(&b.table_id))
+        });
+        Ok(out)
     }
 
     /// Переводит интерфейс в состояние DOWN и переименовывает его через `RTM_SETLINK IFLA_IFNAME`.
@@ -2231,6 +2380,401 @@ pub fn parse_rtm_addr_payload(payload: &[u8]) -> Option<KernelIfAddr> {
     })
 }
 
+fn format_nud_state(state: u16) -> String {
+    if state == 0 {
+        return "NONE".to_owned();
+    }
+    let mut parts = Vec::new();
+    if (state & NUD_PERMANENT) != 0 {
+        parts.push("PERMANENT");
+    }
+    if (state & NUD_REACHABLE) != 0 {
+        parts.push("REACHABLE");
+    }
+    if (state & NUD_STALE) != 0 {
+        parts.push("STALE");
+    }
+    if (state & NUD_DELAY) != 0 {
+        parts.push("DELAY");
+    }
+    if (state & NUD_PROBE) != 0 {
+        parts.push("PROBE");
+    }
+    if (state & NUD_INCOMPLETE) != 0 {
+        parts.push("INCOMPLETE");
+    }
+    if (state & NUD_FAILED) != 0 {
+        parts.push("FAILED");
+    }
+    if (state & NUD_NOARP) != 0 {
+        parts.push("NOARP");
+    }
+    if parts.is_empty() {
+        format!("0x{state:02x}")
+    } else {
+        parts.join("|")
+    }
+}
+
+/// Разбирает полезную нагрузку `RTM_NEWNEIGH` (`struct ndmsg` + `NDA_*`) в `NeighborEntryDto`.
+#[must_use]
+pub fn parse_rtm_neigh_payload(
+    payload: &[u8],
+    ifnames_by_idx: &BTreeMap<i32, String>,
+) -> Option<NeighborEntryDto> {
+    if payload.len() < 12 {
+        return None;
+    }
+    let ndm_family = payload[0];
+    let (table, family) = match ndm_family {
+        AF_INET => ("arp", "ipv4"),
+        AF_INET6 => ("ndp", "ipv6"),
+        AF_BRIDGE => ("fdb", "bridge"),
+        _ => return None,
+    };
+    let ifindex = i32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let state_bits = u16::from_ne_bytes([payload[8], payload[9]]);
+    let flag_bits = payload[10];
+
+    let mut ip: Option<IpAddr> = None;
+    let mut mac: Option<String> = None;
+    let mut vlan: Option<u16> = None;
+    let mut master_ifindex: Option<i32> = None;
+
+    if let Ok(nlas) = iter_nlas(&payload[12..]) {
+        for a in nlas {
+            match a.attr_type {
+                NDA_DST => {
+                    if a.payload.len() == 4 {
+                        ip = Some(IpAddr::V4(Ipv4Addr::new(
+                            a.payload[0],
+                            a.payload[1],
+                            a.payload[2],
+                            a.payload[3],
+                        )));
+                    } else if a.payload.len() == 16 {
+                        let mut b = [0u8; 16];
+                        b.copy_from_slice(a.payload);
+                        ip = Some(IpAddr::V6(Ipv6Addr::from(b)));
+                    }
+                }
+                NDA_LLADDR if a.payload.len() == 6 => {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(a.payload);
+                    mac = Some(format_mac_bytes(m));
+                }
+                NDA_VLAN if a.payload.len() == 2 => {
+                    vlan = Some(u16::from_ne_bytes([a.payload[0], a.payload[1]]));
+                }
+                NDA_MASTER if a.payload.len() == 4 => {
+                    master_ifindex = Some(i32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if ip.is_none() && mac.is_none() {
+        return None;
+    }
+
+    let mut flags = Vec::new();
+    if (flag_bits & NTF_SELF) != 0 {
+        flags.push("self".to_owned());
+    }
+    if (flag_bits & NTF_MASTER) != 0 {
+        flags.push("master".to_owned());
+    }
+    if (flag_bits & NTF_PROXY) != 0 {
+        flags.push("proxy".to_owned());
+    }
+    if (flag_bits & NTF_EXT_LEARNED) != 0 {
+        flags.push("extern_learn".to_owned());
+    }
+    if (flag_bits & NTF_OFFLOADED) != 0 {
+        flags.push("offload".to_owned());
+    }
+    if (flag_bits & NTF_STICKY) != 0 {
+        flags.push("sticky".to_owned());
+    }
+    if (flag_bits & NTF_ROUTER) != 0 {
+        flags.push("router".to_owned());
+    }
+
+    let interface = ifnames_by_idx
+        .get(&ifindex)
+        .cloned()
+        .unwrap_or_else(|| format!("if#{ifindex}"));
+    let master_interface = master_ifindex.map(|idx| {
+        ifnames_by_idx
+            .get(&idx)
+            .cloned()
+            .unwrap_or_else(|| format!("if#{idx}"))
+    });
+
+    Some(NeighborEntryDto {
+        table: table.to_owned(),
+        family: family.to_owned(),
+        interface,
+        ifindex,
+        ip,
+        mac,
+        vlan,
+        master_interface,
+        state: format_nud_state(state_bits),
+        flags,
+    })
+}
+
+/// Разбирает полезную нагрузку `RTM_NEWROUTE` (`struct rtmsg` + `RTA_*`) в `KernelRouteEntryDto`.
+#[must_use]
+pub fn parse_rtm_route_payload(
+    payload: &[u8],
+    ifnames_by_idx: &BTreeMap<i32, String>,
+) -> Option<KernelRouteEntryDto> {
+    if payload.len() < 12 {
+        return None;
+    }
+    let rtm_family = payload[0];
+    let dst_len = payload[1];
+    let rtm_table_u8 = payload[4];
+    let rtm_proto = payload[5];
+    let rtm_scope = payload[6];
+    let rtm_type = payload[7];
+
+    let family = match rtm_family {
+        AF_INET => "ipv4",
+        AF_INET6 => "ipv6",
+        _ => return None,
+    };
+
+    let mut table_id = u32::from(rtm_table_u8);
+    let mut dst_ip: Option<IpAddr> = None;
+    let mut gateway: Option<IpAddr> = None;
+    let mut oif: Option<i32> = None;
+    let mut metric: u32 = 0;
+
+    if let Ok(nlas) = iter_nlas(&payload[12..]) {
+        for a in nlas {
+            match a.attr_type {
+                RTA_TABLE if a.payload.len() == 4 => {
+                    table_id = u32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]);
+                }
+                RTA_DST => {
+                    if rtm_family == AF_INET && a.payload.len() == 4 {
+                        dst_ip = Some(IpAddr::V4(Ipv4Addr::new(
+                            a.payload[0],
+                            a.payload[1],
+                            a.payload[2],
+                            a.payload[3],
+                        )));
+                    } else if rtm_family == AF_INET6 && a.payload.len() == 16 {
+                        let mut b = [0u8; 16];
+                        b.copy_from_slice(a.payload);
+                        dst_ip = Some(IpAddr::V6(Ipv6Addr::from(b)));
+                    }
+                }
+                RTA_GATEWAY => {
+                    if rtm_family == AF_INET && a.payload.len() == 4 {
+                        gateway = Some(IpAddr::V4(Ipv4Addr::new(
+                            a.payload[0],
+                            a.payload[1],
+                            a.payload[2],
+                            a.payload[3],
+                        )));
+                    } else if rtm_family == AF_INET6 && a.payload.len() == 16 {
+                        let mut b = [0u8; 16];
+                        b.copy_from_slice(a.payload);
+                        gateway = Some(IpAddr::V6(Ipv6Addr::from(b)));
+                    }
+                }
+                RTA_OIF if a.payload.len() == 4 => {
+                    oif = Some(i32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]));
+                }
+                RTA_PRIORITY if a.payload.len() == 4 => {
+                    metric = u32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let destination = match (dst_ip, rtm_family) {
+        (Some(ip), _) => format!("{ip}/{dst_len}"),
+        (None, AF_INET) => format!("0.0.0.0/{dst_len}"),
+        (None, _) => format!("::/{dst_len}"),
+    };
+    let protocol = match rtm_proto {
+        2 => "kernel".to_owned(),
+        3 => "boot".to_owned(),
+        4 => "static".to_owned(),
+        12 => "bird".to_owned(),
+        16 => "dhcp".to_owned(),
+        186 => "firewall".to_owned(),
+        other => format!("proto({other})"),
+    };
+    let scope = match rtm_scope {
+        RT_SCOPE_UNIVERSE => "global".to_owned(),
+        RT_SCOPE_LINK => "link".to_owned(),
+        254 => "host".to_owned(),
+        RT_SCOPE_NOWHERE => "nowhere".to_owned(),
+        other => format!("scope({other})"),
+    };
+    let route_type = match rtm_type {
+        RTN_UNICAST => "unicast".to_owned(),
+        RTN_LOCAL => "local".to_owned(),
+        RTN_BROADCAST => "broadcast".to_owned(),
+        RTN_BLACKHOLE => "blackhole".to_owned(),
+        RTN_UNREACHABLE => "unreachable".to_owned(),
+        other => format!("type({other})"),
+    };
+    let interface = oif.map(|idx| {
+        ifnames_by_idx
+            .get(&idx)
+            .cloned()
+            .unwrap_or_else(|| format!("if#{idx}"))
+    });
+
+    Some(KernelRouteEntryDto {
+        family: family.to_owned(),
+        table_id,
+        destination,
+        gateway,
+        interface,
+        protocol,
+        scope,
+        route_type,
+        metric,
+    })
+}
+
+/// Разбирает полезную нагрузку `RTM_NEWRULE` (`struct fib_rule_hdr` + `FRA_*`) в `KernelRpdbRuleDto`.
+#[must_use]
+pub fn parse_rtm_rule_payload(payload: &[u8]) -> Option<KernelRpdbRuleDto> {
+    if payload.len() < 12 {
+        return None;
+    }
+    let family = match payload[0] {
+        AF_INET => "ipv4",
+        AF_INET6 => "ipv6",
+        _ => return None,
+    };
+    let mut table_id = u32::from(payload[4]);
+    let mut priority: u32 = 0;
+    let mut fwmark: Option<u32> = None;
+    let mut fwmask: Option<u32> = None;
+    let mut iifname: Option<String> = None;
+    let mut oifname: Option<String> = None;
+    let mut suppress_prefixlen: Option<u32> = None;
+    let mut l3mdev = false;
+
+    if let Ok(nlas) = iter_nlas(&payload[12..]) {
+        for a in nlas {
+            match a.attr_type {
+                FRA_PRIORITY if a.payload.len() == 4 => {
+                    priority = u32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]);
+                }
+                FRA_TABLE if a.payload.len() == 4 => {
+                    table_id = u32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]);
+                }
+                FRA_FWMARK if a.payload.len() == 4 => {
+                    fwmark = Some(u32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]));
+                }
+                FRA_FWMASK if a.payload.len() == 4 => {
+                    fwmask = Some(u32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]));
+                }
+                FRA_IIFNAME => {
+                    let s =
+                        String::from_utf8_lossy(a.payload.split(|&b| b == 0).next().unwrap_or(&[]))
+                            .into_owned();
+                    if !s.is_empty() {
+                        iifname = Some(s);
+                    }
+                }
+                FRA_OIFNAME => {
+                    let s =
+                        String::from_utf8_lossy(a.payload.split(|&b| b == 0).next().unwrap_or(&[]))
+                            .into_owned();
+                    if !s.is_empty() {
+                        oifname = Some(s);
+                    }
+                }
+                FRA_SUPPRESS_PREFIXLEN if a.payload.len() == 4 => {
+                    let v = u32::from_ne_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                    ]);
+                    if v != u32::MAX {
+                        suppress_prefixlen = Some(v);
+                    }
+                }
+                FRA_L3MDEV if !a.payload.is_empty() && a.payload[0] != 0 => {
+                    l3mdev = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fwmark_str = fwmark.map(|m| match fwmask {
+        Some(mask) if mask != u32::MAX => format!("0x{m:x}/0x{mask:x}"),
+        _ => format!("0x{m:x}"),
+    });
+
+    Some(KernelRpdbRuleDto {
+        family: family.to_owned(),
+        priority,
+        table_id,
+        fwmark: fwmark_str,
+        iifname,
+        oifname,
+        suppress_prefixlen,
+        l3mdev,
+    })
+}
+
 /// Сериализует `RTM_SETLINK` с `IFLA_IFNAME` для переименования сетевого интерфейса.
 #[must_use]
 pub fn encode_link_rename_msg(ifindex: i32, new_name: &str, seq: u32) -> Vec<u8> {
@@ -2347,5 +2891,87 @@ mod tests {
                 .any(|a| a.ifindex == u32::try_from(lo.ifindex).unwrap_or(0)),
             "expected at least one address on lo"
         );
+        // Unprivileged RTM_GETNEIGH / RTM_GETROUTE / RTM_GETRULE dumps must also succeed cleanly
+        let _neighs = match rt.list_neighbors() {
+            Ok(v) => v,
+            Err(e) => panic!("RTM_GETNEIGH dump should succeed: {e}"),
+        };
+        let routes = match rt.dump_routes(None) {
+            Ok(v) => v,
+            Err(e) => panic!("RTM_GETROUTE dump should succeed: {e}"),
+        };
+        assert!(!routes.is_empty(), "expected at least one kernel route");
+        let rules = match rt.dump_rpdb_rules() {
+            Ok(v) => v,
+            Err(e) => panic!("RTM_GETRULE dump should succeed: {e}"),
+        };
+        assert!(!rules.is_empty(), "expected at least one kernel RPDB rule");
+    }
+
+    #[test]
+    fn parses_rtm_neigh_route_and_rpdb_rule_payloads() {
+        let mut ifnames = BTreeMap::new();
+        ifnames.insert(2, "lan0".to_owned());
+        ifnames.insert(5, "br0".to_owned());
+
+        let mut arp_buf = NlBuf::new();
+        arp_buf.push_ndmsg(AF_INET, 2, NUD_REACHABLE, NTF_ROUTER, 0);
+        arp_buf.attr(NDA_DST, &[10, 0, 10, 50]);
+        arp_buf.attr(NDA_LLADDR, &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        let arp = parse_rtm_neigh_payload(arp_buf.as_slice(), &ifnames)
+            .unwrap_or_else(|| panic!("expected ARP entry"));
+        assert_eq!(arp.table, "arp");
+        assert_eq!(arp.interface, "lan0");
+        assert_eq!(arp.ip, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 10, 50))));
+        assert_eq!(arp.mac.as_deref(), Some("aa:bb:cc:dd:ee:01"));
+        assert_eq!(arp.state, "REACHABLE");
+        assert!(arp.flags.contains(&"router".to_owned()));
+
+        let mut fdb_buf = NlBuf::new();
+        fdb_buf.push_ndmsg(AF_BRIDGE, 2, NUD_PERMANENT, NTF_MASTER, 0);
+        fdb_buf.attr(NDA_LLADDR, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x42]);
+        fdb_buf.attr_ne16(NDA_VLAN, 100);
+        fdb_buf.attr_ne32(NDA_MASTER, 5);
+        let fdb = parse_rtm_neigh_payload(fdb_buf.as_slice(), &ifnames)
+            .unwrap_or_else(|| panic!("expected Bridge FDB entry"));
+        assert_eq!(fdb.table, "fdb");
+        assert_eq!(fdb.vlan, Some(100));
+        assert_eq!(fdb.master_interface.as_deref(), Some("br0"));
+
+        let mut rt_buf = NlBuf::new();
+        rt_buf.push_rtmsg(
+            AF_INET,
+            24,
+            0,
+            RT_TABLE_MAIN,
+            RTPROT_FIREWALL,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            0,
+        );
+        rt_buf.attr(RTA_DST, &[192, 168, 50, 0]);
+        rt_buf.attr(RTA_GATEWAY, &[10, 0, 10, 1]);
+        rt_buf.attr_ne32(RTA_OIF, 2);
+        rt_buf.attr_ne32(RTA_PRIORITY, 100);
+        let route = parse_rtm_route_payload(rt_buf.as_slice(), &ifnames)
+            .unwrap_or_else(|| panic!("expected route entry"));
+        assert_eq!(route.destination, "192.168.50.0/24");
+        assert_eq!(route.gateway, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 10, 1))));
+        assert_eq!(route.interface.as_deref(), Some("lan0"));
+        assert_eq!(route.protocol, "firewall");
+        assert_eq!(route.metric, 100);
+
+        let mut rule_buf = NlBuf::new();
+        rule_buf.push_fib_rule_hdr(AF_INET, 250, FR_ACT_TO_TBL, 0);
+        rule_buf.attr_ne32(FRA_PRIORITY, 100);
+        rule_buf.attr_ne32(FRA_FWMARK, 0x0201);
+        rule_buf.attr_ne32(FRA_FWMASK, 0x02ff);
+        rule_buf.attr_str(FRA_IIFNAME, "vrf-mgmt");
+        let rule = parse_rtm_rule_payload(rule_buf.as_slice())
+            .unwrap_or_else(|| panic!("expected RPDB rule"));
+        assert_eq!(rule.priority, 100);
+        assert_eq!(rule.table_id, 250);
+        assert_eq!(rule.fwmark.as_deref(), Some("0x201/0x2ff"));
+        assert_eq!(rule.iifname.as_deref(), Some("vrf-mgmt"));
     }
 }

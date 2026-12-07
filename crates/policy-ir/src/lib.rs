@@ -13,7 +13,7 @@ pub mod shadowing_diff;
 use std::collections::BTreeMap;
 
 use firewall_config::{
-    BridgeProfileConfig, DhcpRelayConfig, DnatRuleConfig, DynamicRoutingConfig,
+    BridgeProfileConfig, DhcpRelayConfig, DhcpServerConfig, DnatRuleConfig, DynamicRoutingConfig,
     EbpfAccelerationConfig, FirewallConfig, FlowSpecRuleConfig, FlowtableConfig, HaClusterConfig,
     HardwareProfile, InterVrfLeakRouteConfig, IpsConfig, IpsecConfig, ManagementAuthConfig,
     MirroringConfig, MultiWanRoutingConfig, NtpConfig, QosConfig, SnatRuleConfig,
@@ -88,6 +88,8 @@ pub struct PolicyIr {
     pub ntp: NtpConfig,
     #[serde(default)]
     pub dhcp_relay: DhcpRelayConfig,
+    #[serde(default)]
+    pub dhcp_server: DhcpServerConfig,
     // ---- Скомпилированные секции P2 ----
     #[serde(default)]
     pub bridge_profiles: Vec<BridgeProfileConfig>,
@@ -122,7 +124,12 @@ pub fn compile_policy(
         &rules,
         &mut errors,
     );
-    ips_ti_ha_validation::validate_p1_ips_ti_telemetry_and_ha(cfg, &network, &mut errors);
+    ips_ti_ha_validation::validate_p1_ips_ti_telemetry_and_ha(
+        cfg,
+        &network,
+        &mut objects,
+        &mut errors,
+    );
     let p2_compiled =
         p2_validation::validate_p2_extensions(cfg, &network, &zones, &rules, &mut errors);
 
@@ -178,6 +185,7 @@ pub fn compile_policy(
         ipsec: cfg.cluster_shared.ipsec.clone(),
         ntp: cfg.cluster_shared.ntp.clone(),
         dhcp_relay: cfg.cluster_shared.dhcp_relay.clone(),
+        dhcp_server: cfg.cluster_shared.dhcp_server.clone(),
         bridge_profiles: cfg.cluster_shared.bridge_profiles.clone(),
         tenant_vrfs: cfg.cluster_shared.tenant_vrfs.clone(),
         vrf_iface_to_zone: p2_compiled.vrf_iface_to_zone,
@@ -526,6 +534,7 @@ mod tests {
                 id: "sch-work".to_owned(),
                 active: true,
                 on_expire: RevokeMode::Immediate,
+                ..Default::default()
             });
         cfg.cluster_shared
             .objects
@@ -1785,5 +1794,163 @@ mod tests {
             errs.iter()
                 .any(|e| e.code == ValidationCode::ErrDuplicateRuleId)
         );
+    }
+
+    #[test]
+    fn stage7_ips_dns_object_refs_dhcp_server_validation_and_schedule_eval() {
+        let mut cfg = empty_test_config("fw-s7", "cl-s7");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "wan".to_owned(),
+                role: ZoneRole::External,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::Strict,
+            },
+            ZoneConfig {
+                name: "lan".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "wan0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("wan".to_owned()),
+                node_addresses: vec![net("198.51.100.2/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("lan".to_owned()),
+                node_addresses: vec![net("10.0.10.1/24")],
+                ..Default::default()
+            },
+        ];
+        cfg.cluster_shared.rules.push(RuleConfig {
+            id: "allow-lan-https".to_owned(),
+            enabled: true,
+            uid: None,
+            chain: firewall_config::RuleChain::Forward,
+            family: AddressFamily::Ipv4,
+            ingress_zone: "lan".to_owned(),
+            ingress_interface: None,
+            egress_zone: "wan".to_owned(),
+            egress_interface: None,
+            nat_mode: firewall_config::NatMode::Routed,
+            dnat_ref: None,
+            source: firewall_config::EndpointMatch::Any,
+            destination: firewall_config::EndpointMatch::Any,
+            destination_ipv6_suffix: None,
+            prefix_from_interface: None,
+            service_ref: None,
+            protocol: Some(firewall_config::L4Proto::Tcp),
+            destination_ports: vec![firewall_config::PortRange {
+                start: 443,
+                end: 443,
+            }],
+            syn_protection: Default::default(),
+            action: firewall_config::RuleAction::Allow,
+            ips_profile: None,
+            schedule_ref: Some("work-hours".to_owned()),
+            revoke_mode: firewall_config::RevokeMode::Immediate,
+            log_enabled: false,
+        });
+        cfg.cluster_shared
+            .objects
+            .domains
+            .push(firewall_config::DomainObjectConfig {
+                id: "blocked-social".to_owned(),
+                domains: vec!["*.social.example".to_owned()],
+            });
+        cfg.cluster_shared
+            .objects
+            .urls
+            .push(firewall_config::UrlObjectConfig {
+                id: "blocked-dl".to_owned(),
+                patterns: vec!["https://dl.bad.example/bin".to_owned()],
+            });
+        cfg.cluster_shared
+            .objects
+            .schedules
+            .push(firewall_config::ScheduleObjectConfig {
+                id: "work-hours".to_owned(),
+                active: true,
+                days_of_week: vec![firewall_config::Weekday::Mon],
+                start_time: Some("09:00".to_owned()),
+                end_time: Some("17:00".to_owned()),
+                utc_offset_minutes: 0,
+                timezone_label: Some("UTC".to_owned()),
+                ..Default::default()
+            });
+        cfg.cluster_shared
+            .ips
+            .profiles
+            .push(firewall_config::IpsProfileConfig {
+                id: "ips-edge".to_owned(),
+                blocked_domain_objects: vec!["blocked-social".to_owned()],
+                blocked_url_objects: vec!["blocked-dl".to_owned()],
+                ..Default::default()
+            });
+        cfg.cluster_shared
+            .ti_and_dns
+            .dns_proxy
+            .profiles
+            .push(firewall_config::DnsProfileConfig {
+                id: "dns-lan".to_owned(),
+                blocked_domain_objects: vec!["blocked-social".to_owned()],
+                ..Default::default()
+            });
+        cfg.cluster_shared.dhcp_server = firewall_config::DhcpServerConfig {
+            enabled: true,
+            subnets4: vec![firewall_config::Dhcpv4SubnetConfig {
+                id: 1,
+                interface: "eth0".to_owned(),
+                subnet: "10.0.10.0/24".parse().unwrap_or_else(|e| panic!("{e}")),
+                pool_start: std::net::Ipv4Addr::new(10, 0, 10, 100),
+                pool_end: std::net::Ipv4Addr::new(10, 0, 10, 200),
+                gateway: Some(std::net::Ipv4Addr::new(10, 0, 10, 1)),
+                dns_servers: vec![std::net::Ipv4Addr::new(10, 0, 10, 1)],
+                domain_name: None,
+                valid_lifetime_sec: 3600,
+                reservations: vec![],
+            }],
+            subnets6: vec![],
+            ..Default::default()
+        };
+
+        // Monday 2026-01-05 10:00:00 UTC => unix 1767607200 (inside window)
+        let ir_in = compile_policy(
+            &cfg,
+            &CompileContext {
+                eval_unix_sec: Some(1_767_607_200),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("stage7 compile failed: {e:?}"));
+        assert!(ir_in.objects.in_use_refs.contains_key("blocked-social"));
+        assert!(ir_in.objects.in_use_refs.contains_key("blocked-dl"));
+        assert!(ir_in.rules[0].schedule_active);
+
+        // Monday 2026-01-05 19:00:00 UTC => unix 1767639600 (outside window)
+        let ir_out = compile_policy(
+            &cfg,
+            &CompileContext {
+                eval_unix_sec: Some(1_767_639_600),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("stage7 compile outside window failed: {e:?}"));
+        assert!(!ir_out.rules[0].schedule_active);
+
+        // Conflict with dhcp_relay on the same interface must be rejected
+        let mut conflict_cfg = cfg.clone();
+        conflict_cfg.cluster_shared.dhcp_relay.enabled = true;
+        conflict_cfg.cluster_shared.dhcp_relay.downstream_interfaces = vec!["eth0".to_owned()];
+        conflict_cfg.cluster_shared.dhcp_relay.upstream_servers =
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 20, 5))];
+        assert!(compile_policy(&conflict_cfg, &CompileContext::default()).is_err());
     }
 }

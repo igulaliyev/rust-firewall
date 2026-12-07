@@ -14,11 +14,13 @@ appliance-release = ["firewall-config/appliance-release"]
 firewall-bpf-sys = { version = "0.1.0", path = "../../ebpf/firewall-bpf-sys" }
 firewall-config.workspace = true
 firewall-crypto = { workspace = true, default-features = false }
+firewall-diag.workspace = true
 firewall-ebpf = { version = "0.1.0", path = "../../ebpf/firewall-ebpf" }
 firewall-netlink.workspace = true
 firewall-services.workspace = true
 firewall-telemetry.workspace = true
 ipnet.workspace = true
+packet-core.workspace = true
 policy-ir.workspace = true
 rustix.workspace = true
 serde.workspace = true

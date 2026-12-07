@@ -13,26 +13,30 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use firewall_config::{
     BondMode, FirewallConfig, FlowSpecAction, InterfaceKind, PendingCommitBarrier, RevisionHeader,
-    RevisionStore, RevocationOverlayV1, SystemSlot, ZoneRole, save_overlay_atomic,
+    RevisionStore, RevocationOverlayV1, RevokeMode, SystemSlot, ZoneRole, save_overlay_atomic,
 };
 use firewall_crypto::{
     HardwareSecurityModule, HybridKeyPair, HybridPublicKey, NV_INDEX_REVISION_EPOCH,
     NV_INDEX_REVOCATION_EPOCH,
 };
+use firewall_diag::{TracerouteReportDto, traceroute_mtr_pinned_ip};
 use firewall_ha::HaBondSpec;
 use firewall_netlink::{
-    ConntrackEntrySummary, ConntrackFilterSpec, CtNetlinkClient, NftCompileEnv, NftNetlinkClient,
-    NftraceEvent, NftraceFilter, RtNetlinkClient, WgDeviceNetlinkSpec,
+    ConntrackEntrySummary, ConntrackFilterSpec, CtNetlinkClient, KernelRouteEntryDto,
+    KernelRpdbRuleDto, NeighborEntryDto, NftCompileEnv, NftNetlinkClient, NftraceEvent,
+    NftraceFilter, RtNetlinkClient, RuleHitCounterDto, WgDeviceNetlinkSpec,
     build_bootstrap_lockdown_table, compile_arp_table, compile_policy_to_nft,
 };
 use firewall_privileged::{
     DiagTelemetryDto, IPC_IO_TIMEOUT_SECS, MAX_IPC_FRAME_BYTES, PrivilegedRequest,
-    PrivilegedResponse, PrivilegedRuntimeStatusDto, VpnRuntimeStatusDto, apply_sysctl_plan,
-    plan_boot_lockdown, plan_policy_sysctls, read_total_ram_mb, resolve_allowed_uids,
+    PrivilegedResponse, PrivilegedRuntimeStatusDto, Stage7PrivilegedData, VpnRuntimeStatusDto,
+    apply_sysctl_plan, plan_boot_lockdown, plan_policy_sysctls, read_total_ram_mb,
+    resolve_allowed_uids,
 };
 use firewall_services::{
-    build_kea4_hardening_limits, build_wg_netlink_spec, decode_wg_key_b64, read_rosenpass_psk,
-    render_bird2_config, render_chrony_nts_config, render_radvd_config, render_rosenpass_config,
+    BirdLookingGlassQuery, build_kea4_hardening_limits, build_wg_netlink_spec, decode_wg_key_b64,
+    read_rosenpass_psk, render_bird2_config, render_chrony_nts_config, render_radvd_config,
+    render_rosenpass_config,
 };
 use firewall_update::{BootSlotState, SlotManager};
 use ipnet::IpNet;
@@ -158,6 +162,64 @@ pub trait DataplaneExecutor {
     fn get_vpn_runtime_status(&mut self) -> Result<VpnRuntimeStatusDto, AgentError> {
         Ok(VpnRuntimeStatusDto::default())
     }
+    /// Сбрасывает активные `conntrack`-сессии по меткам правил без добавления в `@revoked_ct_labels`
+    /// (используется при закрытии временного окна `Schedule` для `RevokeMode::Immediate`).
+    fn flush_conntrack_by_labels(&mut self, _labels: &[CtRuleLabel]) -> Result<usize, AgentError> {
+        Ok(0)
+    }
+    /// Stage 7: Счётчики срабатываний правил из ядра (`NFT_MSG_GETRULE`).
+    fn get_rule_counters(&mut self) -> Result<Vec<RuleHitCounterDto>, AgentError> {
+        Ok(Vec::new())
+    }
+    /// Stage 7: Живые таблицы соседей ядра (`ARP` / `NDP` / `Bridge FDB`).
+    fn get_neighbors(&mut self) -> Result<Vec<NeighborEntryDto>, AgentError> {
+        Ok(Vec::new())
+    }
+    /// Stage 7: Удаление аренды `Kea DHCPv4/v6`.
+    fn delete_dhcp_lease(&mut self, _ip: IpAddr) -> Result<(), AgentError> {
+        Ok(())
+    }
+    /// Stage 7: Таблицы маршрутов и правил RPDB ядра (`RTM_GETROUTE` + `RTM_GETRULE`).
+    fn get_kernel_routing(
+        &mut self,
+        _table_filter: Option<u32>,
+    ) -> Result<(Vec<KernelRouteEntryDto>, Vec<KernelRpdbRuleDto>), AgentError> {
+        Ok((Vec::new(), Vec::new()))
+    }
+    /// Stage 7: Pure-Rust Traceroute / MTR по уже закреплённому IP (`anti-SSRF`).
+    fn run_traceroute(
+        &mut self,
+        target_ip: IpAddr,
+        target_label: &str,
+        max_hops: u8,
+        probes_per_hop: u8,
+        timeout_ms: u64,
+    ) -> Result<TracerouteReportDto, AgentError> {
+        traceroute_mtr_pinned_ip(
+            target_ip,
+            target_label,
+            max_hops,
+            probes_per_hop,
+            timeout_ms,
+        )
+        .map_err(|e| AgentError::Broker(e.to_string()))
+    }
+    /// Stage 7: Read-only BIRD 2 Looking Glass через `bird.ctl`.
+    fn query_bird_looking_glass(
+        &mut self,
+        query: &BirdLookingGlassQuery,
+    ) -> Result<Stage7PrivilegedData, AgentError> {
+        let cmd = query
+            .to_safe_bird_command()
+            .unwrap_or_else(|_| "show status".to_owned());
+        Ok(Stage7PrivilegedData::BirdLookingGlass {
+            available: false,
+            command: cmd,
+            code: 0,
+            lines: Vec::new(),
+            detail: "BIRD 2 control socket is unavailable in mock executor".to_owned(),
+        })
+    }
     /// Возвращает текущий режим датаплейна (`privileged_broker`, `direct_netlink`, `dev_mock`, `broker_unreachable`, `mock`).
     fn dataplane_mode(&self) -> &'static str {
         "mock"
@@ -224,6 +286,7 @@ impl UdsBrokerExecutor {
             nftrace_events: None,
             nftrace_filter: None,
             vpn_status: None,
+            stage7_data: None,
         };
         match req {
             PrivilegedRequest::ApplyDataplane {
@@ -339,6 +402,87 @@ impl UdsBrokerExecutor {
             PrivilegedRequest::GetVpnRuntimeStatus => {
                 if let PrivilegedResponse::Ok { vpn_status, .. } = &mut resp {
                     *vpn_status = Some(Box::new(VpnRuntimeStatusDto::default()));
+                }
+            }
+            PrivilegedRequest::GetRuleCounters { .. } => {
+                if let PrivilegedResponse::Ok { stage7_data, .. } = &mut resp {
+                    *stage7_data = Some(Box::new(Stage7PrivilegedData::RuleCounters {
+                        counters: Vec::new(),
+                    }));
+                }
+            }
+            PrivilegedRequest::GetNeighbors => {
+                let neighbors = RtNetlinkClient::open()
+                    .and_then(|mut rt| rt.list_neighbors())
+                    .unwrap_or_default();
+                if let PrivilegedResponse::Ok { stage7_data, .. } = &mut resp {
+                    *stage7_data = Some(Box::new(Stage7PrivilegedData::Neighbors { neighbors }));
+                }
+            }
+            PrivilegedRequest::DeleteDhcpLease { ip } => {
+                if let PrivilegedResponse::Ok { detail, .. } = &mut resp {
+                    *detail = format!("dev-mock deleted DHCP lease {ip}");
+                }
+            }
+            PrivilegedRequest::GetKernelRouting { table_filter } => {
+                let (routes, rpdb_rules) = RtNetlinkClient::open()
+                    .map(|mut rt| {
+                        let r = rt.dump_routes(*table_filter).unwrap_or_default();
+                        let rules = rt.dump_rpdb_rules().unwrap_or_default();
+                        (r, rules)
+                    })
+                    .unwrap_or_default();
+                if let PrivilegedResponse::Ok { stage7_data, .. } = &mut resp {
+                    *stage7_data = Some(Box::new(Stage7PrivilegedData::KernelRouting {
+                        routes,
+                        rpdb_rules,
+                    }));
+                }
+            }
+            PrivilegedRequest::RunTraceroute {
+                target_ip,
+                target_label,
+                max_hops,
+                probes_per_hop,
+                timeout_ms,
+            } => {
+                let label = if target_label.trim().is_empty() {
+                    target_ip.to_string()
+                } else {
+                    target_label.clone()
+                };
+                match traceroute_mtr_pinned_ip(
+                    *target_ip,
+                    &label,
+                    *max_hops,
+                    *probes_per_hop,
+                    *timeout_ms,
+                ) {
+                    Ok(report) => {
+                        if let PrivilegedResponse::Ok { stage7_data, .. } = &mut resp {
+                            *stage7_data =
+                                Some(Box::new(Stage7PrivilegedData::Traceroute { report }));
+                        }
+                    }
+                    Err(e) => {
+                        return Ok(PrivilegedResponse::Error {
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
+            PrivilegedRequest::QueryBirdLookingGlass { query } => {
+                let command = query
+                    .to_safe_bird_command()
+                    .unwrap_or_else(|_| "show status".to_owned());
+                if let PrivilegedResponse::Ok { stage7_data, .. } = &mut resp {
+                    *stage7_data = Some(Box::new(Stage7PrivilegedData::BirdLookingGlass {
+                        available: false,
+                        command,
+                        code: 0,
+                        lines: Vec::new(),
+                        detail: "BIRD 2 control socket is unavailable in dev_mock mode".to_owned(),
+                    }));
                 }
             }
             _ => {}
@@ -677,6 +821,109 @@ impl DataplaneExecutor for UdsBrokerExecutor {
         }
     }
 
+    fn flush_conntrack_by_labels(&mut self, labels: &[CtRuleLabel]) -> Result<usize, AgentError> {
+        if labels.is_empty() {
+            return Ok(0);
+        }
+        let req = PrivilegedRequest::FlushConntrack {
+            labels: labels.to_vec(),
+        };
+        match self.send_blocking(&req)? {
+            PrivilegedResponse::Ok { ct_deleted, .. } => Ok(ct_deleted),
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
+    fn get_rule_counters(&mut self) -> Result<Vec<RuleHitCounterDto>, AgentError> {
+        let req = PrivilegedRequest::GetRuleCounters {
+            table_name: self.table_name.clone(),
+        };
+        match self.send_blocking(&req)? {
+            PrivilegedResponse::Ok { stage7_data, .. } => match stage7_data.map(|b| *b) {
+                Some(Stage7PrivilegedData::RuleCounters { counters }) => Ok(counters),
+                _ => Ok(Vec::new()),
+            },
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
+    fn get_neighbors(&mut self) -> Result<Vec<NeighborEntryDto>, AgentError> {
+        match self.send_blocking(&PrivilegedRequest::GetNeighbors)? {
+            PrivilegedResponse::Ok { stage7_data, .. } => match stage7_data.map(|b| *b) {
+                Some(Stage7PrivilegedData::Neighbors { neighbors }) => Ok(neighbors),
+                _ => Ok(Vec::new()),
+            },
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
+    fn delete_dhcp_lease(&mut self, ip: IpAddr) -> Result<(), AgentError> {
+        match self.send_blocking(&PrivilegedRequest::DeleteDhcpLease { ip })? {
+            PrivilegedResponse::Ok { .. } => Ok(()),
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
+    fn get_kernel_routing(
+        &mut self,
+        table_filter: Option<u32>,
+    ) -> Result<(Vec<KernelRouteEntryDto>, Vec<KernelRpdbRuleDto>), AgentError> {
+        let req = PrivilegedRequest::GetKernelRouting { table_filter };
+        match self.send_blocking(&req)? {
+            PrivilegedResponse::Ok { stage7_data, .. } => match stage7_data.map(|b| *b) {
+                Some(Stage7PrivilegedData::KernelRouting { routes, rpdb_rules }) => {
+                    Ok((routes, rpdb_rules))
+                }
+                _ => Ok((Vec::new(), Vec::new())),
+            },
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
+    fn run_traceroute(
+        &mut self,
+        target_ip: IpAddr,
+        target_label: &str,
+        max_hops: u8,
+        probes_per_hop: u8,
+        timeout_ms: u64,
+    ) -> Result<TracerouteReportDto, AgentError> {
+        let req = PrivilegedRequest::RunTraceroute {
+            target_ip,
+            target_label: target_label.to_owned(),
+            max_hops,
+            probes_per_hop,
+            timeout_ms,
+        };
+        match self.send_blocking(&req)? {
+            PrivilegedResponse::Ok { stage7_data, .. } => match stage7_data.map(|b| *b) {
+                Some(Stage7PrivilegedData::Traceroute { report }) => Ok(report),
+                _ => Err(AgentError::Broker(
+                    "брокер не вернул TracerouteReportDto".to_owned(),
+                )),
+            },
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
+    fn query_bird_looking_glass(
+        &mut self,
+        query: &BirdLookingGlassQuery,
+    ) -> Result<Stage7PrivilegedData, AgentError> {
+        let req = PrivilegedRequest::QueryBirdLookingGlass {
+            query: query.clone(),
+        };
+        match self.send_blocking(&req)? {
+            PrivilegedResponse::Ok { stage7_data, .. } => match stage7_data.map(|b| *b) {
+                Some(data @ Stage7PrivilegedData::BirdLookingGlass { .. }) => Ok(data),
+                _ => Err(AgentError::Broker(
+                    "брокер не вернул BirdLookingGlass".to_owned(),
+                )),
+            },
+            PrivilegedResponse::Error { message } => Err(AgentError::Broker(message)),
+        }
+    }
+
     fn dataplane_mode(&self) -> &'static str {
         #[cfg(all(not(feature = "appliance-release"), feature = "dev-mock-hsm"))]
         if self.dev_mock_dataplane_active() {
@@ -821,6 +1068,34 @@ impl DataplaneExecutor for DirectNetlinkExecutor {
         }
         let mut ct = CtNetlinkClient::open()?;
         Ok(ct.delete_by_filter(filter)?)
+    }
+
+    fn flush_conntrack_by_labels(&mut self, labels: &[CtRuleLabel]) -> Result<usize, AgentError> {
+        if labels.is_empty() {
+            return Ok(0);
+        }
+        let mut ct = CtNetlinkClient::open()?;
+        Ok(ct.delete_by_ct_labels(labels)?)
+    }
+
+    fn get_rule_counters(&mut self) -> Result<Vec<RuleHitCounterDto>, AgentError> {
+        let mut nft = NftNetlinkClient::open()?;
+        Ok(nft.dump_rule_counters(&self.table_name, firewall_netlink::uapi::NFPROTO_INET)?)
+    }
+
+    fn get_neighbors(&mut self) -> Result<Vec<NeighborEntryDto>, AgentError> {
+        let mut rt = RtNetlinkClient::open()?;
+        Ok(rt.list_neighbors()?)
+    }
+
+    fn get_kernel_routing(
+        &mut self,
+        table_filter: Option<u32>,
+    ) -> Result<(Vec<KernelRouteEntryDto>, Vec<KernelRpdbRuleDto>), AgentError> {
+        let mut rt = RtNetlinkClient::open()?;
+        let routes = rt.dump_routes(table_filter)?;
+        let rpdb_rules = rt.dump_rpdb_rules()?;
+        Ok((routes, rpdb_rules))
     }
 
     fn dataplane_mode(&self) -> &'static str {
@@ -1209,6 +1484,7 @@ impl PolicyOrchestrator {
 
         let boot_ctx = CompileContext {
             revoked_ct_labels: self.revoked_ct_labels.clone(),
+            eval_unix_sec: time_eval.allow_scheduled_windows.then_some(now),
             ..Default::default()
         };
         let mut ir = compile_policy(&outcome.config, &boot_ctx).map_err(AgentError::Validation)?;
@@ -1286,17 +1562,19 @@ impl PolicyOrchestrator {
                 })
                 .collect()
         });
+        // Проверяем Secure Time Floor до компиляции, чтобы расписания `schedule_ref`
+        // сразу оценивались в актуальном времени (fail-closed при отставании часов).
+        let now = current_unix_sec();
+        let time_eval = evaluate_time_floor(now, self.last_verified_utc_sec);
         let ctx = CompileContext {
             active_admin_source_ip: admin_source_ip,
             previous_rule_gens: prev_gens,
             revoked_ct_labels: self.revoked_ct_labels.clone(),
+            eval_unix_sec: time_eval.allow_scheduled_windows.then_some(now),
         };
         let mut candidate_ir =
             compile_policy(candidate_cfg, &ctx).map_err(AgentError::Validation)?;
 
-        // Проверяем Secure Time Floor: если часы отстали, закрываем расписания `schedule_ref`
-        let now = current_unix_sec();
-        let time_eval = evaluate_time_floor(now, self.last_verified_utc_sec);
         if !time_eval.allow_scheduled_windows {
             for r in &mut candidate_ir.rules {
                 r.schedule_active = false;
@@ -1974,6 +2252,112 @@ impl PolicyOrchestrator {
         Ok(true)
     }
 
+    /// Периодическая сверка временных окон `ScheduleObjectConfig` (дни недели / HH:MM / часовой пояс):
+    /// при изменении активности любого правила перекомпилирует активную политику, применяет её в `nftables`
+    /// и при закрытии окна правила с `RevokeMode::Immediate` сбрасывает его активные `conntrack`-сессии.
+    pub fn reconcile_schedule_transitions(
+        &mut self,
+        exec: &mut impl DataplaneExecutor,
+    ) -> Result<bool, AgentError> {
+        if self.pending.is_some() {
+            return Ok(false);
+        }
+        let (Some(active_cfg), Some(active_ir)) = (&self.active_config, &self.active_ir) else {
+            return Ok(false);
+        };
+        if !active_ir.rules.iter().any(|r| r.schedule_ref.is_some()) {
+            return Ok(false);
+        }
+
+        let now = current_unix_sec();
+        let time_eval = evaluate_time_floor(now, self.last_verified_utc_sec);
+        if time_eval.allow_scheduled_windows {
+            let _ = save_persisted_time_floor(&self.time_floor_path(), now);
+            self.last_verified_utc_sec = self.last_verified_utc_sec.max(now);
+        }
+
+        let schedules_by_name: BTreeMap<&str, &firewall_config::ScheduleObjectConfig> = active_cfg
+            .cluster_shared
+            .objects
+            .schedules
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+
+        let mut changed = false;
+        let mut newly_closed_immediate_labels = Vec::new();
+        for rule in &active_ir.rules {
+            let Some(ref sched_name) = rule.schedule_ref else {
+                continue;
+            };
+            let desired_active = if !time_eval.allow_scheduled_windows {
+                false
+            } else {
+                schedules_by_name
+                    .get(sched_name.as_str())
+                    .is_some_and(|s| s.is_active_at_unix(now))
+            };
+            if desired_active != rule.schedule_active {
+                changed = true;
+                if rule.schedule_active
+                    && !desired_active
+                    && rule.revoke_mode == RevokeMode::Immediate
+                {
+                    newly_closed_immediate_labels.push(rule.ct_label);
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+
+        let prev_gens: BTreeMap<String, (String, u32)> = active_ir
+            .rules
+            .iter()
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    (r.semantics_digest.clone(), r.ct_label.rule_gen),
+                )
+            })
+            .collect();
+        let ctx = CompileContext {
+            active_admin_source_ip: None,
+            previous_rule_gens: prev_gens,
+            revoked_ct_labels: self.revoked_ct_labels.clone(),
+            eval_unix_sec: time_eval.allow_scheduled_windows.then_some(now),
+        };
+        let mut next_ir = compile_policy(active_cfg, &ctx).map_err(AgentError::Validation)?;
+        if !time_eval.allow_scheduled_windows {
+            for r in &mut next_ir.rules {
+                r.schedule_active = false;
+            }
+        }
+
+        let xdp_deny = self.collect_xdp_deny_cidrs(&next_ir);
+        let staged_xdp_gen = if next_ir.ebpf.xdp_enabled {
+            exec.stage_xdp_generation(&xdp_deny)?
+        } else {
+            None
+        };
+        let env = self.build_compile_env(
+            &next_ir,
+            self.revoked_ct_labels.clone(),
+            Vec::new(),
+            Vec::new(),
+            now,
+        );
+        exec.apply_policy(&next_ir, &env)?;
+        if let Some(target_gen) = staged_xdp_gen {
+            exec.flip_xdp_generation(target_gen)?;
+        }
+        if !newly_closed_immediate_labels.is_empty() {
+            let _ = exec.flush_conntrack_by_labels(&newly_closed_immediate_labels);
+        }
+        self.active_ir = Some(next_ir);
+        Ok(true)
+    }
+
     fn resync_sshd_active_or_pending(&self) -> Result<(), AgentError> {
         if let Some(pending) = &self.pending {
             self.sync_sshd_if_configured(
@@ -2204,6 +2588,15 @@ pub(crate) fn sync_p1_runtime_snapshots(
     }
     if let Ok(raw) = serde_json::to_vec_pretty(&cfg.cluster_shared.ti_and_dns.dns_proxy) {
         write_atomic("dns-proxy-config.json", &raw);
+    }
+    if let Some(compiled_ir) = ir {
+        let l7_objects_payload = serde_json::json!({
+            "domains": compiled_ir.objects.domain_sets,
+            "urls": compiled_ir.objects.url_sets,
+        });
+        if let Ok(raw) = serde_json::to_vec_pretty(&l7_objects_payload) {
+            write_atomic("l7-objects.json", &raw);
+        }
     }
     // Сохраняем операторские локальные поля в `ti-config.json` и выгружаем ПОЛНУЮ конфигурацию TI из политики.
     let ti_target = target_dir.join("ti-config.json");

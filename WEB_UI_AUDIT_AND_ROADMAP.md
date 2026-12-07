@@ -7,7 +7,7 @@ Scope: `ui/gateway-ui/` (`app.ts`, `state.ts`, `dom.ts`, `crypto_api.ts`, `prese
 
 ## Executive Verdict
 
-The core engineering foundation of `rust-firewall` (data plane, cryptography, Netlink, eBPF, TPM 2.0, HA, DNSSEC, PQC backups) is well engineered, **while the Web UI layer (`ui/gateway-ui`) initially lagged behind the backend** across five systemic areas (Stages 1–6 below are already completed):
+The core engineering foundation of `rust-firewall` (data plane, cryptography, Netlink, eBPF, TPM 2.0, HA, DNSSEC, PQC backups) is well engineered, **while the Web UI layer (`ui/gateway-ui`) initially lagged behind the backend** across five systemic areas (Stages 1–8 below are all completed):
 
 1. **Full DOM wipe on state refresh (`notifyState() -> clearEl(root)`):** Background updates (SSE, 5s polling, toggle clicks) destroyed the active tab, dropped input focus, erased unsaved inline fields, and wiped one-time secrets/download buttons (mTLS keys and new admin TOTP secrets).
 2. **Global `disabled` overwrite & broken safety flows:** `btn.disabled = readOnly` re-enabled all `.mutating-btn` controls on an Active node (causing `TypeError` crashes when reordering edge rules and bypassing `in_use` object deletion guards), while Four-Eyes (2-of-N) was split across two incompatible stores.
@@ -172,13 +172,13 @@ Every `mutateConfig()`, `refresh*()`, SSE message, and 5-second poll triggered `
 - [x] **Runtime visibility & live VPN (`WireGuard`/`IPsec`):** Surface `bird_protocols`, `tc_rtt_samples`, `down_wan_marks`, `ti_status`, and `GET /api/v1/runtime/vpn` (`WG_CMD_GET_DEVICE` + VICI `list-sas`), key generator, secret uploader, and client `.conf` / SVG QR export.
 
 ### Stage 7 (P2) — Commercial-Grade NGFW Product Features
-- [ ] **Rule Hit Counters & Unused Rules:** `NftExpr::Counter` + userdata ID in `nft_compiler.rs`, `NFT_MSG_GETRULE` -> `GET /api/v1/runtime/rule-counters`, hit counters and unused-rule filter.
-- [ ] **Unified Live Log Tail:** Route kernel ACL verdicts (`NFLOG` group 10) and DAI alerts into `SecurityEventRing`, expand SSE, add quick actions (`Filter`, `Revoke`, `Simulate`, `Export CSV/JSON`).
-- [ ] **Local Kea DHCPv4/v6 Server + ARP/NDP/Bridge FDB:** Kea pools/reservations (`list_leases6`, `delete_lease4`) and live `RTM_GETNEIGH` (`AF_INET`/`AF_INET6`/`AF_BRIDGE`) tables.
-- [ ] **Full `Schedules` & L7 Profiles:** Days-of-week/hours/timezone schedules; bind `Domain`/`URL Objects` to L7 Guard / Protective DNS.
-- [ ] **Extended Diagnostics (Looking Glass):** Traceroute / MTR, DNS/DNSSEC recursor probe, kernel route/rule viewer (`RTM_GETROUTE`/`RTM_GETRULE`), and safe BIRD Looking Glass.
+- [x] **Rule Hit Counters & Unused Rules:** `NftExpr::Counter` + userdata ID in `nft_compiler.rs`, `NFT_MSG_GETRULE` -> `GET /api/v1/runtime/rule-counters`, hit counters and unused-rule filter.
+- [x] **Unified Live Log Tail:** Route kernel ACL verdicts (`NFLOG` group 10) and DAI alerts into `SecurityEventRing`, expand SSE, add quick actions (`Filter`, `Revoke`, `Simulate`, `Export CSV/JSON`).
+- [x] **Local Kea DHCPv4/v6 Server + ARP/NDP/Bridge FDB:** Kea pools/reservations (`list_leases6`, `delete_lease4`) and live `RTM_GETNEIGH` (`AF_INET`/`AF_INET6`/`AF_BRIDGE`) tables.
+- [x] **Full `Schedules` & L7 Profiles:** Days-of-week/hours/timezone schedules; bind `Domain`/`URL Objects` to L7 Guard / Protective DNS.
+- [x] **Extended Diagnostics (Looking Glass):** Traceroute / MTR, DNS/DNSSEC recursor probe, kernel route/rule viewer (`RTM_GETROUTE`/`RTM_GETRULE`), and safe BIRD Looking Glass.
 
 ### Stage 8 (P2) — UX Redesign (Slide-Over Drawers), Zone Policy Matrix / SVG Topology & A11y
-- [ ] **Slide-Over Drawers & Structured Builders:** `openDrawer()` with `Basic / Advanced` and focus-trap; structured editors replacing colon-delimited DSLs and `<select>` bound to real NICs/zones/objects.
-- [ ] **Inter-Zone Policy Matrix & SVG Topology:** Interactive `Ingress x Egress Zone` matrix above the ACL table and pure SVG topology map compliant with Strict CSP.
-- [ ] **Search, Keyboard Navigation & A11y:** Search/sort across all tables, keyboard `Command Palette`, `<label htmlFor>`, `aria-label`, `role="dialog"` + focus-trap, compact Topbar, and responsive `<= 980px` / `< 375px` layouts.
+- [x] **Slide-Over Drawers & Structured Builders:** `openDrawer()` with `Basic / Advanced` and focus-trap; structured editors replacing colon-delimited DSLs and `<select>` bound to real NICs/zones/objects.
+- [x] **Inter-Zone Policy Matrix & SVG Topology:** Interactive `Ingress x Egress Zone` matrix above the ACL table and pure SVG topology map compliant with Strict CSP.
+- [x] **Search, Keyboard Navigation & A11y:** Search/sort across all tables, keyboard `Command Palette`, `<label htmlFor>`, `aria-label`, `role="dialog"` + focus-trap, compact Topbar, and responsive `<= 980px` / `< 375px` layouts.
