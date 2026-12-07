@@ -7358,7 +7358,6 @@ mod tests {
         );
 
         let dir = tempfile::tempdir()?;
-        let signer = HybridKeyPair::generate()?;
         let now = 1_796_580_000u64;
         let admin_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let password = "Correct-Horse-Battery-Staple-2026!";
@@ -7366,9 +7365,13 @@ mod tests {
         let make_state = |sub: &str,
                           expected_origins: Vec<String>|
          -> Result<
-            (ApiServerState<InProcessBackend>, Vec<u8>),
+            (
+                ApiServerState<InProcessBackend<DummyExec, InMemoryHsm>>,
+                Vec<u8>,
+            ),
             Box<dyn std::error::Error>,
         > {
+            let signer = HybridKeyPair::generate()?;
             let (auth, boot_tok) = AuthManager::initialize_with_bootstrap(None)?;
             let mut hsm = InMemoryHsm::new();
             let mut orchestrator = PolicyOrchestrator::new(dir.path().join(sub), SystemSlot::SlotA);
@@ -7396,7 +7399,7 @@ mod tests {
                     Box::new(orchestrator),
                     DummyExec,
                     hsm,
-                    Box::new(signer.clone()),
+                    Box::new(signer),
                     None,
                 ),
                 auth,
