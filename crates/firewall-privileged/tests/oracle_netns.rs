@@ -160,6 +160,7 @@ fn build_lab_config() -> FirewallConfig {
         });
     cfg.cluster_shared.nat.snat.push(SnatRuleConfig {
         id: "lan-snat".to_owned(),
+        enabled: true,
         ingress_zones: vec!["lan".to_owned()],
         egress_zone: "wan".to_owned(),
         egress_interface: Some("wan0".to_owned()),
@@ -171,6 +172,7 @@ fn build_lab_config() -> FirewallConfig {
     cfg.cluster_shared.management_auth.web_portal.allowed_cidrs = vec![net("10.99.0.0/24")];
     cfg.cluster_shared.rules.push(RuleConfig {
         id: "lan-wan-8080".to_owned(),
+        enabled: true,
         uid: Some(42),
         chain: RuleChain::Forward,
         family: AddressFamily::Ipv4,

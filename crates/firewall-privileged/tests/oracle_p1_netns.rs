@@ -217,6 +217,7 @@ fn build_p1_lab_config() -> FirewallConfig {
     }];
     cfg.cluster_shared.routing.pbr_rules = vec![PbrRuleConfig {
         id: "pbr-lan".to_owned(),
+        enabled: true,
         family: AddressFamily::Ipv4,
         ingress_zone: "lan".to_owned(),
         source_cidr: None,
@@ -262,6 +263,7 @@ fn build_p1_lab_config() -> FirewallConfig {
 
     cfg.cluster_shared.rules.push(RuleConfig {
         id: "lan-to-wan-443".to_owned(),
+        enabled: true,
         uid: Some(10),
         chain: RuleChain::Forward,
         family: AddressFamily::Ipv4,
@@ -513,6 +515,7 @@ fn p1_enterprise_linux_612_netns_oracle() {
             copy_range: 4096,
             queue_maxlen: 512,
             handoff_socket: sock_str,
+            defer_if_missing: false,
         };
         let _ = fs::write(&req_path, serde_json::to_vec(&req).unwrap_or_default());
         let out = Command::new("sudo")

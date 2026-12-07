@@ -75,6 +75,7 @@ impl CompiledRule {
             semantics_digest: self.semantics_digest.clone(),
             immediate_revoke: self.revoke_mode == RevokeMode::Immediate,
             schedule_active: self.schedule_active,
+            is_blocking: self.action != RuleAction::Allow,
         }
     }
 }
@@ -117,7 +118,7 @@ pub fn validate_and_compile_policy_rules(
 
     let mut seen_rule_ids = BTreeSet::new();
     let mut seen_rule_uids = BTreeSet::new();
-    let mut compiled_rules = Vec::with_capacity(cfg.cluster_shared.rules.len());
+    let mut compiled_rules: Vec<CompiledRule> = Vec::with_capacity(cfg.cluster_shared.rules.len());
 
     for r in &cfg.cluster_shared.rules {
         let rp = format!("rules.{}", r.id);
@@ -143,6 +144,9 @@ pub fn validate_and_compile_policy_rules(
                 format!("{rp}.uid"),
                 format!("коллизия/дубликат rule_uid {uid} для правила '{}'", r.id),
             ));
+        }
+        if !r.enabled {
+            continue;
         }
 
         // Проверка зон и привязанных интерфейсов
@@ -263,7 +267,7 @@ pub fn validate_and_compile_policy_rules(
                         .nat
                         .one_to_one
                         .iter()
-                        .find(|b| b.id == *ref_id)
+                        .find(|b| b.enabled && b.id == *ref_id)
                     {
                         if !ip_matches_family(nat11.internal_ip, r.family) {
                             errors.push(ValidationError::new(
@@ -290,7 +294,9 @@ pub fn validate_and_compile_policy_rules(
                         errors.push(ValidationError::new(
                             ValidationCode::ErrDnatNotFound,
                             &rp,
-                            format!("объект dnat_ref '{ref_id}' не найден"),
+                            format!(
+                                "объект dnat_ref '{ref_id}' не найден или отключён (enabled: false)"
+                            ),
                         ));
                     }
                 }
@@ -359,9 +365,9 @@ pub fn validate_and_compile_policy_rules(
                 .nat
                 .one_to_one
                 .iter()
-                .find(|b| b.id == id)
+                .find(|b| b.enabled && b.id == id)
         });
-        let semantics_digest = compute_rule_semantics_digest(
+        let mut semantics_digest = compute_rule_semantics_digest(
             r,
             resolved_proto,
             &resolved_ports,
@@ -372,6 +378,35 @@ pub fn validate_and_compile_policy_rules(
             resolved_one_to_one,
             objs,
         );
+        // Для правил `Allow` подмешиваем в `semantics_digest` отпечатки всех активных вышестоящих
+        // блокирующих правил (`Deny`/`Drop`/`Reject`) с пересекающейся областью `(chain, family, zones, proto)`.
+        // Вставка/изменение/активация `Deny` поверх неизменившегося `Allow` автоматически инкрементирует
+        // `rule_gen` и отправляет старую метку `Allow` в `@revoked_rule_gens`, обрывая выжившие `ESTABLISHED`-потоки!
+        if r.action == RuleAction::Allow {
+            let overlapping_blockers: Vec<(&str, &str)> = compiled_rules
+                .iter()
+                .filter(|prev| {
+                    prev.action != RuleAction::Allow
+                        && prev.schedule_active
+                        && prev.chain == r.chain
+                        && prev.family == r.family
+                        && zones_may_overlap(prev.chain, prev, r)
+                        && protos_may_overlap(prev.protocol, resolved_proto)
+                })
+                .map(|prev| (prev.id.as_str(), prev.semantics_digest.as_str()))
+                .collect();
+            if !overlapping_blockers.is_empty() {
+                let mut ctx_h = digest::Context::new(&digest::SHA256);
+                feed_lp(&mut ctx_h, "FW-ALLOW-PRECEDENCE-V1");
+                feed_lp(&mut ctx_h, &semantics_digest);
+                for (bid, bdig) in overlapping_blockers {
+                    feed_lp(&mut ctx_h, bid);
+                    feed_lp(&mut ctx_h, bdig);
+                }
+                let d = ctx_h.finish();
+                semantics_digest = format!("sha256:{}", hex::encode(d.as_ref()));
+            }
+        }
         let mut rule_gen = match ctx.previous_rule_gens.get(&r.id) {
             Some((prev_digest, prev_gen)) if prev_digest == &semantics_digest => *prev_gen,
             Some((_, prev_gen)) => prev_gen.saturating_add(1),
@@ -418,7 +453,13 @@ pub fn validate_and_compile_policy_rules(
     (
         cfg.cluster_shared.zones.clone(),
         dnat_map,
-        cfg.cluster_shared.nat.snat.clone(),
+        cfg.cluster_shared
+            .nat
+            .snat
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect(),
         compiled_rules,
     )
 }
@@ -444,15 +485,19 @@ fn validate_nat(
     errors: &mut Vec<ValidationError>,
 ) -> BTreeMap<String, DnatRuleConfig> {
     let mut dnat_map = BTreeMap::new();
+    let mut seen_dnat_ids = BTreeSet::new();
 
     for d in &cfg.cluster_shared.nat.dnat {
         let p = format!("nat.dnat.{}", d.id);
-        if dnat_map.contains_key(&d.id) {
+        if !seen_dnat_ids.insert(d.id.as_str()) {
             errors.push(ValidationError::new(
                 ValidationCode::ErrDuplicateObjectId,
                 &p,
                 format!("дублирующийся идентификатор DNAT '{}'", d.id),
             ));
+        }
+        if !d.enabled {
+            continue;
         }
         if !zones.contains_key(&d.ingress_zone) {
             errors.push(ValidationError::new(
@@ -579,6 +624,9 @@ fn validate_nat(
                 format!("дублирующийся идентификатор 1:1 NAT '{}'", b.id),
             ));
         }
+        if !b.enabled {
+            continue;
+        }
         if !net.by_name.contains_key(&b.external_interface) {
             errors.push(ValidationError::new(
                 ValidationCode::ErrInterfaceNotFound,
@@ -629,6 +677,9 @@ fn validate_nat(
                 &p,
                 format!("дублирующийся идентификатор SNAT '{}'", s.id),
             ));
+        }
+        if !s.enabled {
+            continue;
         }
         for iz in &s.ingress_zones {
             if !zones.contains_key(iz) {
@@ -921,6 +972,17 @@ fn validate_endpoint(
                             &p,
                             format!(
                                 "отрицание объекта класса Identity ('!{id}') запрещено в L3/L4 правилах"
+                            ),
+                        ));
+                    }
+                }
+                ObjectKind::Domain => {
+                    if is_negated {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrEmptyNegation,
+                            &p,
+                            format!(
+                                "отрицание динамического объекта класса Domain ('!{id}') запрещено в L3/L4 правилах"
                             ),
                         ));
                     }
@@ -1390,4 +1452,30 @@ fn compute_rule_semantics_digest(
     feed_lp(&mut ctx, if rule.log_enabled { "1" } else { "0" });
     let d = ctx.finish();
     format!("sha256:{}", hex::encode(d.as_ref()))
+}
+
+fn zone_field_overlaps(a: &str, b: &str) -> bool {
+    a.is_empty() || b.is_empty() || a == "any" || b == "any" || a == b
+}
+
+fn zones_may_overlap(
+    chain: RuleChain,
+    prev: &CompiledRule,
+    curr: &firewall_config::RuleConfig,
+) -> bool {
+    match chain {
+        RuleChain::Input => zone_field_overlaps(&prev.ingress_zone, &curr.ingress_zone),
+        RuleChain::Output => zone_field_overlaps(&prev.egress_zone, &curr.egress_zone),
+        RuleChain::Forward => {
+            zone_field_overlaps(&prev.ingress_zone, &curr.ingress_zone)
+                && zone_field_overlaps(&prev.egress_zone, &curr.egress_zone)
+        }
+    }
+}
+
+fn protos_may_overlap(a: Option<L4Proto>, b: Option<L4Proto>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
 }

@@ -71,33 +71,66 @@ pub struct RuleGenSnapshot {
     pub semantics_digest: String,
     pub immediate_revoke: bool,
     pub schedule_active: bool,
+    /// `true`, если правило блокирующее (`Deny`/`Drop`/`Reject`), способное перекрыть нижестоящие `Allow`.
+    #[serde(default)]
+    pub is_blocking: bool,
 }
 
 /// Вычисляет дельту отзыва между старым и новым набором правил:
 /// - удалённые правила с `immediate_revoke` попадают в `revoked_labels`;
-/// - изменённые (суженные/переопределённые) правила или правила с истекшим `schedule_active`
-///   с `immediate_revoke` отправляют старую метку в `revoked_labels` (и получают новый `rule_gen`).
+/// - изменённые (суженные/переопределённые) правила, правила с истекшим `schedule_active`,
+///   а также неизменившиеся `Allow`-правила, над которыми появилось или изменилось блокирующее правило
+///   (`is_blocking && schedule_active`), отправляют старую метку в `revoked_labels` (и получают новый `rule_gen`).
 #[must_use]
 pub fn compute_revocation_plan(
     previous: &[RuleGenSnapshot],
     current: &[RuleGenSnapshot],
 ) -> RevocationPlan {
-    let curr_by_id: BTreeMap<&str, &RuleGenSnapshot> =
-        current.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+    let curr_by_id: BTreeMap<&str, (usize, &RuleGenSnapshot)> = current
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| (r.rule_id.as_str(), (idx, r)))
+        .collect();
 
     let mut revoked = BTreeSet::new();
-    for old_rule in previous {
-        if !old_rule.immediate_revoke {
-            continue;
-        }
+    for (old_idx, old_rule) in previous.iter().enumerate() {
         match curr_by_id.get(old_rule.rule_id.as_str()) {
             None => {
-                revoked.insert(old_rule.label);
+                if old_rule.immediate_revoke {
+                    revoked.insert(old_rule.label);
+                }
             }
-            Some(new_rule) => {
-                if new_rule.semantics_digest != old_rule.semantics_digest
+            Some(&(new_idx, new_rule)) => {
+                let mut invalidated_by_any_blocker = false;
+                let mut invalidated_by_immediate_blocker = false;
+                // Если над `Allow`-правилом появилось, активировалось или изменилось более приоритетное
+                // блокирующее правило (`Deny`/`Drop`/`Reject`), старую метку `Allow` необходимо отозвать,
+                // чтобы `ESTABLISHED`-соединения не выжили. Если вставленное `Deny`-правило имеет
+                // `immediate_revoke == true`, отзыв выполняется немедленно даже для `Graceful`-`Allow`!
+                if !new_rule.is_blocking {
+                    let prev_blockers: BTreeMap<&str, &str> = previous[..old_idx]
+                        .iter()
+                        .filter(|b| b.is_blocking && b.schedule_active)
+                        .map(|b| (b.rule_id.as_str(), b.semantics_digest.as_str()))
+                        .collect();
+                    for b in &current[..new_idx] {
+                        if b.is_blocking
+                            && b.schedule_active
+                            && prev_blockers.get(b.rule_id.as_str())
+                                != Some(&b.semantics_digest.as_str())
+                        {
+                            invalidated_by_any_blocker = true;
+                            if b.immediate_revoke {
+                                invalidated_by_immediate_blocker = true;
+                            }
+                        }
+                    }
+                }
+                let self_invalidated = new_rule.semantics_digest != old_rule.semantics_digest
                     || (old_rule.schedule_active && !new_rule.schedule_active)
-                    || new_rule.label.rule_gen != old_rule.label.rule_gen
+                    || new_rule.label.rule_gen != old_rule.label.rule_gen;
+                if (old_rule.immediate_revoke && (self_invalidated || invalidated_by_any_blocker))
+                    || invalidated_by_immediate_blocker
                 {
                     revoked.insert(old_rule.label);
                 }

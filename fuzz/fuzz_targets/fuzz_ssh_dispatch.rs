@@ -10,6 +10,8 @@ fuzz_target!(|data: &[u8]| {
                 assert!(!a.contains(".."));
                 assert!(!a.starts_with("--broker-sock"));
                 assert!(!a.starts_with("--agent-sock"));
+                assert!(!a.starts_with("--bird-sock"));
+                assert!(!a.starts_with("--mstpd-sock"));
                 assert!(!a.starts_with("--direct-broker"));
                 assert!(!a.starts_with("--luks2-header"));
             }

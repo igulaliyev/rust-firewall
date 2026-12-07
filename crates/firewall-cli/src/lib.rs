@@ -404,7 +404,12 @@ pub fn enforce_ssh_dispatch_policy(
         } => {
             return Err("подкоманда запрещена в режиме --ssh-dispatch".to_owned());
         }
-        Commands::Draft { .. } => ("draft", false),
+        Commands::Draft { action } => {
+            if let DraftCommands::Check { file, .. } = action {
+                check_ssh_path(file)?;
+            }
+            ("draft", false)
+        }
         Commands::Ha {
             action: HaCommands::Status,
         } => ("ha-status", false),
@@ -544,6 +549,7 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                     expected_base_rev_id,
                     admin_source_ip: None,
                     confirm_ttl_secs,
+                    four_eyes_verified: false,
                 };
                 let resp =
                     send_agent_rpc_blocking(&cli.agent_sock, &req).map_err(|e| e.to_string())?;
@@ -648,6 +654,8 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                     cidr: None,
                     label: Some(label),
                     subject: None,
+                    cert_x5t_s256: None,
+                    key_id: None,
                 };
                 let resp =
                     send_agent_rpc_blocking(&cli.agent_sock, &req).map_err(|e| e.to_string())?;
@@ -793,7 +801,7 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
             HaCommands::Status => {
                 let status_path = std::env::var_os("FIREWALL_HA_STATUS")
                     .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("/run/firewall/ha-status.json"));
+                    .unwrap_or_else(|| PathBuf::from("/run/firewall-ha/status.json"));
                 if let Ok(raw) = fs::read_to_string(&status_path) {
                     Ok(raw)
                 } else {
@@ -818,20 +826,18 @@ async fn execute_cli_command(cli: Cli) -> Result<String, String> {
                             .to_owned(),
                     );
                 }
-                if reason.trim().len() < 4 {
-                    return Err("укажите непустую причину инцидента (--reason)".to_owned());
+                if reason.trim().len() < 8 {
+                    return Err(
+                        "укажите непустую причину инцидента (--reason, минимум 8 символов)"
+                            .to_owned(),
+                    );
                 }
-                let req = PrivilegedRequest::PromoteHaNode {
-                    entries: Vec::new(),
-                    revoked_cidrs: Vec::new(),
-                    quarantine_cidrs: Vec::new(),
-                    revoked_labels: Vec::new(),
-                    floating_vips: Vec::new(),
+                let req = AgentRequest::HaForcePromote {
+                    incident_reason: reason,
                 };
-                let resp = send_broker_rpc(&cli.broker_sock, &req)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                format_broker_response(resp)
+                let resp =
+                    send_agent_rpc_blocking(&cli.agent_sock, &req).map_err(|e| e.to_string())?;
+                format_agent_response(resp)
             }
         },
         Commands::Diag { action } => match action {
@@ -1146,6 +1152,28 @@ mod tests {
                 "../etc/shadow".to_owned()
             ))
         );
+        assert_eq!(
+            parse_ssh_dispatch_args("diag looking-glass --bird-sock /run/firewall/agent.sock"),
+            Err(SshDispatchError::ForbiddenArgument(
+                "--bird-sock".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("diag --mstpd-sock=/run/firewall/agent.sock"),
+            Err(SshDispatchError::ForbiddenArgument(
+                "--mstpd-sock=/run/firewall/agent.sock".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("ti \"0  i \" f t --bird-sockk1iIf!0"),
+            Err(SshDispatchError::ForbiddenArgument(
+                "--bird-sockk1iIf!0".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ssh_dispatch_args("status -cstatus"),
+            Err(SshDispatchError::ForbiddenArgument("-cstatus".to_owned()))
+        );
         let ok = parse_ssh_dispatch_args("revoke --rule-uid 10 --rule-gen 2");
         assert_eq!(
             ok,
@@ -1180,6 +1208,25 @@ mod tests {
                 Some(&Commands::Status),
             )
             .is_err()
+        );
+        // Draft Check поверх недоверенного пути /etc/passwd обязан отклоняться ещё до RPC
+        let draft_err = enforce_ssh_dispatch_policy(
+            Path::new("/nonexistent/agent.sock"),
+            "admin",
+            "10.99.0.50 51234 10.99.0.1 22",
+            Some(&Commands::Draft {
+                action: DraftCommands::Check {
+                    file: PathBuf::from("/etc/passwd"),
+                    base_rev: 0,
+                },
+            }),
+        );
+        assert!(draft_err.is_err());
+        assert!(
+            draft_err
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("произвольных путей") || e.contains("/etc/firewall"))
         );
         // AgentResponse::Error обязан возвращать Err (код возврата процесса != 0)!
         assert!(

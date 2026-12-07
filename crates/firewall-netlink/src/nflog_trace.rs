@@ -1,15 +1,198 @@
 //! Подписчики `NFNL_SUBSYS_ULOG` (`nflog`) и `NFT_MSG_TRACE` (`nftrace`) с обязательным усечением
 //! строго по границе заголовка L4 (`0` байт L7-полезной нагрузки даже на усечённых буферах ядра).
 
+use std::time::Duration;
+
 use packet_core::{HEADERS_ONLY_MAX_CAP, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 use serde::{Deserialize, Serialize};
 
-use crate::nl_wire::iter_nlas;
+use crate::error::NetlinkError;
+use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas, iter_nlmsgs_lazy};
 use crate::uapi::{
-    NFTA_TRACE_CHAIN, NFTA_TRACE_ID, NFTA_TRACE_IIF, NFTA_TRACE_NETWORK_HEADER, NFTA_TRACE_NFPROTO,
-    NFTA_TRACE_OIF, NFTA_TRACE_RULE_HANDLE, NFTA_TRACE_TABLE, NFTA_TRACE_TRANSPORT_HEADER,
-    NFTA_TRACE_TYPE, NFULA_PAYLOAD, NFULA_PREFIX,
+    NFNETLINK_V0, NFNL_SUBSYS_ULOG, NFPROTO_UNSPEC, NFTA_TRACE_CHAIN, NFTA_TRACE_ID,
+    NFTA_TRACE_IIF, NFTA_TRACE_NETWORK_HEADER, NFTA_TRACE_NFPROTO, NFTA_TRACE_OIF,
+    NFTA_TRACE_RULE_HANDLE, NFTA_TRACE_TABLE, NFTA_TRACE_TRANSPORT_HEADER, NFTA_TRACE_TYPE,
+    NFULA_CFG_CMD, NFULA_CFG_MODE, NFULA_HWHEADER, NFULA_IFINDEX_INDEV, NFULA_IFINDEX_PHYSINDEV,
+    NFULA_PAYLOAD, NFULA_PREFIX, NFULNL_COPY_PACKET, NFULNL_MSG_CONFIG, NFULNL_MSG_PACKET,
+    NLM_F_ACK, NLM_F_REQUEST, nfnl_msg_type,
 };
+
+const NFULNL_CFG_CMD_BIND: u8 = 1;
+
+/// Pure-Rust подписка на группу `NFNL_SUBSYS_ULOG` (`NFLOG`) для чтения L3/L4-заголовков в `pcap_ring`.
+pub struct NflogSocket {
+    sock: NetlinkSocket,
+}
+
+impl NflogSocket {
+    pub fn open_and_bind(group: u16, copy_range: u32) -> Result<Self, NetlinkError> {
+        Self::open_and_bind_with_cap(group, copy_range.min(256), Duration::from_millis(250))
+    }
+
+    /// Расширенная подписка `NFLOG` с потолком `copy_range <= 65_535` (используется для `FullPayload` PCAP `DIAG-04`
+    /// и пассивного DHCP snooping группы `21`).
+    pub fn open_and_bind_ext(
+        group: u16,
+        copy_range: u32,
+        read_timeout: Duration,
+    ) -> Result<Self, NetlinkError> {
+        Self::open_and_bind_with_cap(group, copy_range.min(65_535), read_timeout)
+    }
+
+    fn open_and_bind_with_cap(
+        group: u16,
+        clamped_copy_range: u32,
+        read_timeout: Duration,
+    ) -> Result<Self, NetlinkError> {
+        let mut sock = NetlinkSocket::open(NetlinkProto::Netfilter, 0)?;
+        let mut buf = NlBuf::new();
+        let seq = sock.next_seq();
+        let m = buf.begin_nlmsg(
+            nfnl_msg_type(NFNL_SUBSYS_ULOG, NFULNL_MSG_CONFIG),
+            NLM_F_REQUEST | NLM_F_ACK,
+            seq,
+        );
+        buf.push_nfgenmsg(NFPROTO_UNSPEC, NFNETLINK_V0, group);
+        buf.attr(NFULA_CFG_CMD, &[NFULNL_CFG_CMD_BIND]);
+        let mut mode = [0u8; 6];
+        mode[0..4].copy_from_slice(&clamped_copy_range.to_be_bytes());
+        mode[4] = NFULNL_COPY_PACKET;
+        mode[5] = 0;
+        buf.attr(NFULA_CFG_MODE, &mode);
+        buf.end_nlmsg(m);
+        sock.transact_ack(buf.as_slice(), &[seq])?;
+        sock.set_recv_timeout(Some(read_timeout))?;
+        Ok(Self { sock })
+    }
+
+    /// Динамически изменяет длину копирования `NFULA_CFG_MODE` на уже привязанном `NFLOG`-сокете
+    /// (переключение `HeadersOnly` 128B <-> `FullPayload` 16 KiB без потери привязки).
+    pub fn reconfigure_copy_range(
+        &mut self,
+        group: u16,
+        copy_range: u32,
+    ) -> Result<(), NetlinkError> {
+        let mut buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = buf.begin_nlmsg(
+            nfnl_msg_type(NFNL_SUBSYS_ULOG, NFULNL_MSG_CONFIG),
+            NLM_F_REQUEST | NLM_F_ACK,
+            seq,
+        );
+        buf.push_nfgenmsg(NFPROTO_UNSPEC, NFNETLINK_V0, group);
+        let mut mode = [0u8; 6];
+        mode[0..4].copy_from_slice(&copy_range.min(65_535).to_be_bytes());
+        mode[4] = NFULNL_COPY_PACKET;
+        mode[5] = 0;
+        buf.attr(NFULA_CFG_MODE, &mode);
+        buf.end_nlmsg(m);
+        self.sock.transact_ack(buf.as_slice(), &[seq])
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), NetlinkError> {
+        self.sock.set_recv_timeout(timeout)
+    }
+
+    pub fn recv_events(&self, buf: &mut [u8]) -> Result<Vec<NflogEvent>, NetlinkError> {
+        let n = self.sock.recv_raw(buf)?;
+        let mut out = Vec::new();
+        let pkt_type = nfnl_msg_type(NFNL_SUBSYS_ULOG, NFULNL_MSG_PACKET);
+        for msg in iter_nlmsgs_lazy(&buf[..n])? {
+            if msg.nlmsg_type == pkt_type
+                && msg.payload.len() >= 4
+                && let Some(ev) = decode_nflog_packet(&msg.payload[4..])
+            {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Читает сырые события `NFLOG` (с `NFULA_PREFIX`, `NFULA_IFINDEX_*`, `NFULA_HWHEADER` и до `max_payload_bytes` L3+ payload).
+    pub fn recv_raw_events(
+        &self,
+        buf: &mut [u8],
+        max_payload_bytes: usize,
+    ) -> Result<Vec<NflogRawEvent>, NetlinkError> {
+        let n = self.sock.recv_raw(buf)?;
+        let mut out = Vec::new();
+        let pkt_type = nfnl_msg_type(NFNL_SUBSYS_ULOG, NFULNL_MSG_PACKET);
+        for msg in iter_nlmsgs_lazy(&buf[..n])? {
+            if msg.nlmsg_type == pkt_type
+                && msg.payload.len() >= 4
+                && let Some(ev) = decode_nflog_raw_packet(&msg.payload[4..], max_payload_bytes)
+            {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Сырое декодированное событие `NFULNL_MSG_PACKET` (для `FullPayload` PCAP и пассивного DHCP snooping).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NflogRawEvent {
+    pub prefix: String,
+    pub indev_ifindex: u32,
+    pub physindev_ifindex: u32,
+    pub hw_header: Vec<u8>,
+    pub raw_l3_packet: Vec<u8>,
+}
+
+/// Разбирает сырой payload `NFULNL_MSG_PACKET` с извлечением `prefix`, `indev`/`physindev`, `hw_header` и пакета (<= `max_payload_bytes`).
+pub fn decode_nflog_raw_packet(
+    payload_after_nfgenmsg: &[u8],
+    max_payload_bytes: usize,
+) -> Option<NflogRawEvent> {
+    let nlas = iter_nlas(payload_after_nfgenmsg).ok()?;
+    let mut prefix = String::new();
+    let mut indev_ifindex = 0u32;
+    let mut physindev_ifindex = 0u32;
+    let mut hw_header = Vec::new();
+    let mut raw_l3_packet = Vec::new();
+    let cap = max_payload_bytes.min(65_535);
+    for attr in nlas {
+        match attr.attr_type {
+            NFULA_PREFIX => {
+                prefix = String::from_utf8_lossy(attr.payload)
+                    .trim_end_matches('\0')
+                    .to_owned();
+            }
+            NFULA_IFINDEX_INDEV if attr.payload.len() == 4 => {
+                indev_ifindex = u32::from_be_bytes([
+                    attr.payload[0],
+                    attr.payload[1],
+                    attr.payload[2],
+                    attr.payload[3],
+                ]);
+            }
+            NFULA_IFINDEX_PHYSINDEV if attr.payload.len() == 4 => {
+                physindev_ifindex = u32::from_be_bytes([
+                    attr.payload[0],
+                    attr.payload[1],
+                    attr.payload[2],
+                    attr.payload[3],
+                ]);
+            }
+            NFULA_HWHEADER => {
+                let take = attr.payload.len().min(32);
+                hw_header = attr.payload[..take].to_vec();
+            }
+            NFULA_PAYLOAD => {
+                let take = attr.payload.len().min(cap);
+                raw_l3_packet = attr.payload[..take].to_vec();
+            }
+            _ => {}
+        }
+    }
+    Some(NflogRawEvent {
+        prefix,
+        indev_ifindex,
+        physindev_ifindex,
+        hw_header,
+        raw_l3_packet,
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NflogEvent {

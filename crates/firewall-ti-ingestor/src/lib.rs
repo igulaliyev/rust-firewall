@@ -11,8 +11,8 @@ pub mod mmdb_and_feeds;
 
 pub use anti_ssrf_https::{
     HttpsFetchOutcome, HttpsFetchRequest, MAX_TI_HTTPS_REDIRECTS, ParsedHttpsUrl,
-    build_tls13_client_config, fetch_feed_https_anti_ssrf, parse_http1_response, parse_https_url,
-    resolve_redirect_url,
+    build_tls13_client_config, fetch_feed_https_anti_ssrf, load_system_root_cert_store,
+    parse_http1_response, parse_https_url, post_json_https_anti_ssrf, resolve_redirect_url,
 };
 pub use domain_fst::{
     DomainEntry, DomainMatch, HotDomainFilter, SuffixRadixSnapshot, normalize_domain,
@@ -22,7 +22,8 @@ pub use guardrails::{
 };
 pub use mmdb_and_feeds::{
     MmdbMetadata, MmdbReader, MmdbValue, build_minimal_ipv4_mmdb, parse_domain_feed,
-    parse_edl_json, parse_edl_netset_cidr, parse_stix_or_misp_json,
+    parse_edl_json, parse_edl_netset_cidr, parse_ja4_sslbl_feed, parse_rpz_ip_cidrs,
+    parse_stix_or_misp_json,
 };
 
 #[derive(Debug)]
@@ -273,5 +274,118 @@ fresh-nrd-2026.xyz
         };
         let res = fetch_feed_https_anti_ssrf(&req, &policy, tls_cfg).await;
         assert!(matches!(res, Err(TiError::SsrfBlocked(_))));
+    }
+
+    #[test]
+    fn mmdb_pointer_dag_oom_bomb_is_rejected_by_byte_budget() {
+        // Строим MMDB с 1 узлом (0/0 -> data_offset 0 в data_section):
+        // data_section[0..1028] = Bytes(1024), data_section[1028..] = Array(2048) из 2-байтных ptr0 на offset 0!
+        // Логический размер ~2 МиБ (> MAX_MMDB_DECODED_BYTES = 512 КиБ) при входе ~5 КиБ -> обязан вернуть Err без OOM!
+        let mut out = Vec::new();
+        // node 0: left = right = node_count (1) + 16 + 1028 = 1045 (указывает на Array(2048))
+        let array_rel = 1028u32;
+        let rec = 1u32 + 16 + array_rel;
+        let rb = rec.to_be_bytes();
+        out.extend_from_slice(&rb[1..4]);
+        out.extend_from_slice(&rb[1..4]);
+        out.resize(out.len() + 16, 0); // 16-byte separator
+        // Bytes(1024): raw_type=4, size_bits=30 (size = 285 + u16 = 1024 -> u16 = 739)
+        out.push((4 << 5) | 30);
+        out.extend_from_slice(&739u16.to_be_bytes());
+        out.extend(std::iter::repeat_n(b'A', 1024));
+        assert_eq!(out.len(), 6 + 16 + 1027);
+        out.push(0); // pad to offset 1028
+        // Array(2048): extended type 11 => ctrl=(0<<5)|30, ext_byte=11-7=4, size_u16 = 2048 - 285 = 1763
+        out.push(30);
+        out.push(4);
+        out.extend_from_slice(&1763u16.to_be_bytes());
+        for _ in 0..2048 {
+            // ptr0 to rel_offset 0: raw_type=1, ptr_size=0, ptr_val=0, next_byte=0
+            out.push(1 << 5);
+            out.push(0);
+        }
+        // Metadata marker + Map(3)
+        out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        out.push((7 << 5) | 3);
+        let push_utf8 = |buf: &mut Vec<u8>, s: &str| {
+            buf.push((2 << 5) | (s.len() as u8));
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_utf8(&mut out, "node_count");
+        out.push((6 << 5) | 4);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        push_utf8(&mut out, "record_size");
+        out.push((5 << 5) | 2);
+        out.extend_from_slice(&24u16.to_be_bytes());
+        push_utf8(&mut out, "ip_version");
+        out.push((5 << 5) | 2);
+        out.extend_from_slice(&4u16.to_be_bytes());
+
+        let reader = MmdbReader::parse(&out).unwrap_or_else(|e| panic!("parse crafted mmdb: {e}"));
+        let lookup_res = reader.lookup(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(
+            matches!(lookup_res, Err(TiError::Parse(_))),
+            "pointer-DAG OOM bomb must be rejected by byte budget, got {lookup_res:?}"
+        );
+    }
+
+    #[test]
+    fn p1_ti_update_global_config_preserves_lkg_per_feed_delta_ja4_and_rpz_ip() {
+        let mut engine = TiGuardrailEngine::new(TiGuardrailsConfig {
+            never_block_allowlist: vec![],
+            never_block_domains: vec![],
+            max_total_cidr_elements: 1000,
+            max_delta_percent: 50,
+            cold_start_bypass_delta: true,
+        });
+        let initial: Vec<IpNet> = (1..=10)
+            .map(|i| {
+                format!("198.51.100.{i}/32")
+                    .parse::<IpNet>()
+                    .unwrap_or_else(|e| panic!("{e}"))
+            })
+            .collect();
+        let first = engine.evaluate_and_commit_feed_with_policy("edl-1", &initial, 10, true);
+        assert!(matches!(first, TiFeedApplyOutcome::Applied { .. }));
+
+        // `update_global_config` MUST preserve `lkg_by_feed` so a strict per-feed delta (10%) catches a 60% drop!
+        engine.update_global_config(TiGuardrailsConfig {
+            never_block_allowlist: vec![],
+            never_block_domains: vec![],
+            max_total_cidr_elements: 2000,
+            max_delta_percent: 80,
+            cold_start_bypass_delta: true,
+        });
+        let shrunk: Vec<IpNet> = initial[..4].to_vec();
+        let second = engine.evaluate_and_commit_feed_with_policy("edl-1", &shrunk, 10, true);
+        assert!(
+            matches!(second, TiFeedApplyOutcome::RejectedPoisonedDelta { .. }),
+            "expected per-feed 10% delta guard using preserved LKG, got {second:?}"
+        );
+
+        let ja4_csv = "# Abuse.ch JA4 SSLBL\n2026-01-01,t13d1516h2_8daaf6152771_e5627efa2ab1,Dridex\ninvalid-entry\n";
+        let ja4s = parse_ja4_sslbl_feed(ja4_csv, 64);
+        assert_eq!(
+            ja4s,
+            vec!["t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned()]
+        );
+
+        let rpz_zone =
+            "; RPZ zone\n32.10.100.51.198.rpz-ip CNAME .\n24.0.113.0.203.rpz-ip. CNAME .\n";
+        let rpz_cidrs = parse_rpz_ip_cidrs(rpz_zone, 64);
+        assert!(
+            rpz_cidrs.contains(
+                &"198.51.100.10/32"
+                    .parse::<IpNet>()
+                    .unwrap_or_else(|e| panic!("{e}"))
+            )
+        );
+        assert!(
+            rpz_cidrs.contains(
+                &"203.0.113.0/24"
+                    .parse::<IpNet>()
+                    .unwrap_or_else(|e| panic!("{e}"))
+            )
+        );
     }
 }

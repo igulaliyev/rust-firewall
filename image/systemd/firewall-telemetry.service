@@ -5,13 +5,16 @@ After=firewall-privileged.service
 [Service]
 Type=notify
 User=_fwtelemetry
-Group=_fwtelemetry
+Group=_fwtelem
+UMask=0007
 ExecStart=/usr/bin/firewall-agent --telemetry
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+RuntimeDirectory=firewall-telemetry
+RuntimeDirectoryMode=0755
 SystemCallFilter=@system-service
 WatchdogSec=30
 Restart=on-failure

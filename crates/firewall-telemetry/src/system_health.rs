@@ -157,3 +157,34 @@ pub fn collect_system_health(
         flash_write_kb_per_sec,
     }
 }
+
+/// Читает время работы узла в целых секундах из `<proc_root>/uptime`.
+#[must_use]
+pub fn read_proc_uptime_secs(proc_root: &Path) -> u64 {
+    let Ok(txt) = std::fs::read_to_string(proc_root.join("uptime")) else {
+        return 0;
+    };
+    let Some(first) = txt.split_whitespace().next() else {
+        return 0;
+    };
+    first
+        .split('.')
+        .next()
+        .and_then(|secs| secs.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Читает текущее и максимальное число сессий conntrack из `<proc_root>/sys/net/netfilter/nf_conntrack_{count,max}`.
+#[must_use]
+pub fn read_proc_conntrack_counts(proc_root: &Path) -> (u64, u64) {
+    let nf_dir = proc_root.join("sys/net/netfilter");
+    let count = std::fs::read_to_string(nf_dir.join("nf_conntrack_count"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let max = std::fs::read_to_string(nf_dir.join("nf_conntrack_max"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    (count, max)
+}

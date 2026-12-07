@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "Контур 1 P1 inline IPS (100% Rust, 0 caps через SCM_RIGHTS): Protocol-Port/ALPN Guard, TLS/QUIC v1+v2 handshake reassembly, JA4+, FST SNI и строгий Stream Bypass"
 
+[features]
+default = []
+appliance-release = ["firewall-config/appliance-release"]
+
 [dependencies]
 arc-swap.workspace = true
 aws-lc-rs.workspace = true
@@ -20,6 +24,7 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+firewall-telemetry.workspace = true
 tempfile = "3.27.0"
 
 [lints]

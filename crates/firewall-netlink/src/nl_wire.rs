@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::sockopt::{
-    Timeout, set_socket_recv_buffer_size, set_socket_send_buffer_size, set_socket_timeout,
+    Timeout, set_socket_recv_buffer_size, set_socket_recv_buffer_size_force,
+    set_socket_send_buffer_size, set_socket_send_buffer_size_force, set_socket_timeout,
 };
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, bind, recv, sendto, socket_with,
@@ -64,6 +65,16 @@ impl NlBuf {
         self.buf.resize(start + padded, 0);
         let len_u32 = u32::try_from(raw_len).unwrap_or(u32::MAX);
         self.buf[start..start + 4].copy_from_slice(&len_u32.to_ne_bytes());
+    }
+
+    /// Выставляет флаг `NLM_F_ACK` на уже сформированном сообщении по смещению `start`
+    /// (для единственного финального ACK на последнем внутреннем сообщении батча `nf_tables`).
+    pub fn enable_ack_on_nlmsg(&mut self, start: usize) {
+        if start + 8 <= self.buf.len() {
+            let mut flags = u16::from_ne_bytes([self.buf[start + 6], self.buf[start + 7]]);
+            flags |= NLM_F_ACK;
+            self.buf[start + 6..start + 8].copy_from_slice(&flags.to_ne_bytes());
+        }
     }
 
     /// Записывает 4-байтный `nfgenmsg` (`res_id` в Network Byte Order!).
@@ -245,28 +256,70 @@ pub struct ParsedNlMsg<'a> {
     pub payload: &'a [u8],
 }
 
-pub fn iter_nlmsgs(mut bytes: &[u8]) -> Result<Vec<ParsedNlMsg<'_>>, NetlinkError> {
-    let mut out = Vec::new();
+/// Проверяет корректность всех заголовков `nlmsghdr` в буфере за один проход без аллокаций.
+pub fn validate_nlmsgs_wire(mut bytes: &[u8]) -> Result<usize, NetlinkError> {
+    let mut count = 0usize;
     while bytes.len() >= NLMSG_HDRLEN {
         let nlmsg_len = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let len = nlmsg_len as usize;
         if len < NLMSG_HDRLEN || len > bytes.len() {
             return Err(NetlinkError::InvalidWire("некорректная длина nlmsghdr"));
         }
-        let nlmsg_type = u16::from_ne_bytes([bytes[4], bytes[5]]);
-        let nlmsg_flags = u16::from_ne_bytes([bytes[6], bytes[7]]);
-        let nlmsg_seq = u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let payload = &bytes[NLMSG_HDRLEN..len];
-        out.push(ParsedNlMsg {
+        count += 1;
+        let step = align4(len).min(bytes.len());
+        bytes = &bytes[step..];
+    }
+    Ok(count)
+}
+
+/// Ленивый итератор Netlink-сообщений поверх уже провалидированного среза (0 аллокаций в куче).
+#[derive(Clone, Debug)]
+pub struct NlMsgIter<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Iterator for NlMsgIter<'a> {
+    type Item = ParsedNlMsg<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.bytes.len() < NLMSG_HDRLEN {
+            return None;
+        }
+        let nlmsg_len =
+            u32::from_ne_bytes([self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]]);
+        let len = nlmsg_len as usize;
+        if len < NLMSG_HDRLEN || len > self.bytes.len() {
+            self.bytes = &[];
+            return None;
+        }
+        let nlmsg_type = u16::from_ne_bytes([self.bytes[4], self.bytes[5]]);
+        let nlmsg_flags = u16::from_ne_bytes([self.bytes[6], self.bytes[7]]);
+        let nlmsg_seq =
+            u32::from_ne_bytes([self.bytes[8], self.bytes[9], self.bytes[10], self.bytes[11]]);
+        let payload = &self.bytes[NLMSG_HDRLEN..len];
+        let step = align4(len).min(self.bytes.len());
+        self.bytes = &self.bytes[step..];
+        Some(ParsedNlMsg {
             nlmsg_len,
             nlmsg_type,
             nlmsg_flags,
             nlmsg_seq,
             payload,
-        });
-        let step = align4(len).min(bytes.len());
-        bytes = &bytes[step..];
+        })
     }
+}
+
+/// Валидирует wire-формат Netlink-датаграммы и возвращает ленивый итератор без аллокаций.
+pub fn iter_nlmsgs_lazy(bytes: &[u8]) -> Result<NlMsgIter<'_>, NetlinkError> {
+    validate_nlmsgs_wire(bytes)?;
+    Ok(NlMsgIter { bytes })
+}
+
+pub fn iter_nlmsgs(bytes: &[u8]) -> Result<Vec<ParsedNlMsg<'_>>, NetlinkError> {
+    let count = validate_nlmsgs_wire(bytes)?;
+    let mut out = Vec::with_capacity(count);
+    out.extend(NlMsgIter { bytes });
     Ok(out)
 }
 
@@ -278,23 +331,63 @@ pub struct ParsedNla<'a> {
     pub payload: &'a [u8],
 }
 
-pub fn iter_nlas(mut bytes: &[u8]) -> Result<Vec<ParsedNla<'_>>, NetlinkError> {
-    let mut out = Vec::new();
+/// Проверяет корректность всех заголовков `nlattr` в буфере за один проход без аллокаций.
+pub fn validate_nlas_wire(mut bytes: &[u8]) -> Result<usize, NetlinkError> {
+    let mut count = 0usize;
     while bytes.len() >= NLA_HDRLEN {
         let nla_len = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
-        let raw_type = u16::from_ne_bytes([bytes[2], bytes[3]]);
         if nla_len < NLA_HDRLEN || nla_len > bytes.len() {
             return Err(NetlinkError::InvalidWire("некорректная длина nlattr"));
         }
-        out.push(ParsedNla {
-            raw_type,
-            attr_type: raw_type & NLA_TYPE_MASK,
-            is_nested: (raw_type & NLA_F_NESTED) != 0,
-            payload: &bytes[NLA_HDRLEN..nla_len],
-        });
+        count += 1;
         let step = align4(nla_len).min(bytes.len());
         bytes = &bytes[step..];
     }
+    Ok(count)
+}
+
+/// Ленивый итератор NLA-атрибутов поверх провалидированного среза (0 аллокаций в куче).
+#[derive(Clone, Debug)]
+pub struct NlaIter<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Iterator for NlaIter<'a> {
+    type Item = ParsedNla<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.bytes.len() < NLA_HDRLEN {
+            return None;
+        }
+        let nla_len = u16::from_ne_bytes([self.bytes[0], self.bytes[1]]) as usize;
+        let raw_type = u16::from_ne_bytes([self.bytes[2], self.bytes[3]]);
+        if nla_len < NLA_HDRLEN || nla_len > self.bytes.len() {
+            self.bytes = &[];
+            return None;
+        }
+        let payload = &self.bytes[NLA_HDRLEN..nla_len];
+        let step = align4(nla_len).min(self.bytes.len());
+        self.bytes = &self.bytes[step..];
+        Some(ParsedNla {
+            raw_type,
+            attr_type: raw_type & NLA_TYPE_MASK,
+            is_nested: (raw_type & NLA_F_NESTED) != 0,
+            payload,
+        })
+    }
+}
+
+/// Валидирует wire-формат NLA-блока и возвращает ленивый итератор без аллокаций.
+pub fn iter_nlas_lazy(bytes: &[u8]) -> Result<NlaIter<'_>, NetlinkError> {
+    validate_nlas_wire(bytes)?;
+    Ok(NlaIter { bytes })
+}
+
+pub fn iter_nlas(bytes: &[u8]) -> Result<Vec<ParsedNla<'_>>, NetlinkError> {
+    let count = validate_nlas_wire(bytes)?;
+    let mut out = Vec::with_capacity(count);
+    out.extend(NlaIter { bytes });
     Ok(out)
 }
 
@@ -330,10 +423,16 @@ impl NetlinkSocket {
         .map_err(std::io::Error::from)?;
         set_socket_timeout(&fd, Timeout::Recv, Some(Duration::from_secs(5)))
             .map_err(std::io::Error::from)?;
-        // Увеличиваем буферы сокета Netlink до 4 МиБ (best-effort) для крупных транзакций наборов и правил.
-        const NL_SOCK_BUF_BYTES: usize = 4 * 1024 * 1024;
-        let _ = set_socket_send_buffer_size(&fd, NL_SOCK_BUF_BYTES);
-        let _ = set_socket_recv_buffer_size(&fd, NL_SOCK_BUF_BYTES);
+        // Увеличиваем буферы сокета Netlink до 16 МиБ через SO_*BUFFORCE (обходит ~208 КиБ wmem_max/rmem_max
+        // в привилегированном брокере для крупных транзакций `nf_tables`, предотвращая EMSGSIZE/ENOBUFS),
+        // с откатом на обычные SO_SNDBUF/SO_RCVBUF при запуске без CAP_NET_ADMIN (unit-тесты).
+        const NL_SOCK_BUF_BYTES: usize = 16 * 1024 * 1024;
+        if set_socket_send_buffer_size_force(&fd, NL_SOCK_BUF_BYTES).is_err() {
+            let _ = set_socket_send_buffer_size(&fd, NL_SOCK_BUF_BYTES);
+        }
+        if set_socket_recv_buffer_size_force(&fd, NL_SOCK_BUF_BYTES).is_err() {
+            let _ = set_socket_recv_buffer_size(&fd, NL_SOCK_BUF_BYTES);
+        }
         let addr = SocketAddrNetlink::new(0, multicast_groups);
         bind(&fd, &addr).map_err(std::io::Error::from)?;
         Ok(Self { fd, next_seq: 1 })
@@ -420,8 +519,7 @@ impl NetlinkSocket {
             if n == 0 {
                 break;
             }
-            let msgs = iter_nlmsgs(&recv_buf[..n])?;
-            for m in msgs {
+            for m in iter_nlmsgs_lazy(&recv_buf[..n])? {
                 if m.nlmsg_type == NLMSG_NOOP {
                     continue;
                 }
@@ -445,15 +543,156 @@ impl NetlinkSocket {
                     remaining.remove(&m.nlmsg_seq);
                 }
             }
-            // При получении фатальной ошибки в батче ядро прекращает слать ACK на хвост — не ждём 5 с таймаута.
-            if let Some(real_err) = first_err.take() {
-                return Err(real_err);
+            // При получении фатальной ошибки в батче ядро прекращает слать ACK на хвост — не ждём 5 с таймаута,
+            // но дренируем все уже поставленные в сокет NLMSG_ERROR (DONTWAIT), чтобы не отравить следующий запрос.
+            if first_err.is_some() {
+                break;
+            }
+        }
+
+        // Неблокирующий дренаж любых хвостовых NLMSG_ERROR из буфера сокета (защита от рассинхронизации seq).
+        loop {
+            match recv(&self.fd, &mut recv_buf, RecvFlags::DONTWAIT) {
+                Ok((n, _)) if n > 0 => {
+                    if let Ok(msgs) = iter_nlmsgs_lazy(&recv_buf[..n]) {
+                        for m in msgs {
+                            if m.nlmsg_type == NLMSG_ERROR && m.payload.len() >= 4 {
+                                let errno = i32::from_ne_bytes([
+                                    m.payload[0],
+                                    m.payload[1],
+                                    m.payload[2],
+                                    m.payload[3],
+                                ]);
+                                if errno != 0 && first_err.is_none() {
+                                    let extack = extract_extack_msg(m.payload);
+                                    first_err = Some(NetlinkError::KernelAck {
+                                        code: errno,
+                                        extack_msg: extack,
+                                        seq: m.nlmsg_seq,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => break,
             }
         }
 
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
+        }
+    }
+
+    /// Отправляет конкатенированный пакет из нескольких независимых `nlmsghdr` (где `NLM_F_ACK`
+    /// стоит на последнем сообщении `last_seq`), дренирует все `NLMSG_ERROR` до `last_seq`
+    /// включительно и возвращает количество сообщений с ожидаемо игнорируемым `ignored_errno`
+    /// (например, `-ENOENT` при массовом удалении conntrack или `-EEXIST` при HA promote).
+    pub fn transact_multi_msg_ack(
+        &mut self,
+        batch_bytes: &[u8],
+        last_seq: u32,
+        ignored_errno: Option<i32>,
+    ) -> Result<usize, NetlinkError> {
+        self.send_bytes(batch_bytes)?;
+        let mut recv_buf = vec![0u8; 65_536];
+        let mut seen_last = false;
+        let mut ignored_count = 0usize;
+        let mut first_err: Option<NetlinkError> = None;
+
+        while !seen_last {
+            let (n, _) = match recv(&self.fd, &mut recv_buf, RecvFlags::empty()) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(real_err) = first_err {
+                        return Err(real_err);
+                    }
+                    let io_err = std::io::Error::from(e);
+                    return Err(NetlinkError::KernelAck {
+                        code: io_err.raw_os_error().unwrap_or(-11),
+                        extack_msg: Some(format!(
+                            "ошибка/таймаут recv при multi-msg ACK ({io_err}); last_seq={last_seq}"
+                        )),
+                        seq: last_seq,
+                    });
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            for m in iter_nlmsgs_lazy(&recv_buf[..n])? {
+                if m.nlmsg_type == NLMSG_NOOP {
+                    continue;
+                }
+                if m.nlmsg_type == NLMSG_ERROR && m.payload.len() >= 4 {
+                    let errno = i32::from_ne_bytes([
+                        m.payload[0],
+                        m.payload[1],
+                        m.payload[2],
+                        m.payload[3],
+                    ]);
+                    if errno == 0 {
+                        if m.nlmsg_seq == last_seq {
+                            seen_last = true;
+                        }
+                    } else if ignored_errno == Some(errno) {
+                        ignored_count += 1;
+                        if m.nlmsg_seq == last_seq {
+                            seen_last = true;
+                        }
+                    } else {
+                        if first_err.is_none() {
+                            first_err = Some(NetlinkError::KernelAck {
+                                code: errno,
+                                extack_msg: extract_extack_msg(m.payload),
+                                seq: m.nlmsg_seq,
+                            });
+                        }
+                        if m.nlmsg_seq == last_seq {
+                            seen_last = true;
+                        }
+                    }
+                } else if m.nlmsg_type == NLMSG_DONE && m.nlmsg_seq == last_seq {
+                    seen_last = true;
+                }
+            }
+        }
+
+        loop {
+            match recv(&self.fd, &mut recv_buf, RecvFlags::DONTWAIT) {
+                Ok((n, _)) if n > 0 => {
+                    if let Ok(msgs) = iter_nlmsgs_lazy(&recv_buf[..n]) {
+                        for m in msgs {
+                            if m.nlmsg_type == NLMSG_ERROR && m.payload.len() >= 4 {
+                                let errno = i32::from_ne_bytes([
+                                    m.payload[0],
+                                    m.payload[1],
+                                    m.payload[2],
+                                    m.payload[3],
+                                ]);
+                                if errno != 0 {
+                                    if ignored_errno == Some(errno) {
+                                        ignored_count += 1;
+                                    } else if first_err.is_none() {
+                                        first_err = Some(NetlinkError::KernelAck {
+                                            code: errno,
+                                            extack_msg: extract_extack_msg(m.payload),
+                                            seq: m.nlmsg_seq,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(ignored_count),
         }
     }
 
@@ -468,9 +707,8 @@ impl NetlinkSocket {
             if n == 0 {
                 break;
             }
-            let msgs = iter_nlmsgs(&recv_buf[..n])?;
             let mut done = false;
-            for m in msgs {
+            for m in iter_nlmsgs_lazy(&recv_buf[..n])? {
                 if m.nlmsg_seq != seq {
                     continue;
                 }
@@ -522,7 +760,7 @@ fn extract_extack_msg(err_payload: &[u8]) -> Option<String> {
     if err_payload.len() <= tlv_offset {
         return None;
     }
-    let nlas = iter_nlas(&err_payload[tlv_offset..]).ok()?;
+    let nlas = iter_nlas_lazy(&err_payload[tlv_offset..]).ok()?;
     for attr in nlas {
         if attr.attr_type == NLMSGERR_ATTR_MSG {
             let s = String::from_utf8_lossy(attr.payload)
@@ -532,6 +770,14 @@ fn extract_extack_msg(err_payload: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Helper: флаги запроса внутри транзакции `nf_tables` без поштучного `NLM_F_ACK`
+/// (ядро всё равно возвращает `NLMSG_ERROR(errno < 0)` при ошибке любого сообщения,
+/// а успешный коммит подтверждается одним ACK на `NFNL_MSG_BATCH_END`, предотвращая `ENOBUFS`).
+#[inline]
+pub const fn batch_req_flags(extra: u16) -> u16 {
+    NLM_F_REQUEST | extra
 }
 
 /// Helper: флаги стандартного запроса `nf_tables` с расширенным ACK.
@@ -551,9 +797,26 @@ pub fn push_batch_begin(buf: &mut NlBuf, seq: u32) {
     buf.end_nlmsg(s);
 }
 
-/// Конец батча `NFNL_MSG_BATCH_END` (ACK приходит на сообщения внутри батча).
+/// Конец батча `NFNL_MSG_BATCH_END` без ACK (для мелких батчей с явным ACK на внутреннем сообщении).
 pub fn push_batch_end(buf: &mut NlBuf, seq: u32) {
     let s = buf.begin_nlmsg(crate::uapi::NFNL_MSG_BATCH_END, NLM_F_REQUEST, seq);
+    buf.push_nfgenmsg(
+        crate::uapi::NFPROTO_UNSPEC,
+        crate::uapi::NFNETLINK_V0,
+        NFNL_SUBSYS_NFTABLES,
+    );
+    buf.end_nlmsg(s);
+}
+
+/// Конец батча `NFNL_MSG_BATCH_END` с единственным `NLM_F_ACK` на финальном коммите транзакции
+/// (`nf_tables_commit`): ядро возвращает `NLMSG_ERROR(0, seq)` только после успешного `ss->commit()`,
+/// а при ошибке любого внутреннего сообщения или самого коммита возвращает `NLMSG_ERROR(errno < 0)`.
+pub fn push_batch_end_ack(buf: &mut NlBuf, seq: u32) {
+    let s = buf.begin_nlmsg(
+        crate::uapi::NFNL_MSG_BATCH_END,
+        NLM_F_REQUEST | NLM_F_ACK,
+        seq,
+    );
     buf.push_nfgenmsg(
         crate::uapi::NFPROTO_UNSPEC,
         crate::uapi::NFNETLINK_V0,

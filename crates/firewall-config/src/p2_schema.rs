@@ -104,6 +104,12 @@ pub struct BridgePortSecurityConfig {
     pub trusted_ra: bool,
     #[serde(default)]
     pub learning_locked: bool,
+    /// Нетегированный PVID порта (по умолчанию `1`).
+    #[serde(default)]
+    pub pvid: Option<u16>,
+    /// Явный список разрешённых 802.1Q VLAN на порту (пустой список = разрешить все VLAN `2..=4094` + PVID 1).
+    #[serde(default)]
+    pub allowed_vlans: Vec<u16>,
 }
 
 impl Default for BridgePortSecurityConfig {
@@ -128,6 +134,8 @@ impl Default for BridgePortSecurityConfig {
             trusted_dhcp: false,
             trusted_ra: false,
             learning_locked: false,
+            pvid: None,
+            allowed_vlans: Vec::new(),
         }
     }
 }

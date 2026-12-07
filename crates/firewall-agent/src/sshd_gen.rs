@@ -6,6 +6,9 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
+use aws_lc_rs::digest;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use firewall_config::{AdminRole, AuthChannel, ManagementAuthConfig, RevocationOverlayV1, SshMode};
 
 use crate::error::AgentError;
@@ -18,9 +21,17 @@ pub fn render_hardened_sshd_config(
     mgmt: &ManagementAuthConfig,
     dual_bind_port: Option<u16>,
 ) -> String {
-    let mut ports = vec![mgmt.ssh.port];
-    if let Some(extra) = dual_bind_port
-        && extra != mgmt.ssh.port
+    let mut ports = Vec::new();
+    let base_port = if mgmt.ssh.port == 0 {
+        22
+    } else {
+        mgmt.ssh.port
+    };
+    ports.push(base_port);
+    if mgmt.ssh.mode != SshMode::Disabled
+        && let Some(extra) = dual_bind_port
+        && extra != 0
+        && extra != base_port
     {
         ports.push(extra);
     }
@@ -30,6 +41,9 @@ pub fn render_hardened_sshd_config(
 
     let mut out = String::new();
     out.push_str("# Сгенерировано firewall-agent. Ручное редактирование запрещено.\n");
+    if mgmt.ssh.mode == SshMode::Disabled {
+        out.push_str("ListenAddress 127.0.0.1\n");
+    }
     for p in ports {
         out.push_str(&format!("Port {p}\n"));
     }
@@ -113,23 +127,56 @@ pub fn render_authorized_keys(
             {
                 continue;
             }
-            if overlay.is_key_revoked(trimmed) {
+            let mut parts = trimmed.split_whitespace();
+            let (Some(key_type), Some(key_blob_b64)) = (parts.next(), parts.next()) else {
                 continue;
-            }
-            let key_type = trimmed.split_whitespace().next().unwrap_or("");
+            };
             if require_sk_only && key_type != "sk-ssh-ed25519@openssh.com" {
                 continue;
             }
             if key_type != "sk-ssh-ed25519@openssh.com" && key_type != "ssh-ed25519" {
                 continue;
             }
+            // Строго декодируем Base64 blob (fail-closed) и сверяем все канонические формы отпечатка!
+            let Ok(decoded_blob) = STANDARD.decode(key_blob_b64) else {
+                continue;
+            };
+            if decoded_blob.is_empty() {
+                continue;
+            }
+            let sha256 = digest::digest(&digest::SHA256, &decoded_blob);
+            let fp_std = format!("SHA256:{}", STANDARD_NO_PAD.encode(sha256.as_ref()));
+            let fp_url = format!("SHA256:{}", URL_SAFE_NO_PAD.encode(sha256.as_ref()));
+            let fp_hex = sha256_bytes_to_hex(sha256.as_ref());
+            let fp_hex_pref = format!("sha256:{fp_hex}");
+            let canonical_key = format!("{key_type} {key_blob_b64}");
+
+            if overlay.is_key_revoked(&fp_std)
+                || overlay.is_key_revoked(&fp_url)
+                || overlay.is_key_revoked(&fp_hex)
+                || overlay.is_key_revoked(&fp_hex_pref)
+                || overlay.is_key_revoked(key_blob_b64)
+                || overlay.is_key_revoked(&canonical_key)
+                || overlay.is_key_revoked(trimmed)
+            {
+                continue;
+            }
             out.push_str(&format!(
                 "restrict,command=\"/usr/bin/firewall-cli --ssh-dispatch --admin-id {}\" {}\n",
-                user.id, trimmed
+                user.id, canonical_key
             ));
         }
     }
     out
+}
+
+fn sha256_bytes_to_hex(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
 }
 
 fn is_safe_admin_id(id: &str) -> bool {

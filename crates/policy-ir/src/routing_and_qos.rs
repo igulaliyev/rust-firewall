@@ -148,9 +148,20 @@ fn validate_multi_wan_and_pbr(
     }
 
     // Проверка PBR-правил: существование зоны/группы, затенение и связность с FORWARD ACL
+    let mut seen_pbr_ids = BTreeSet::new();
     let mut seen_pbr: Vec<&PbrRuleConfig> = Vec::new();
     for rule in &routing.pbr_rules {
         let p = format!("routing.pbr_rules.{}", rule.id);
+        if !seen_pbr_ids.insert(rule.id.as_str()) {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrDuplicateObjectId,
+                &p,
+                format!("дублирующийся идентификатор PBR '{}'", rule.id),
+            ));
+        }
+        if !rule.enabled {
+            continue;
+        }
         if !zone_roles.contains_key(rule.ingress_zone.as_str()) {
             errors.push(ValidationError::new(
                 ValidationCode::ErrZoneNotFound,
@@ -259,6 +270,52 @@ fn validate_dynamic_routing_bird2(
         .iter()
         .map(|pl| pl.name.as_str())
         .collect();
+    for pl in &dyn_cfg.prefix_lists {
+        for entry in &pl.entries {
+            let p = format!("dynamic_routing.prefix_lists.{}.seq_{}", pl.name, entry.seq);
+            let (family_ok, max_len) = match (pl.family, entry.cidr) {
+                (firewall_config::AddressFamily::Ipv4, IpNet::V4(_)) => (true, 32u8),
+                (firewall_config::AddressFamily::Ipv6, IpNet::V6(_)) => (true, 128u8),
+                (_, IpNet::V4(_)) => (false, 32u8),
+                (_, IpNet::V6(_)) => (false, 128u8),
+            };
+            if !family_ok {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrBird2PolicyViolation,
+                    &p,
+                    format!(
+                        "семейство префикса {} не совпадает с семейством {:?} prefix_list '{}'",
+                        entry.cidr, pl.family, pl.name
+                    ),
+                ));
+            }
+            if entry.cidr != entry.cidr.trunc() {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrBird2PolicyViolation,
+                    &p,
+                    format!(
+                        "префикс {} в prefix_list '{}' содержит ненулевые биты хоста (ожидался {})",
+                        entry.cidr,
+                        pl.name,
+                        entry.cidr.trunc()
+                    ),
+                ));
+            }
+            let base_len = entry.cidr.prefix_len();
+            let ge = entry.ge.unwrap_or(base_len);
+            let le = entry.le.unwrap_or(max_len);
+            if ge < base_len || le > max_len || ge > le {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrBird2PolicyViolation,
+                    &p,
+                    format!(
+                        "некорректный диапазон ge={ge}/le={le} для префикса {} в prefix_list '{}'",
+                        entry.cidr, pl.name
+                    ),
+                ));
+            }
+        }
+    }
     let bfd_profiles: BTreeSet<&str> = dyn_cfg
         .bfd_profiles
         .iter()
@@ -301,8 +358,19 @@ fn validate_dynamic_routing_bird2(
             ));
         }
 
+        let mut seen_bgp_ids = BTreeSet::new();
         for n in &dyn_cfg.bgp.neighbors {
             let p = format!("dynamic_routing.bgp.neighbors.{}", n.id);
+            if !seen_bgp_ids.insert(n.id.as_str()) {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrDuplicateObjectId,
+                    &p,
+                    format!("дублирующийся идентификатор BGP-соседа '{}'", n.id),
+                ));
+            }
+            if !n.enabled {
+                continue;
+            }
             if !network.by_name.contains_key(&n.interface) {
                 errors.push(ValidationError::new(
                     ValidationCode::ErrInterfaceNotFound,
@@ -353,8 +421,18 @@ fn validate_dynamic_routing_bird2(
             protected_ips.push(IpNet::from(n.peer_ip));
         }
 
-        // Policy Guard: RTBH префиксы не имеют права перекрывать protected_ips
+        // Policy Guard: RTBH префиксы обязаны быть каноничными и не имеют права перекрывать protected_ips
         for rtbh in &dyn_cfg.bgp.rtbh_prefixes {
+            if *rtbh != rtbh.trunc() {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrBird2PolicyViolation,
+                    "dynamic_routing.bgp.rtbh_prefixes",
+                    format!(
+                        "RTBH-префикс {rtbh} содержит ненулевые биты хоста (ожидался {})",
+                        rtbh.trunc()
+                    ),
+                ));
+            }
             for prot in &protected_ips {
                 if nets_overlap(*rtbh, *prot) {
                     errors.push(ValidationError::new(

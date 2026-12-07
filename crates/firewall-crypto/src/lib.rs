@@ -39,7 +39,7 @@ pub use hsm::{
     HardwareSecurityModule, LUKS2_HEADER_WIPE_BYTES, NV_INDEX_BACKUP_GENERATION,
     NV_INDEX_BOOT_AUDIT_EPOCH, NV_INDEX_REVISION_EPOCH, NV_INDEX_REVOCATION_EPOCH,
     NV_INDEX_SHRED_GENERATION, PERSISTENT_POLICY_AUTH_KEY, PERSISTENT_SEALING_PARENT, SealedBlob,
-    Tpm2Endpoint, wipe_luks2_header_area,
+    Tpm2Endpoint, verify_tpm_ek_cert_against_roots, wipe_luks2_header_area,
 };
 pub use hybrid_sig::{
     DOMAIN_PENDING_BARRIER_V1, DOMAIN_RESTORE_BUNDLE_V1, DOMAIN_REVISION_V1, DOMAIN_REVOCATION_V1,
@@ -53,5 +53,8 @@ pub use jcs::{
 };
 pub use pki::{
     DeviceKeyStore, IssuedClientCert, ManagementClientCa, SealedClientCa, VerifiedClientCert,
-    compute_rfc8705_x5t_s256, generate_self_signed_tls_server_cert,
+    compute_rfc8705_x5t_s256, extract_p256_spki_uncompressed_point,
+    generate_self_signed_tls_server_cert, parse_pem_or_der_cert_bundle,
+    validate_sec1_uncompressed_p256_point, verify_x509_cert_signed_by_issuer,
+    verify_x509_cert_validity, verify_x509_chain_to_trusted_roots,
 };

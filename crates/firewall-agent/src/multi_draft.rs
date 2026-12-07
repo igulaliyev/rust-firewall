@@ -243,6 +243,26 @@ impl MultiDraftStore {
         self.drafts.get(draft_id)
     }
 
+    /// Удаляет незамороженный именованный черновик из серверного хранилища.
+    pub fn delete_draft(&mut self, draft_id: &str) -> Result<(), DraftError> {
+        let Some(existing) = self.drafts.get(draft_id) else {
+            return Err(DraftError::NotFound(draft_id.to_owned()));
+        };
+        if let Some(pid) = &existing.frozen_proposal_id {
+            let still_active = self
+                .proposals
+                .get(pid)
+                .is_none_or(|prop| prop.approved_by.is_none() && prop.invalidated_reason.is_none());
+            if still_active {
+                return Err(DraftError::FrozenByProposal {
+                    proposal_id: pid.clone(),
+                });
+            }
+        }
+        self.drafts.remove(draft_id);
+        Ok(())
+    }
+
     #[must_use]
     pub fn list_proposals(&self) -> Vec<AsyncFourEyesProposal> {
         self.proposals.values().cloned().collect()
@@ -265,54 +285,14 @@ impl MultiDraftStore {
                 current_active_rev,
             });
         }
-        let compiled = compile_policy(&draft.config, &CompileContext::default())
-            .map_err(|errs| DraftError::CanaryCompileFailed(format!("{errs:?}")))?;
-
-        let (
-            added_rules,
-            removed_rules,
-            modified_rules,
-            changed_interfaces,
-            routing_changed,
-            ips_changed,
-        ) = if let Some(base) = active_config {
-            diff_configs(base, &draft.config)
-        } else {
-            (
-                draft
-                    .config
-                    .cluster_shared
-                    .rules
-                    .iter()
-                    .map(|r| r.id.clone())
-                    .collect(),
-                Vec::new(),
-                Vec::new(),
-                draft
-                    .config
-                    .node_local
-                    .interfaces
-                    .iter()
-                    .map(|i| i.name.clone())
-                    .collect(),
-                true,
-                draft.config.cluster_shared.ips.enabled,
-            )
-        };
-
-        Ok(SemanticDiffReport {
-            draft_id: draft.draft_id.clone(),
-            base_rev_id: draft.base_rev_id,
-            action_hash_hex: draft.action_hash_hex.clone(),
-            added_rules,
-            removed_rules,
-            modified_rules,
-            changed_interfaces,
-            routing_changed,
-            ips_changed,
-            canary_ok: true,
-            canary_rule_count: compiled.rules.len(),
-        })
+        let mut report = build_semantic_diff_for_candidate(
+            &draft.draft_id,
+            draft.base_rev_id,
+            active_config,
+            &draft.config,
+        )?;
+        report.action_hash_hex = draft.action_hash_hex.clone();
+        Ok(report)
     }
 
     /// Создаёт асинхронную заявку `Four-Eyes` (`2-of-N`): замораживает черновик до 24ч,
@@ -360,22 +340,24 @@ impl MultiDraftStore {
         Ok(proposal)
     }
 
-    /// Автоматически аннулирует все замороженные заявки `Four-Eyes` при смене `active_rev_id`.
+    /// Автоматически аннулирует все замороженные заявки `Four-Eyes` при смене `active_rev_id`
+    /// и размораживает связанные черновики (включая уже утверждённые заявки старой ревизии).
     pub fn on_active_revision_advanced(&mut self, new_active_rev: u64) -> usize {
         let mut invalidated = 0usize;
         for prop in self.proposals.values_mut() {
-            if prop.approved_by.is_none()
-                && prop.invalidated_reason.is_none()
-                && prop.base_rev_id != new_active_rev
-            {
-                prop.invalidated_reason = Some(format!(
-                    "base_rev_id {} устарел (активная ревизия теперь {new_active_rev})",
-                    prop.base_rev_id
-                ));
-                if let Some(d) = self.drafts.get_mut(&prop.draft_id) {
+            if prop.base_rev_id != new_active_rev {
+                if prop.approved_by.is_none() && prop.invalidated_reason.is_none() {
+                    prop.invalidated_reason = Some(format!(
+                        "base_rev_id {} устарел (активная ревизия теперь {new_active_rev})",
+                        prop.base_rev_id
+                    ));
+                    invalidated += 1;
+                }
+                if let Some(d) = self.drafts.get_mut(&prop.draft_id)
+                    && d.frozen_proposal_id.as_deref() == Some(prop.proposal_id.as_str())
+                {
                     d.frozen_proposal_id = None;
                 }
-                invalidated += 1;
             }
         }
         invalidated
@@ -399,6 +381,11 @@ impl MultiDraftStore {
 
         if let Some(reason) = &prop.invalidated_reason {
             return Err(DraftError::ProposalInvalidated(reason.clone()));
+        }
+        if prop.approved_by.is_some() {
+            return Err(DraftError::ProposalInvalidated(
+                "заявка Four-Eyes уже утверждена и израсходована".to_owned(),
+            ));
         }
         if now_unix > prop.expires_at_unix {
             return Err(DraftError::ProposalExpired);
@@ -430,8 +417,50 @@ impl MultiDraftStore {
         if let Some(p_mut) = self.proposals.get_mut(proposal_id) {
             p_mut.approved_by = Some(approver.to_owned());
         }
+        // Снимаем заморозку черновика после потребления заявки, чтобы черновик не застрял навсегда в `FrozenByProposal`.
+        if let Some(d_mut) = self.drafts.get_mut(&prop.draft_id)
+            && d_mut.frozen_proposal_id.as_deref() == Some(proposal_id)
+        {
+            d_mut.frozen_proposal_id = None;
+        }
         let updated = self.proposals.get(proposal_id).cloned().unwrap_or(prop);
         Ok((updated, draft.config))
+    }
+
+    /// Отклоняет или отменяет активную заявку `Four-Eyes` и размораживает связанный черновик.
+    pub fn reject_async_four_eyes(
+        &mut self,
+        proposal_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> Result<AsyncFourEyesProposal, DraftError> {
+        let prop = self
+            .proposals
+            .get_mut(proposal_id)
+            .ok_or_else(|| DraftError::ProposalNotFound(proposal_id.to_owned()))?;
+        if let Some(existing) = &prop.invalidated_reason {
+            return Err(DraftError::ProposalInvalidated(existing.clone()));
+        }
+        if prop.approved_by.is_some() {
+            return Err(DraftError::ProposalInvalidated(
+                "заявка Four-Eyes уже утверждена и не может быть отклонена".to_owned(),
+            ));
+        }
+        let clean_reason = reason.trim();
+        let detail = if clean_reason.is_empty() {
+            format!("rejected by {actor}")
+        } else {
+            format!("rejected by {actor}: {clean_reason}")
+        };
+        prop.invalidated_reason = Some(detail);
+        let draft_id = prop.draft_id.clone();
+        let updated = prop.clone();
+        if let Some(d_mut) = self.drafts.get_mut(&draft_id)
+            && d_mut.frozen_proposal_id.as_deref() == Some(proposal_id)
+        {
+            d_mut.frozen_proposal_id = None;
+        }
+        Ok(updated)
     }
 }
 
@@ -538,4 +567,60 @@ fn diff_configs(
         routing_changed,
         ips_changed,
     )
+}
+
+/// Компилирует кандидата политики (`Canary`) и строит `SemanticDiffReport` относительно `active_config`.
+pub fn build_semantic_diff_for_candidate(
+    label_id: &str,
+    base_rev_id: u64,
+    active_config: Option<&FirewallConfig>,
+    candidate: &FirewallConfig,
+) -> Result<SemanticDiffReport, DraftError> {
+    let compiled = compile_policy(candidate, &CompileContext::default())
+        .map_err(|errs| DraftError::CanaryCompileFailed(format!("{errs:?}")))?;
+    let action_hash_hex = compute_draft_action_hash(base_rev_id, candidate)?;
+
+    let (
+        added_rules,
+        removed_rules,
+        modified_rules,
+        changed_interfaces,
+        routing_changed,
+        ips_changed,
+    ) = if let Some(base) = active_config {
+        diff_configs(base, candidate)
+    } else {
+        (
+            candidate
+                .cluster_shared
+                .rules
+                .iter()
+                .map(|r| r.id.clone())
+                .collect(),
+            Vec::new(),
+            Vec::new(),
+            candidate
+                .node_local
+                .interfaces
+                .iter()
+                .map(|i| i.name.clone())
+                .collect(),
+            true,
+            candidate.cluster_shared.ips.enabled,
+        )
+    };
+
+    Ok(SemanticDiffReport {
+        draft_id: label_id.to_owned(),
+        base_rev_id,
+        action_hash_hex,
+        added_rules,
+        removed_rules,
+        modified_rules,
+        changed_interfaces,
+        routing_changed,
+        ips_changed,
+        canary_ok: true,
+        canary_rule_count: compiled.rules.len(),
+    })
 }

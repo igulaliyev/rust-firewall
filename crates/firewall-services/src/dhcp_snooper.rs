@@ -47,6 +47,23 @@ pub struct BindingSyncDiff {
     pub removed_v6: Vec<(String, [u8; 6], Ipv6Addr)>,
 }
 
+impl BindingSyncDiff {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added_v4.is_empty()
+            && self.removed_v4.is_empty()
+            && self.added_v6.is_empty()
+            && self.removed_v6.is_empty()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.added_v4.extend(other.added_v4);
+        self.removed_v4.extend(other.removed_v4);
+        self.added_v6.extend(other.added_v6);
+        self.removed_v6.extend(other.removed_v6);
+    }
+}
+
 /// Агрегатор и хранилище L2-привязок `DAI` / `IP Source Guard` / `NDP Inspection`.
 #[derive(Clone, Debug, Default)]
 pub struct BridgeBindingTable {
@@ -157,6 +174,44 @@ impl BridgeBindingTable {
     #[must_use]
     pub fn contains(&self, port: &str, mac: [u8; 6], ip: IpAddr) -> bool {
         self.entries.contains_key(&(port.to_owned(), mac, ip))
+    }
+
+    #[must_use]
+    pub fn all_bindings(&self) -> Vec<BridgeDaiBinding> {
+        self.entries.values().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn counts_v4_v6(&self) -> (usize, usize) {
+        let mut v4 = 0usize;
+        let mut v6 = 0usize;
+        for b in self.entries.values() {
+            match b.ip {
+                IpAddr::V4(_) => v4 += 1,
+                IpAddr::V6(_) => v6 += 1,
+            }
+        }
+        (v4, v6)
+    }
+
+    /// Возвращает все активные динамические и статические ключи `(port, mac, ip)` для полной ресинхронизации `nftables`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn export_active_keys(
+        &self,
+    ) -> (
+        Vec<(String, [u8; 6], Ipv4Addr)>,
+        Vec<(String, [u8; 6], Ipv6Addr)>,
+    ) {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for b in self.entries.values() {
+            match b.ip {
+                IpAddr::V4(ip4) => v4.push((b.port.clone(), b.mac, ip4)),
+                IpAddr::V6(ip6) => v6.push((b.port.clone(), b.mac, ip6)),
+            }
+        }
+        (v4, v6)
     }
 
     fn upsert(&mut self, binding: BridgeDaiBinding, diff: &mut BindingSyncDiff) {

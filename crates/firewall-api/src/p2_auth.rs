@@ -7,7 +7,7 @@
 //!   `htm`, нормализованный `htu` (без query/fragment), `ath == URL_SAFE_NO_PAD(SHA-256(token))`,
 //!   окно `iat ± 30с`, ограниченный анти-replay кэш `jti` (`<= 16_384`) и двойная привязка `cnf.jkt + cnf.x5t#S256`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::digest;
@@ -81,6 +81,8 @@ pub struct P2AuthState {
     pub dbsc_sessions_by_auth_sid: BTreeMap<String, DbscBoundSession>,
     /// Анти-replay кэш `jti -> expires_at_unix` для DPoP (`<= 16_384`).
     pub dpop_jti_cache: BTreeMap<String, u64>,
+    /// Очередь истечения `(expires_at_unix, jti)` в хронологическом порядке (исключает лексикографическое вытеснение).
+    dpop_jti_order: VecDeque<(u64, String)>,
 }
 
 impl P2AuthState {
@@ -101,8 +103,13 @@ impl P2AuthState {
         self.dbsc_challenges
             .retain(|_, c| now_unix <= c.expires_at_unix);
         while self.dbsc_challenges.len() >= MAX_P2_AUTH_ENTRIES {
-            if let Some(first) = self.dbsc_challenges.keys().next().cloned() {
-                self.dbsc_challenges.remove(&first);
+            if let Some(oldest) = self
+                .dbsc_challenges
+                .iter()
+                .min_by_key(|(_, c)| c.expires_at_unix)
+                .map(|(k, _)| k.clone())
+            {
+                self.dbsc_challenges.remove(&oldest);
             } else {
                 break;
             }
@@ -142,8 +149,13 @@ impl P2AuthState {
         }
 
         while self.dbsc_sessions_by_auth_sid.len() >= MAX_P2_AUTH_ENTRIES {
-            if let Some(first) = self.dbsc_sessions_by_auth_sid.keys().next().cloned() {
-                self.dbsc_sessions_by_auth_sid.remove(&first);
+            if let Some(oldest) = self
+                .dbsc_sessions_by_auth_sid
+                .iter()
+                .min_by_key(|(_, s)| s.last_refreshed_unix)
+                .map(|(k, _)| k.clone())
+            {
+                self.dbsc_sessions_by_auth_sid.remove(&oldest);
             } else {
                 break;
             }
@@ -381,20 +393,37 @@ impl P2AuthState {
             }
         }
 
-        // Анти-replay кэш jti (TTL 120с, лимит 16_384 записей)
-        self.dpop_jti_cache.retain(|_, exp| now_unix <= *exp);
-        if self.dpop_jti_cache.contains_key(jti) {
-            return Err("DPoP: обнаружен повтор (replay) jti".to_owned());
-        }
-        while self.dpop_jti_cache.len() >= MAX_P2_AUTH_ENTRIES {
-            if let Some(first) = self.dpop_jti_cache.keys().next().cloned() {
-                self.dpop_jti_cache.remove(&first);
+        // Анти-replay кэш jti (TTL 120с, лимит 16_384 записей):
+        // хронологическое удаление только истёкших записей + fail-closed при переполнении (никакого вытеснения активных jti!).
+        while let Some((exp, _)) = self.dpop_jti_order.front() {
+            if now_unix > *exp {
+                if let Some((_, expired_jti)) = self.dpop_jti_order.pop_front()
+                    && self
+                        .dpop_jti_cache
+                        .get(&expired_jti)
+                        .is_some_and(|&stored_exp| now_unix > stored_exp)
+                {
+                    self.dpop_jti_cache.remove(&expired_jti);
+                }
             } else {
                 break;
             }
         }
-        self.dpop_jti_cache
-            .insert(jti.to_owned(), now_unix.saturating_add(DPOP_JTI_TTL_SECS));
+        if self.dpop_jti_cache.len() >= MAX_P2_AUTH_ENTRIES {
+            self.dpop_jti_cache.retain(|_, exp| now_unix <= *exp);
+        }
+        if self.dpop_jti_cache.contains_key(jti) {
+            return Err("DPoP: обнаружен повтор (replay) jti".to_owned());
+        }
+        if self.dpop_jti_cache.len() >= MAX_P2_AUTH_ENTRIES {
+            return Err(
+                "DPoP: переполнен кэш защиты от повторов jti (fail-closed до истечения TTL)"
+                    .to_owned(),
+            );
+        }
+        let exp = now_unix.saturating_add(DPOP_JTI_TTL_SECS);
+        self.dpop_jti_cache.insert(jti.to_owned(), exp);
+        self.dpop_jti_order.push_back((exp, jti.to_owned()));
 
         Ok(DpopVerificationResult {
             jkt,

@@ -31,6 +31,8 @@ const FORBIDDEN_SSH_FLAGS: &[&str] = &[
     "--direct-broker",
     "--broker-sock",
     "--agent-sock",
+    "--bird-sock",
+    "--mstpd-sock",
     "--state-dir",
     "--esp-loader-dir",
     "--luks2-header",
@@ -157,11 +159,11 @@ pub fn parse_ssh_dispatch_args(raw: &str) -> Result<Vec<String>, SshDispatchErro
     }
 
     for arg in &args[1..] {
-        if arg.contains("..") {
-            return Err(SshDispatchError::ForbiddenArgument(arg.clone()));
-        }
-        let flag_name = arg.split('=').next().unwrap_or(arg.as_str());
-        if FORBIDDEN_SSH_FLAGS.contains(&flag_name) {
+        if arg.contains("..")
+            || FORBIDDEN_SSH_FLAGS
+                .iter()
+                .any(|forbidden| arg.starts_with(forbidden))
+        {
             return Err(SshDispatchError::ForbiddenArgument(arg.clone()));
         }
     }

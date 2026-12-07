@@ -9,9 +9,12 @@ cleanup() {
     for ns in "${NS_LIST[@]}"; do
         ip netns del "$ns" 2>/dev/null || true
     done
-    ip link del veth-wan-fw 2>/dev/null || true
-    ip link del veth-lan-fw 2>/dev/null || true
-    ip link del veth-mgmt-fw 2>/dev/null || true
+    ip link del veth-wan-ext 2>/dev/null || true
+    ip link del veth-lan-int 2>/dev/null || true
+    ip link del veth-mgmt-adm 2>/dev/null || true
+    ip link del wan0 2>/dev/null || true
+    ip link del lan0 2>/dev/null || true
+    ip link del mgmt0 2>/dev/null || true
 }
 
 disable_offload() {

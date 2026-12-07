@@ -18,20 +18,24 @@ pub mod uapi;
 pub mod xfrm_netlink;
 
 pub use ct_client::{
-    ConntrackEntrySummary, CtNetlinkClient, build_ha_promote_ct_new_msg, extract_tuple_ips,
-    parse_conntrack_entry,
+    ConntrackEntrySummary, ConntrackFilterSpec, CtNetlinkClient, ValidatedCtTuple,
+    build_ha_promote_ct_new_msg, encode_canonical_ct_tuple, extract_tuple_ips,
+    parse_conntrack_entry, parse_tuple_strict,
 };
 pub use error::NetlinkError;
 pub use genl_wireguard_ethtool::{
-    GenlClient, SYMMETRIC_TOEPLITZ_RSS_KEY, WgDeviceNetlinkSpec, WgPeerNetlinkSpec,
-    encode_ethtool_disable_gro_lro_msg, encode_wg_set_device_msg,
+    GenlClient, SYMMETRIC_TOEPLITZ_RSS_KEY, WgDeviceNetlinkSpec, WgDeviceRuntimeStatus,
+    WgPeerNetlinkSpec, WgPeerRuntimeStatus, encode_ethtool_disable_gro_lro_msg,
+    encode_wg_set_device_msg, parse_wg_get_device_replies,
 };
 pub use nflog_trace::{
-    NflogEvent, NftraceEvent, decode_nflog_packet, decode_nftrace_event, truncate_ip_l3_l4,
+    NflogEvent, NflogRawEvent, NflogSocket, NftraceEvent, decode_nflog_packet,
+    decode_nflog_raw_packet, decode_nftrace_event, truncate_ip_l3_l4,
 };
 pub use nfqueue::{
     DEFAULT_NFQ_COPY_RANGE, NF_REPEAT, NfqPacket, NfqSocket, NfqVerdict, decode_nfq_packet_msg,
-    encode_nfq_config_bind_msg, encode_nfq_config_params_msg, encode_nfq_verdict_msg,
+    encode_nfq_config_bind_msg, encode_nfq_config_params_msg, encode_nfq_config_unbind_msg,
+    encode_nfq_verdict_msg, encode_nfq_verdict_stack,
 };
 pub use nft_batch::NftNetlinkClient;
 pub use nft_bridge::{
@@ -42,19 +46,25 @@ pub use nft_compiler::{
     NftMapSpec, NftRuleSpec, NftSetSpec, NftraceFilter, SetElemSpec,
     build_bootstrap_lockdown_table, compile_arp_table, compile_policy_to_nft,
 };
-pub use nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas, iter_nlmsgs};
+pub use nl_wire::{
+    NetlinkProto, NetlinkSocket, NlBuf, NlMsgIter, NlaIter, iter_nlas, iter_nlas_lazy, iter_nlmsgs,
+    iter_nlmsgs_lazy,
+};
 pub use rt_reconciler::{
-    MacFlapAlert, MacFlapTracker, ReconcilePlan, RpdbRuleSpec, RtNetlinkClient,
-    TABLE_MULTI_WAN_BLACKHOLE, build_p2_vrf_rpdb, build_reconcile_plan, build_seven_tier_rpdb,
-    encode_link_xdp_attach_msg, encode_rpdb_rule_msg,
+    KernelIfAddr, KernelLinkInfo, MacFlapAlert, MacFlapTracker, ReconcilePlan, RpdbRuleSpec,
+    RtNetlinkClient, TABLE_MULTI_WAN_BLACKHOLE, build_p2_vrf_rpdb, build_reconcile_plan,
+    build_seven_tier_rpdb, encode_bridge_vlan_setlink_msg, encode_dellink_msg,
+    encode_link_rename_msg, encode_link_xdp_attach_msg, encode_rpdb_rule_msg, format_mac_bytes,
+    parse_rtm_addr_payload, parse_rtm_link_payload, read_sysfs_pci_slot,
 };
 pub use tc_netlink::{
     TC_PREF_EBPF_TELEMETRY_BASE, TC_PREF_LOOP_SKIP_BASE, TC_PREF_PORT_MIRROR_BASE,
     TC_PREF_QOS_CTINFO_BASE, TC_PREF_STORM_CONTROL_BASE, TcFilterPlanItem, TcNetlinkClient,
     TcReconcilePlan, build_tc_plan, encode_cake_qdisc_msg, encode_clsact_qdisc_msg,
-    encode_fq_codel_leaf_msg, encode_fq_root_qdisc_msg, encode_htb_class_msg,
-    encode_htb_root_qdisc_msg, encode_matchall_ctinfo_filter_msg, encode_matchall_gact_drop_msg,
-    encode_matchall_mirred_filter_msg, encode_tc_bpf_filter_msg,
+    encode_del_clsact_qdisc_msg, encode_flower_gre_skip_msg, encode_flower_police_mac_msg,
+    encode_flower_vlan_skip_msg, encode_fq_codel_leaf_msg, encode_fq_root_qdisc_msg,
+    encode_htb_class_msg, encode_htb_root_qdisc_msg, encode_matchall_ctinfo_filter_msg,
+    encode_matchall_gact_drop_msg, encode_matchall_mirred_filter_msg, encode_tc_bpf_filter_msg,
 };
 pub use xfrm_netlink::{XfrmNetlinkClient, XfrmPolicySpec, encode_xfrm_newpolicy_msg};
 
@@ -137,6 +147,7 @@ mod tests {
         cfg.cluster_shared.management_auth.ssh.mode = SshMode::Disabled;
         cfg.cluster_shared.rules.push(RuleConfig {
             id: "lan-web".to_owned(),
+            enabled: true,
             uid: None,
             chain: RuleChain::Forward,
             family: AddressFamily::Ipv4,
@@ -162,6 +173,7 @@ mod tests {
         });
         cfg.cluster_shared.rules.push(RuleConfig {
             id: "lan-reject-telnet".to_owned(),
+            enabled: true,
             uid: None,
             chain: RuleChain::Forward,
             family: AddressFamily::Ipv4,
@@ -356,6 +368,7 @@ mod tests {
             .snat
             .push(firewall_config::SnatRuleConfig {
                 id: "snat-vip".to_owned(),
+                enabled: true,
                 ingress_zones: vec!["lan".to_owned()],
                 egress_zone: "wan".to_owned(),
                 egress_interface: Some("wan0".to_owned()),
@@ -365,6 +378,7 @@ mod tests {
             });
         cfg.cluster_shared.rules.push(RuleConfig {
             id: "v6-dyn-prefix".to_owned(),
+            enabled: true,
             uid: None,
             chain: RuleChain::Forward,
             family: AddressFamily::Ipv6,
@@ -544,6 +558,7 @@ mod tests {
             .pbr_rules
             .push(firewall_config::PbrRuleConfig {
                 id: "pbr-lan".to_owned(),
+                enabled: true,
                 family: AddressFamily::Ipv4,
                 ingress_zone: "lan".to_owned(),
                 source_cidr: None,
@@ -556,6 +571,7 @@ mod tests {
             });
         cfg.cluster_shared.rules.push(RuleConfig {
             id: "lan-to-wan".to_owned(),
+            enabled: true,
             uid: Some(10),
             chain: RuleChain::Forward,
             family: AddressFamily::Ipv4,
@@ -657,6 +673,7 @@ mod tests {
                 private_key: Some(zeroize::Zeroizing::new([0x11u8; 32])),
                 listen_port: 51820,
                 fwmark: 0x201,
+                replace_peers: true,
                 peers: vec![],
             },
             3,
@@ -876,5 +893,660 @@ mod tests {
             .is_ok()
         );
         assert!(iter_nlmsgs(&encode_link_xdp_attach_msg(2, 6, false, 12)).is_ok());
+
+        // 5. P1 Audit fixes: bridge VLAN filtering IFLA_BRIDGE_VLAN_INFO, ExthdrIpv6Present,
+        // Transport-based RA/DHCP/NDP guards (Target Address at offset 8), tenant VRF MSS clamp & single-ACK batch
+        let vlan_msg = encode_bridge_vlan_setlink_msg(
+            10,
+            crate::uapi::BRIDGE_FLAGS_SELF,
+            Some(1),
+            &[(2, 4094)],
+            99,
+        );
+        let parsed_vlan = iter_nlmsgs(&vlan_msg).unwrap_or_else(|e| panic!("vlan nlmsg: {e}"));
+        assert_eq!(parsed_vlan.len(), 1);
+        assert_eq!(parsed_vlan[0].nlmsg_type, crate::uapi::RTM_SETLINK);
+        assert_eq!(parsed_vlan[0].payload[0], crate::uapi::AF_BRIDGE);
+
+        // Bridge rule #1 использует ExthdrIpv6Present(44), а не жёсткий offset 6
+        assert!(br_tbl.rules[0].exprs.iter().any(|e| matches!(
+            e,
+            crate::nft_expr::NftExpr::ExthdrIpv6Present { hdr_type: 44, .. }
+        )));
+        // NDP Inspection читает ICMPv6 NA Target Address по Transport offset 8 len 16
+        let ndp_rule = br_tbl
+            .rules
+            .iter()
+            .find(|r| r.comment.starts_with("p2-bridge-ndp-inspect-"))
+            .unwrap_or_else(|| panic!("missing ndp inspect rule"));
+        assert!(ndp_rule.exprs.iter().any(|e| matches!(
+            e,
+            crate::nft_expr::NftExpr::PayloadLoad {
+                base: crate::nft_expr::PayloadBase::Transport,
+                offset: 8,
+                len: 16,
+                ..
+            }
+        )));
+        // DHCP Guard блокирует dport 68/546 и sport 67/547 через PayloadBase::Transport
+        assert!(
+            br_tbl
+                .rules
+                .iter()
+                .any(|r| r.comment.starts_with("p2-bridge-rogue-dhcp4-dport-drop-"))
+        );
+        assert!(
+            br_tbl
+                .rules
+                .iter()
+                .any(|r| r.comment.starts_with("p2-bridge-rogue-dhcp6-dport-drop-"))
+        );
+
+        // Tenant VRF MSS clamp присутствует для VRF-интерфейсов и использует порог min_mss (536), а не 1460
+        let vrf_dyn_mss = inet_tbl
+            .rules
+            .iter()
+            .find(|r| r.comment == "fwd-dynamic-mss-clamp-v4-br0.100")
+            .unwrap_or_else(|| panic!("missing tenant VRF dynamic MSS clamp for br0.100"));
+        assert!(vrf_dyn_mss.exprs.iter().any(|e| matches!(
+            e,
+            crate::nft_expr::NftExpr::Cmp {
+                op: crate::nft_expr::CmpOp::Gt,
+                data,
+                ..
+            } if data == &536u16.to_be_bytes().to_vec()
+        )));
+
+        // @posture_quarantine не генерирует безусловный Accept до зональных ACL
+        let mut q_env = NftCompileEnv::default();
+        q_env.posture_quarantine.push(net("10.10.0.55/32"));
+        let mut q_ir = ir.clone();
+        q_ir.xdr_posture.remediation_allowlist = vec![net("198.51.100.10/32")];
+        let q_tbl = compile_policy_to_nft(&q_ir, &q_env, "firewall")
+            .unwrap_or_else(|e| panic!("compile quarantine: {e}"));
+        assert!(
+            !q_tbl
+                .rules
+                .iter()
+                .any(|r| r.comment.contains("posture-remediation-allow"))
+        );
+        let q_drop = q_tbl
+            .rules
+            .iter()
+            .find(|r| r.comment == "p1-posture-quarantine-drop-v4")
+            .unwrap_or_else(|| panic!("missing posture quarantine drop rule"));
+        assert!(q_drop.exprs.iter().any(|e| matches!(
+            e,
+            crate::nft_expr::NftExpr::Lookup {
+                set_name,
+                invert: true,
+                ..
+            } if set_name == "posture_remediation_v4"
+        )));
+
+        // Крупный батч на 1000+ правил требует ровно 1 финальный ACK (защита от ENOBUFS)
+        let mut big_tbl = inet_tbl.clone();
+        while big_tbl.rules.len() < 1050 {
+            big_tbl.rules.push(NftRuleSpec {
+                chain: "filter_forward".to_owned(),
+                comment: format!("synthetic-rule-{}", big_tbl.rules.len()),
+                exprs: vec![crate::nft_expr::NftExpr::Counter],
+            });
+        }
+        let mut client = NftNetlinkClient::open().unwrap_or_else(|e| panic!("open nft: {e}"));
+        let (_batch_bytes, ack_seqs, labels) =
+            client.build_apply_batch_labeled(&big_tbl, false, true);
+        assert_eq!(ack_seqs.len(), 1);
+        assert!(labels.len() > 1050);
+    }
+
+    #[test]
+    fn p1_audit_batch_end_ack_chunking_vlan_dellink_vrf_sdif_qinq_ndp_and_raw_quarantine() {
+        use crate::nft_expr::{CmpOp, MetaKey};
+        use crate::rt_reconciler::{compute_bridge_port_vlan_plan, encode_bridge_vlan_dellink_msg};
+        use crate::uapi::{
+            AF_BRIDGE, BRIDGE_FLAGS_MASTER, NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWRULE, NLM_F_ACK,
+            RTM_DELLINK, nfnl_msg_type,
+        };
+
+        // 1. Строим конфигурацию с мостом, VRF-Lite, inter_vrf_leaks и Forward-правилом
+        let mut cfg = empty_test_config("fw-p1-audit", "cl-p1");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "tenant-a".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: BogonsFilterMode::None,
+            },
+            ZoneConfig {
+                name: "tenant-b".to_owned(),
+                role: ZoneRole::Dmz,
+                default_intra_zone_deny: true,
+                bogons_filter: BogonsFilterMode::None,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "br0".to_owned(),
+                kind: InterfaceKind::Bridge,
+                mtu: 1500,
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth1".to_owned(),
+                kind: InterfaceKind::Physical,
+                master_bridge: Some("br0".to_owned()),
+                mtu: 1500,
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "br0.100".to_owned(),
+                kind: InterfaceKind::BridgeSvi,
+                parent: Some("br0".to_owned()),
+                vlan_id: Some(100),
+                zone: Some("tenant-a".to_owned()),
+                master_vrf: Some("vrf-a".to_owned()),
+                mtu: 1400,
+                node_addresses: vec![net("10.10.0.1/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "vrf-a".to_owned(),
+                kind: InterfaceKind::VrfTenant,
+                vrf_table_id: Some(1001),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "vrf-b".to_owned(),
+                kind: InterfaceKind::VrfTenant,
+                vrf_table_id: Some(1002),
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth2".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("tenant-b".to_owned()),
+                master_vrf: Some("vrf-b".to_owned()),
+                mtu: 1500,
+                node_addresses: vec![net("10.20.0.1/24")],
+                ..Default::default()
+            },
+        ];
+        cfg.cluster_shared
+            .bridge_profiles
+            .push(firewall_config::BridgeProfileConfig {
+                bridge: "br0".to_owned(),
+                ports: vec![firewall_config::BridgePortSecurityConfig {
+                    name: "eth1".to_owned(),
+                    pvid: Some(10),
+                    allowed_vlans: vec![10],
+                    dai: true,
+                    ndp_inspection: true,
+                    dhcp_snooping: true,
+                    ra_guard: true,
+                    ..Default::default()
+                }],
+                static_bindings: vec![firewall_config::StaticBridgeBindingConfig {
+                    port: "eth1".to_owned(),
+                    mac: "52:54:00:aa:bb:cc".to_owned(),
+                    ip: std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                        0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x50,
+                    )),
+                }],
+                ..Default::default()
+            });
+        cfg.cluster_shared.tenant_vrfs = vec![
+            firewall_config::TenantVrfConfig {
+                name: "vrf-a".to_owned(),
+                vrf_id: 1,
+                table_id: 1001,
+                interfaces: vec!["br0.100".to_owned()],
+                fail_closed_unreachable: true,
+            },
+            firewall_config::TenantVrfConfig {
+                name: "vrf-b".to_owned(),
+                vrf_id: 2,
+                table_id: 1002,
+                interfaces: vec!["eth2".to_owned()],
+                fail_closed_unreachable: true,
+            },
+        ];
+        cfg.cluster_shared.rules.push(RuleConfig {
+            id: "allow-a-to-b".to_owned(),
+            enabled: true,
+            uid: None,
+            chain: RuleChain::Forward,
+            family: AddressFamily::Ipv4,
+            ingress_zone: "tenant-a".to_owned(),
+            ingress_interface: None,
+            egress_zone: "tenant-b".to_owned(),
+            egress_interface: None,
+            nat_mode: NatMode::Routed,
+            dnat_ref: None,
+            source: EndpointMatch::Any,
+            destination: EndpointMatch::Cidr(net("10.20.0.0/24")),
+            destination_ipv6_suffix: None,
+            prefix_from_interface: None,
+            service_ref: None,
+            protocol: Some(L4Proto::Tcp),
+            destination_ports: vec![PortRange::single(443)],
+            syn_protection: SynProtectionConfig::default(),
+            action: RuleAction::Allow,
+            ips_profile: None,
+            schedule_ref: None,
+            revoke_mode: RevokeMode::Immediate,
+            log_enabled: false,
+        });
+        cfg.cluster_shared
+            .inter_vrf_leaks
+            .push(firewall_config::InterVrfLeakRouteConfig {
+                from_vrf: "vrf-a".to_owned(),
+                to_vrf: "vrf-b".to_owned(),
+                destination_cidr: net("10.20.0.0/24"),
+                required_forward_rule_id: "allow-a-to-b".to_owned(),
+            });
+
+        let ir = compile_policy(&cfg, &CompileContext::default())
+            .unwrap_or_else(|e| panic!("compile_policy failed: {e:?}"));
+
+        // 2. NLM_F_ACK выставляется на NFNL_MSG_BATCH_END (не на внутреннем NEWRULE!)
+        let mut env = NftCompileEnv::default();
+        env.posture_quarantine.push(net("10.10.0.55/32"));
+        env.posture_quarantine.push(net("2001:db8:dead::55/128"));
+        env.posture_remediation_allowlist
+            .push(net("198.51.100.77/32"));
+        let inet_tbl = compile_policy_to_nft(&ir, &env, "firewall")
+            .unwrap_or_else(|e| panic!("compile inet failed: {e}"));
+        let mut client = NftNetlinkClient::open().unwrap_or_else(|e| panic!("open nft: {e}"));
+        let (batch_bytes, ack_seqs, _) = client.build_apply_batch_labeled(&inet_tbl, false, true);
+        let msgs = iter_nlmsgs(&batch_bytes).unwrap_or_else(|e| panic!("iter_nlmsgs: {e}"));
+        assert_eq!(ack_seqs.len(), 1);
+        let last = msgs
+            .last()
+            .unwrap_or_else(|| panic!("empty batch messages"));
+        assert_eq!(last.nlmsg_type, NFNL_MSG_BATCH_END);
+        assert_eq!(last.nlmsg_seq, ack_seqs[0]);
+        assert_ne!(last.nlmsg_flags & NLM_F_ACK, 0);
+        let newrule_type = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWRULE);
+        assert!(
+            msgs.iter()
+                .filter(|m| m.nlmsg_type == newrule_type)
+                .all(|m| (m.nlmsg_flags & NLM_F_ACK) == 0),
+            "внутренние NEWRULE не должны нести NLM_F_ACK"
+        );
+
+        // 3. Чанкинг интервальных элементов >4096 никогда не разрывает пару [start, end)
+        let mut big_elems = Vec::with_capacity(5200);
+        for i in 0u32..2600 {
+            let start = (0x0A00_0000u32 + i * 2).to_be_bytes().to_vec();
+            let end = (0x0A00_0000u32 + i * 2 + 1).to_be_bytes().to_vec();
+            big_elems.push(SetElemSpec {
+                key: start,
+                is_interval_end: false,
+            });
+            big_elems.push(SetElemSpec {
+                key: end,
+                is_interval_end: true,
+            });
+        }
+        let chunks = crate::nft_batch::split_set_elem_chunks(&big_elems, 4096);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].len() <= 4096);
+        assert!(chunks[1].len() <= 4096);
+        assert!(
+            chunks[0].last().is_some_and(|e| e.is_interval_end),
+            "граница чанка разорвала интервальную пару [start, end)!"
+        );
+        assert!(
+            chunks[1].first().is_some_and(|e| !e.is_interval_end),
+            "второй чанк обязан начинаться со start-элемента!"
+        );
+
+        // 4. Bridge VLAN isolation: удаление complement-диапазонов + default VLAN 1 через RTM_DELLINK
+        let port_cfg = &cfg.cluster_shared.bridge_profiles[0].ports[0];
+        let (del_ranges, pvid, tagged_ranges) = compute_bridge_port_vlan_plan(port_cfg);
+        assert_eq!(pvid, Some(10));
+        assert!(tagged_ranges.is_empty());
+        assert_eq!(del_ranges, vec![(1, 9), (11, 4094)]);
+        let dellink_msg = encode_bridge_vlan_dellink_msg(10, BRIDGE_FLAGS_MASTER, &del_ranges, 55);
+        let parsed_del = iter_nlmsgs(&dellink_msg).unwrap_or_else(|e| panic!("dellink: {e}"));
+        assert_eq!(parsed_del.len(), 1);
+        assert_eq!(parsed_del[0].nlmsg_type, RTM_DELLINK);
+        assert_eq!(parsed_del[0].payload[0], AF_BRIDGE);
+
+        // 5. Tenant VRF Forward: SdifName на входе, мастер `vrf-b` на выходе (inter_vrf_leaks) и static MSS 1360
+        let vrf_fwd_rules: Vec<_> = inet_tbl
+            .rules
+            .iter()
+            .filter(|r| r.chain == "filter_forward" && r.comment.contains("allow-a-to-b"))
+            .collect();
+        assert!(!vrf_fwd_rules.is_empty());
+        assert!(
+            vrf_fwd_rules
+                .iter()
+                .all(|r| r.exprs.iter().any(|e| matches!(
+                    e,
+                    NftExpr::MetaLoad {
+                        key: MetaKey::SdifName,
+                        ..
+                    }
+                ))),
+            "VRF slave ingress rule in Forward must use MetaKey::SdifName"
+        );
+        let mut expected_vrf_b = [0u8; 16];
+        expected_vrf_b[..5].copy_from_slice(b"vrf-b");
+        assert!(
+            vrf_fwd_rules
+                .iter()
+                .any(|r| r.exprs.iter().any(|e| matches!(
+                    e,
+                    NftExpr::Cmp {
+                        op: CmpOp::Eq,
+                        data,
+                        ..
+                    } if data.as_slice() == expected_vrf_b.as_slice()
+                ))),
+            "inter_vrf_leaks Forward rule must accept oifname == master vrf-b"
+        );
+        let vrf_static_mss = inet_tbl
+            .rules
+            .iter()
+            .find(|r| r.comment == "fwd-vrf-mss-clamp-v4-vrf-a")
+            .unwrap_or_else(|| panic!("missing static egress MSS clamp for vrf-a"));
+        assert!(
+            vrf_static_mss.exprs.iter().any(|e| matches!(
+                e,
+                NftExpr::Cmp {
+                    op: CmpOp::Gt,
+                    data,
+                    ..
+                } if data == &1360u16.to_be_bytes().to_vec()
+            )),
+            "vrf-a static MSS ceiling must match min slave MTU 1400 - 40 = 1360"
+        );
+
+        // 6. Bridge QinQ drop rules (после IPv6/IPv4 frag), NDP NA Option 2 TLLA и non-DAD NDP NS
+        let br_tbl = compile_bridge_table(&ir, "firewall");
+        assert_eq!(
+            br_tbl.rules.first().map(|r| r.comment.as_str()),
+            Some("p2-bridge-drop-ipv6-frag-rfc6980")
+        );
+        assert!(
+            br_tbl
+                .rules
+                .iter()
+                .any(|r| r.comment == "p2-bridge-drop-qinq-double-tag-8021q")
+        );
+        assert!(
+            br_tbl
+                .rules
+                .iter()
+                .any(|r| r.comment == "p2-bridge-drop-qinq-double-tag-8021ad")
+        );
+        assert!(
+            br_tbl
+                .rules
+                .iter()
+                .any(|r| r.comment.starts_with("p2-bridge-ndp-inspect-na-tlla-"))
+        );
+        assert!(
+            br_tbl
+                .rules
+                .iter()
+                .any(|r| r.comment.starts_with("p2-bridge-ndp-inspect-ns-"))
+        );
+
+        // 7. @posture_quarantine drop работает в raw_prerouting (ловит и established-потоки!) и включает env remediation allowlist
+        let q_drop_v4 = inet_tbl
+            .rules
+            .iter()
+            .find(|r| r.comment == "p1-posture-quarantine-drop-v4")
+            .unwrap_or_else(|| panic!("missing p1-posture-quarantine-drop-v4"));
+        assert_eq!(q_drop_v4.chain, "raw_prerouting");
+        let q_drop_v6 = inet_tbl
+            .rules
+            .iter()
+            .find(|r| r.comment == "p1-posture-quarantine-drop-v6")
+            .unwrap_or_else(|| panic!("missing p1-posture-quarantine-drop-v6"));
+        assert_eq!(q_drop_v6.chain, "raw_prerouting");
+        let rem_set_v4 = inet_tbl
+            .sets
+            .iter()
+            .find(|s| s.name == "posture_remediation_v4")
+            .unwrap_or_else(|| panic!("missing posture_remediation_v4 set"));
+        assert!(
+            rem_set_v4
+                .elements
+                .iter()
+                .any(|e| !e.is_interval_end && e.key == [198, 51, 100, 77]),
+            "env.posture_remediation_allowlist must be merged into posture_remediation_v4"
+        );
+    }
+
+    #[test]
+    fn p2_zone_named_sets_avoid_cartesian_rule_explosion() {
+        let mut cfg = empty_test_config("fw-scale", "cl-scale");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "lan".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: BogonsFilterMode::None,
+            },
+            ZoneConfig {
+                name: "dmz".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: BogonsFilterMode::None,
+            },
+        ];
+        for idx in 1..=20u16 {
+            cfg.node_local.interfaces.push(InterfaceConfig {
+                name: format!("lan{idx}"),
+                kind: InterfaceKind::Physical,
+                zone: Some("lan".to_owned()),
+                mtu: 1500,
+                node_addresses: vec![net(&format!("10.10.{idx}.1/24"))],
+                ..Default::default()
+            });
+            cfg.node_local.interfaces.push(InterfaceConfig {
+                name: format!("dmz{idx}"),
+                kind: InterfaceKind::Physical,
+                zone: Some("dmz".to_owned()),
+                mtu: 1500,
+                node_addresses: vec![net(&format!("10.20.{idx}.1/24"))],
+                ..Default::default()
+            });
+        }
+        for r in 0..100u16 {
+            cfg.cluster_shared.rules.push(RuleConfig {
+                id: format!("r-{r}"),
+                enabled: true,
+                uid: Some(u32::from(r) + 1),
+                chain: RuleChain::Forward,
+                family: AddressFamily::Ipv4,
+                ingress_zone: "lan".to_owned(),
+                ingress_interface: None,
+                egress_zone: "dmz".to_owned(),
+                egress_interface: None,
+                nat_mode: NatMode::Routed,
+                dnat_ref: None,
+                source: EndpointMatch::Any,
+                destination: EndpointMatch::Any,
+                destination_ipv6_suffix: None,
+                prefix_from_interface: None,
+                service_ref: None,
+                protocol: Some(L4Proto::Tcp),
+                destination_ports: vec![PortRange::single(1000 + r)],
+                syn_protection: Default::default(),
+                action: RuleAction::Allow,
+                ips_profile: None,
+                schedule_ref: None,
+                revoke_mode: RevokeMode::Immediate,
+                log_enabled: false,
+            });
+        }
+        let ir = match compile_policy(&cfg, &CompileContext::default()) {
+            Ok(v) => v,
+            Err(e) => panic!("compile_policy failed: {e:?}"),
+        };
+        let tbl = match compile_policy_to_nft(&ir, &NftCompileEnv::default(), "firewall") {
+            Ok(t) => t,
+            Err(e) => panic!("compile_policy_to_nft failed: {e}"),
+        };
+        let fwd_rules = tbl
+            .rules
+            .iter()
+            .filter(|r| r.chain == "filter_forward")
+            .count();
+        assert!(
+            fwd_rules < 400,
+            "100 rules x 20x20 VLANs must not explode into 40,000 rules, got {fwd_rules}"
+        );
+        let user_rule_count = tbl
+            .rules
+            .iter()
+            .filter(|r| r.chain == "filter_forward" && r.comment.contains("r-"))
+            .count();
+        assert_eq!(user_rule_count, 100);
+        let zone_ifname_sets: Vec<_> = tbl
+            .sets
+            .iter()
+            .filter(|s| s.key_type == uapi::NFT_TYPE_IFNAME && s.name.starts_with("zone_"))
+            .collect();
+        assert_eq!(zone_ifname_sets.len(), 2);
+        assert!(zone_ifname_sets.iter().all(|s| s.elements.len() == 20));
+    }
+
+    #[test]
+    fn conntrack_counters_filter_and_wg_get_device_multipart_decode_work() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // 1. Разбор Conntrack с CTA_COUNTERS_ORIG/REPLY и проверка ConntrackFilterSpec
+        let mut ct_buf = NlBuf::new();
+        ct_buf.push_nfgenmsg(uapi::AF_INET, uapi::NFNETLINK_V0, 0);
+        ct_buf.nested(uapi::CTA_TUPLE_ORIG, |t| {
+            t.nested(uapi::CTA_TUPLE_IP, |ip| {
+                ip.attr(uapi::CTA_IP_V4_SRC, &[10, 0, 10, 5]);
+                ip.attr(uapi::CTA_IP_V4_DST, &[93, 184, 216, 34]);
+            });
+            t.nested(uapi::CTA_TUPLE_PROTO, |pr| {
+                pr.attr_u8(uapi::CTA_PROTO_NUM, 6);
+                pr.attr_be16(uapi::CTA_PROTO_SRC_PORT, 54321);
+                pr.attr_be16(uapi::CTA_PROTO_DST_PORT, 443);
+            });
+        });
+        ct_buf.attr_be32(uapi::CTA_ID, 999);
+        ct_buf.attr_be32(uapi::CTA_MARK, 7);
+        ct_buf.attr_be16(uapi::CTA_ZONE, 12);
+        ct_buf.nested(uapi::CTA_COUNTERS_ORIG, |c| {
+            c.attr(uapi::CTA_COUNTERS_PACKETS, &42u64.to_be_bytes());
+            c.attr(uapi::CTA_COUNTERS_BYTES, &12_345u64.to_be_bytes());
+        });
+        ct_buf.nested(uapi::CTA_COUNTERS_REPLY, |c| {
+            c.attr(uapi::CTA_COUNTERS_PACKETS, &30u64.to_be_bytes());
+            c.attr(uapi::CTA_COUNTERS_BYTES, &99_000u64.to_be_bytes());
+        });
+        let parsed = parse_conntrack_entry(ct_buf.as_slice())
+            .unwrap_or_else(|| panic!("expected parsed conntrack entry"));
+        assert_eq!(parsed.orig_packets, 42);
+        assert_eq!(parsed.orig_bytes, 12_345);
+        assert_eq!(parsed.reply_packets, 30);
+        assert_eq!(parsed.reply_bytes, 99_000);
+        assert_eq!(parsed.zone_id(), Some(12));
+
+        let empty_flt = ConntrackFilterSpec::default();
+        assert!(!empty_flt.has_any_selector());
+        let hit_flt = ConntrackFilterSpec {
+            src_cidr: "10.0.10.0/24".parse::<IpNet>().ok(),
+            dst_port: Some(443),
+            l4_proto: Some(6),
+            ..Default::default()
+        };
+        assert!(hit_flt.has_any_selector());
+        assert!(hit_flt.matches_entry(&parsed));
+        let miss_flt = ConntrackFilterSpec {
+            dst_port: Some(80),
+            ..Default::default()
+        };
+        assert!(!miss_flt.matches_entry(&parsed));
+
+        // 2. Разбор multipart WG_CMD_GET_DEVICE (без возврата private_key и с объединением allowed_ips)
+        let srv_pub = [0x11u8; 32];
+        let srv_priv = [0xEEu8; 32];
+        let peer_pub = [0x22u8; 32];
+        let peer_psk = [0x33u8; 32];
+
+        let mut p1 = NlBuf::new();
+        p1.push_genlmsghdr(uapi::WG_CMD_GET_DEVICE, uapi::WG_GENL_VERSION);
+        p1.attr_ne32(uapi::WGDEVICE_A_IFINDEX, 5);
+        p1.attr_str(uapi::WGDEVICE_A_IFNAME, "wg0");
+        p1.attr(uapi::WGDEVICE_A_PRIVATE_KEY, &srv_priv);
+        p1.attr(uapi::WGDEVICE_A_PUBLIC_KEY, &srv_pub);
+        p1.attr_ne16(uapi::WGDEVICE_A_LISTEN_PORT, 51820);
+        p1.attr_ne32(uapi::WGDEVICE_A_FWMARK, 42);
+        p1.nested(uapi::WGDEVICE_A_PEERS, |peers| {
+            peers.nested(1, |p| {
+                p.attr(uapi::WGPEER_A_PUBLIC_KEY, &peer_pub);
+                p.attr(uapi::WGPEER_A_PRESHARED_KEY, &peer_psk);
+                let mut sa = [0u8; 16];
+                sa[0..2].copy_from_slice(&u16::from(uapi::AF_INET).to_ne_bytes());
+                sa[2..4].copy_from_slice(&51820u16.to_be_bytes());
+                sa[4..8].copy_from_slice(&[203, 0, 113, 9]);
+                p.attr(uapi::WGPEER_A_ENDPOINT, &sa);
+                p.attr_ne16(uapi::WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, 25);
+                let mut ts = [0u8; 16];
+                ts[0..8].copy_from_slice(&1_750_000_123i64.to_ne_bytes());
+                p.attr(uapi::WGPEER_A_LAST_HANDSHAKE_TIME, &ts);
+                p.attr(uapi::WGPEER_A_RX_BYTES, &2048u64.to_ne_bytes());
+                p.attr(uapi::WGPEER_A_TX_BYTES, &4096u64.to_ne_bytes());
+                p.nested(uapi::WGPEER_A_ALLOWEDIPS, |aips| {
+                    aips.nested(1, |a| {
+                        a.attr_ne16(uapi::WGALLOWEDIP_A_FAMILY, u16::from(uapi::AF_INET));
+                        a.attr(uapi::WGALLOWEDIP_A_IPADDR, &[10, 77, 0, 2]);
+                        a.attr_u8(uapi::WGALLOWEDIP_A_CIDR_MASK, 32);
+                    });
+                });
+            });
+        });
+
+        let mut p2 = NlBuf::new();
+        p2.push_genlmsghdr(uapi::WG_CMD_GET_DEVICE, uapi::WG_GENL_VERSION);
+        p2.attr_str(uapi::WGDEVICE_A_IFNAME, "wg0");
+        p2.nested(uapi::WGDEVICE_A_PEERS, |peers| {
+            peers.nested(1, |p| {
+                p.attr(uapi::WGPEER_A_PUBLIC_KEY, &peer_pub);
+                p.nested(uapi::WGPEER_A_ALLOWEDIPS, |aips| {
+                    aips.nested(1, |a| {
+                        a.attr_ne16(uapi::WGALLOWEDIP_A_FAMILY, u16::from(uapi::AF_INET));
+                        a.attr(uapi::WGALLOWEDIP_A_IPADDR, &[10, 78, 0, 0]);
+                        a.attr_u8(uapi::WGALLOWEDIP_A_CIDR_MASK, 24);
+                    });
+                });
+            });
+        });
+
+        let wg = parse_wg_get_device_replies("wg0", &[p1.as_slice(), p2.as_slice()])
+            .unwrap_or_else(|e| panic!("wg parse: {e}"));
+        assert_eq!(wg.ifname, "wg0");
+        assert_eq!(wg.listen_port, 51820);
+        assert_eq!(wg.fwmark, 42);
+        assert!(wg.public_key_b64.is_some());
+        assert_eq!(wg.peers.len(), 1);
+        assert!(wg.peers[0].has_preshared_key);
+        assert_eq!(
+            wg.peers[0].endpoint,
+            Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+                51820
+            ))
+        );
+        assert_eq!(wg.peers[0].last_handshake_unix, Some(1_750_000_123));
+        assert_eq!(wg.peers[0].rx_bytes, 2048);
+        assert_eq!(wg.peers[0].tx_bytes, 4096);
+        assert_eq!(wg.peers[0].allowed_ips.len(), 2);
+        // Приватный ключ и сырой PSK отсутствуют в сериализованном DTO
+        let serialized = serde_json::to_string(&wg).unwrap_or_default();
+        assert!(!serialized.contains("private_key"));
     }
 }

@@ -7,9 +7,9 @@ pub use canary::{
     BeforeAfterComparison, CanaryFlow, CanaryResult, compare_before_after, run_canary_suite,
 };
 pub use evaluator::{
-    BridgeDecision, DecisionStage, EvaluationTrace, RuntimeEvaluationEnv, SimulatedBridgeFrame,
-    Verdict, evaluate_bridge_frame, evaluate_output_packet, evaluate_output_packet_with_env,
-    evaluate_packet,
+    BridgeDecision, CompiledPolicyIndex, DecisionStage, EvaluationTrace, RuntimeEvaluationEnv,
+    SimulatedBridgeFrame, Verdict, evaluate_bridge_frame, evaluate_output_packet,
+    evaluate_output_packet_with_env, evaluate_packet, evaluate_packet_indexed,
 };
 
 #[cfg(test)]
@@ -177,6 +177,7 @@ mod tests {
         }];
         cfg.cluster_shared.nat.dnat = vec![DnatRuleConfig {
             id: "dnat-web".to_owned(),
+            enabled: true,
             ingress_zone: "wan".to_owned(),
             ingress_interface: Some("wan0".to_owned()),
             family: AddressFamily::Ipv4,
@@ -196,6 +197,7 @@ mod tests {
         cfg.cluster_shared.rules = vec![
             RuleConfig {
                 id: "allow-10-to-web".to_owned(),
+                enabled: true,
                 uid: Some(101),
                 chain: RuleChain::Forward,
                 family: AddressFamily::Ipv4,
@@ -221,6 +223,7 @@ mod tests {
             },
             RuleConfig {
                 id: "deny-10-1-all".to_owned(),
+                enabled: true,
                 uid: Some(102),
                 chain: RuleChain::Forward,
                 family: AddressFamily::Ipv4,
@@ -246,6 +249,7 @@ mod tests {
             },
             RuleConfig {
                 id: "allow-wan-dnat-web".to_owned(),
+                enabled: true,
                 uid: Some(103),
                 chain: RuleChain::Forward,
                 family: AddressFamily::Ipv4,
@@ -271,6 +275,7 @@ mod tests {
             },
             RuleConfig {
                 id: "allow-dmz-hairpin-web".to_owned(),
+                enabled: true,
                 uid: Some(104),
                 chain: RuleChain::Forward,
                 family: AddressFamily::Ipv4,
@@ -609,6 +614,7 @@ mod tests {
         let mut cfg_v6 = base_lab_config();
         cfg_v6.cluster_shared.rules.push(RuleConfig {
             id: "v6-prefix-rule".to_owned(),
+            enabled: true,
             uid: Some(201),
             chain: RuleChain::Forward,
             family: AddressFamily::Ipv6,

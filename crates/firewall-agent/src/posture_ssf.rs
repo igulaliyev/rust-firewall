@@ -144,6 +144,12 @@ impl PostureFeedEngine {
         }
     }
 
+    /// Текущее число активных карантинных CIDR (для `/api/v1/runtime/status`).
+    #[must_use]
+    pub fn quarantine_count(&self) -> usize {
+        self.active_quarantine.len()
+    }
+
     /// Проверяет ОБЕ подписи (`Ed25519 + ML-DSA-65`) над сырыми байтами конверта ДО десериализации JSON,
     /// затем валидирует `monotonic_sequence`, `max_age_sec`, вычитает `never_block_allowlist`
     /// и проверяет `blast_radius_max_quarantine_percent`.
@@ -285,6 +291,12 @@ impl PerNodeSsfTracker {
         self.expected_issuer = expected_issuer;
         self.expected_audience = expected_audience;
         self
+    }
+
+    /// Число обработанных уникальных `jti` в окне анти-replay SSF (для `/api/v1/runtime/status`).
+    #[must_use]
+    pub fn seen_jtis_len(&self) -> usize {
+        self.seen_jtis.len()
     }
 
     /// Разбирает ответ `SSF Poll` (`{"sets": {"<jti>": "<jwt>", ...}}`), строго проверяет подпись JWS

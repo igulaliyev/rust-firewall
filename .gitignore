@@ -21,3 +21,4 @@ mkosi.cache/
 fuzz/artifacts/
 __pycache__/
 *.py[cod]
+.dev-state/

@@ -8,7 +8,10 @@
 use core::fmt;
 
 pub mod bird2;
+pub mod chrony;
+pub mod dhcp_relay;
 pub mod dhcp_snooper;
+pub mod ipv6_ra;
 pub mod kea_ctrl;
 pub mod mstpd;
 pub mod strongswan_vici;
@@ -19,21 +22,31 @@ pub use bird2::{
     Bird2ControlClient, Bird2Reply, filter_flowspec_rx_with_policy_guard,
     filter_rtbh_with_policy_guard, render_bird2_config,
 };
+pub use chrony::render_chrony_nts_config;
+pub use dhcp_relay::{
+    extract_dhcpv4_giaddr, inject_dhcpv4_option82, is_valid_dhcpv4_packet, strip_dhcpv4_option82,
+};
 pub use dhcp_snooper::{
     BindingSource, BindingSyncDiff, BridgeBindingTable, BridgeDaiBinding, MAX_BRIDGE_DAI_BINDINGS,
     parse_dhcpv4_ack_frame, parse_dhcpv6_reply_frame,
 };
+pub use ipv6_ra::{build_icmpv6_ra_packet, render_radvd_config};
 pub use kea_ctrl::{DhcpLeaseRecord, KeaControlClient, build_kea4_hardening_limits};
 pub use mstpd::{MstpdCommand, MstpdControlClient, build_mstpd_commands};
 pub use strongswan_vici::{
-    IpsecXfrmConnSpec, StrongSwanViciClient, ViciSectionItem, build_xfrm_load_conn_items,
-    decode_vici_flat_kv, encode_vici_items,
+    IpsecChildSaRuntimeStatus, IpsecSaRuntimeStatus, IpsecXfrmConnSpec, StrongSwanViciClient,
+    ViciSectionItem, build_xfrm_load_conn_items, decode_vici_flat_kv, decode_vici_tree,
+    encode_vici_items,
 };
 pub use wan_prober::{
     GatewayHealthStatus, MAX_WAN_TIMELINE_BYTES, MultiWanHealthTracker, ProbeSample,
-    WanTransitionAction, open_isolated_wan_probe_socket,
+    WanGatewayRuntimeStatus, WanTransitionAction, open_isolated_wan_probe_socket,
+    probe_wan_icmp_isolated,
 };
-pub use wireguard_rosenpass::{build_wg_netlink_spec, decode_wg_key_b64, read_rosenpass_psk};
+pub use wireguard_rosenpass::{
+    build_wg_netlink_spec, build_wg_psk_rotation_spec, decode_wg_key_b64, read_rosenpass_psk,
+    render_rosenpass_config,
+};
 
 #[derive(Debug)]
 pub enum ServiceError {
@@ -133,6 +146,8 @@ mod tests {
                         seq: 10,
                         permit: true,
                         cidr: net("0.0.0.0/0"),
+                        ge: None,
+                        le: None,
                     }],
                 },
                 PrefixListConfig {
@@ -142,6 +157,8 @@ mod tests {
                         seq: 10,
                         permit: true,
                         cidr: net("198.51.100.0/24"),
+                        ge: None,
+                        le: None,
                     }],
                 },
             ],
@@ -154,6 +171,7 @@ mod tests {
                 ha_standby_mode: BgpHaStandbyMode::DegradedAnnounce,
                 neighbors: vec![BgpNeighborConfig {
                     id: "isp1".to_owned(),
+                    enabled: true,
                     peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
                     remote_as: 64501,
                     interface: "wan0".to_owned(),
@@ -174,6 +192,7 @@ mod tests {
                     rtbh_community: Some("64501:666".to_owned()),
                     flowspec_tx: true,
                     flowspec_rx: true,
+                    description: Some("Кириллический провайдер ISP-1 основной канал связи резервный магистральный".to_owned()),
                 }],
                 rtbh_prefixes: vec![net("192.0.2.77/32")],
             },
@@ -199,6 +218,9 @@ mod tests {
         assert!(active_conf.contains("vrf \"vrf-mgmt\";"));
         assert!(active_conf.contains("roa_check(rpki_roa4"));
         assert!(active_conf.contains("import limit 10000 action restart;"));
+        assert!(active_conf.contains("if net ~ [ 0.0.0.0/0+ ] then return true;"));
+        assert!(active_conf.contains("if net ~ [ 198.51.100.0/24+ ] then return true;"));
+        assert!(active_conf.contains("description \"Кириллический провайдер ISP-1"));
 
         let standby_conf = match render_bird2_config(&ir, true, &secrets) {
             Ok(c) => c,
@@ -551,5 +573,306 @@ mod tests {
         );
         assert_eq!(ok_fs.len(), 1);
         assert_eq!(blk_fs.len(), 2);
+    }
+
+    #[test]
+    fn p1_rosenpass_fail_closed_and_strict_base64_and_bird_utf8_safety() {
+        use firewall_config::{WireguardConfig, WireguardPeerConfig};
+        use zeroize::Zeroizing;
+
+        // 1. Fail-closed: при `rosenpass_enabled = true` отсутствие PSK или нулевой PSK обязаны вернуть ошибку!
+        let valid_pub = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let wg_cfg = WireguardConfig {
+            listen_port: 51820,
+            fwmark: 100,
+            rosenpass_enabled: true,
+            peers: vec![WireguardPeerConfig {
+                public_key_b64: valid_pub.to_owned(),
+                endpoint: Some("198.51.100.2:51820".to_owned()),
+                allowed_ips: vec![net("10.200.0.0/24")],
+                persistent_keepalive_sec: 25,
+                rosenpass_peer_id: Some("peer-pq-1".to_owned()),
+            }],
+            ..Default::default()
+        };
+        assert!(build_wg_netlink_spec("wg0", &wg_cfg, None, &BTreeMap::new()).is_err());
+
+        let mut zero_psks = BTreeMap::new();
+        zero_psks.insert("peer-pq-1".to_owned(), Zeroizing::new([0u8; 32]));
+        assert!(build_wg_netlink_spec("wg0", &wg_cfg, None, &zero_psks).is_err());
+
+        let mut ok_psks = BTreeMap::new();
+        ok_psks.insert("peer-pq-1".to_owned(), Zeroizing::new([0x42u8; 32]));
+        let spec = build_wg_netlink_spec("wg0", &wg_cfg, None, &ok_psks)
+            .unwrap_or_else(|e| panic!("valid rosenpass spec failed: {e}"));
+        assert_eq!(spec.peers[0].preshared_key, Some([0x42u8; 32]));
+
+        // 2. Ранний '=' в base64-ключе и ненулевые биты дополнения обязаны отклоняться!
+        let early_pad = "AAA=AAA=AAA=AAA=AAA=AAA=AAA=AAA=AAA=AAA=AAA=";
+        assert!(decode_wg_key_b64(early_pad).is_err());
+        let non_canonical_pad = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQF=";
+        assert!(decode_wg_key_b64(non_canonical_pad).is_err());
+        assert!(decode_wg_key_b64(valid_pub).is_ok());
+
+        // 3. Кириллический ответ bird.ctl не вызывает UTF-8 panic в read_bird_response
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let sock_path = dir.path().join("bird-utf8.ctl");
+        let listener = UnixListener::bind(&sock_path).unwrap_or_else(|e| panic!("bind: {e}"));
+        let srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all("AТестовая-строка\n0001 BIRD ready\n".as_bytes());
+                let mut r = BufReader::new(s.try_clone().unwrap_or_else(|e| panic!("{e}")));
+                let mut cmd = String::new();
+                let _ = r.read_line(&mut cmd);
+                let _ = s.write_all("0000 ОК\n".as_bytes());
+            }
+        });
+        let reply = Bird2ControlClient::new(&sock_path)
+            .execute_command("show status")
+            .unwrap_or_else(|e| panic!("utf8 bird ctl failed: {e}"));
+        assert_eq!(reply.code, 0);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn p1_p2_chrony_ipv6_ra_dhcp_relay_wg_psk_rotation_and_wan_snapshot() {
+        use firewall_config::{NtpConfig, NtpServerConfig, WireguardConfig, WireguardPeerConfig};
+        use zeroize::Zeroizing;
+
+        // 1. Chrony + NTS config renderer
+        let ntp = NtpConfig {
+            enabled: true,
+            vrf: "vrf-mgmt".to_owned(),
+            servers: vec![NtpServerConfig {
+                address: "time.cloudflare.com".to_owned(),
+                nts: true,
+                iburst: true,
+            }],
+        };
+        let chrony = render_chrony_nts_config(&ntp);
+        assert!(chrony.contains("binddevice vrf-mgmt"));
+        assert!(chrony.contains("server time.cloudflare.com iburst nts"));
+
+        // 2. IPv6 RA packet & radvd config (Active vs Standby lifetime 0)
+        let pfx: ipnet::Ipv6Net = "2001:db8:10::/64".parse().unwrap_or_else(|e| panic!("{e}"));
+        let ra = build_icmpv6_ra_packet(&[pfx], 1500, 1800);
+        assert_eq!(ra[0], 134); // ICMPv6 RA
+        assert_eq!(u16::from_be_bytes([ra[6], ra[7]]), 1800);
+        assert!(ra.len() >= 16 + 8 + 32);
+
+        let mut cfg = empty_test_config("fw-ra-1", "cl-ra");
+        cfg.cluster_shared.zones = vec![ZoneConfig {
+            name: "lan".to_owned(),
+            role: ZoneRole::Internal,
+            default_intra_zone_deny: true,
+            bogons_filter: BogonsFilterMode::default(),
+        }];
+        cfg.node_local.interfaces = vec![InterfaceConfig {
+            name: "lan0".to_owned(),
+            kind: InterfaceKind::Physical,
+            zone: Some("lan".to_owned()),
+            node_addresses: vec![net("2001:db8:10::1/64")],
+            ipv6_ra_server: true,
+            mtu: 1500,
+            ..Default::default()
+        }];
+        let ir = compile_policy(&cfg, &CompileContext::default())
+            .unwrap_or_else(|e| panic!("compile_policy: {e:?}"));
+        let radvd_active = render_radvd_config(&ir.network, false);
+        assert!(radvd_active.contains("AdvDefaultLifetime 1800;"));
+        let radvd_standby = render_radvd_config(&ir.network, true);
+        assert!(radvd_standby.contains("AdvDefaultLifetime 0;"));
+
+        // 3. DHCPv4 Option 82 inject & strip
+        let mut req = vec![0u8; 244];
+        req[0] = 1; // BOOTREQUEST
+        req[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        req[240] = 53;
+        req[241] = 1;
+        req[242] = 1; // DHCPDISCOVER
+        req[243] = 255;
+        let relayed = inject_dhcpv4_option82(&req, Ipv4Addr::new(10, 10, 0, 1), Some(b"fw:lan0"))
+            .unwrap_or_else(|| panic!("inject opt82 failed"));
+        assert_eq!(relayed[3], 1); // hops incremented
+        assert_eq!(
+            extract_dhcpv4_giaddr(&relayed),
+            Some(Ipv4Addr::new(10, 10, 0, 1))
+        );
+        assert!(relayed.windows(7).any(|w| w == b"fw:lan0"));
+
+        let mut reply = relayed;
+        reply[0] = 2; // BOOTREPLY
+        let stripped =
+            strip_dhcpv4_option82(&reply).unwrap_or_else(|| panic!("strip opt82 failed"));
+        assert!(!stripped.windows(7).any(|w| w == b"fw:lan0"));
+
+        // 4. Rosenpass in-place PSK rotation (`replace_peers == false`)
+        let wg_cfg = WireguardConfig {
+            listen_port: 51820,
+            fwmark: 100,
+            rosenpass_enabled: true,
+            peers: vec![WireguardPeerConfig {
+                public_key_b64: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
+                endpoint: Some("198.51.100.2:51820".to_owned()),
+                allowed_ips: vec![net("10.200.0.0/24")],
+                persistent_keepalive_sec: 25,
+                rosenpass_peer_id: Some("peer-pq-1".to_owned()),
+            }],
+            ..Default::default()
+        };
+        let rot = build_wg_psk_rotation_spec(
+            "wg0",
+            &[(
+                wg_cfg.peers[0].public_key_b64.clone(),
+                Zeroizing::new([0x77u8; 32]),
+            )],
+        )
+        .unwrap_or_else(|e| panic!("psk rotation spec: {e}"));
+        assert!(
+            !rot.replace_peers,
+            "PSK rotation must update in-place without replace_peers"
+        );
+        assert_eq!(rot.peers[0].preshared_key, Some([0x77u8; 32]));
+        let rp_toml = render_rosenpass_config("wg0", &wg_cfg);
+        assert!(rp_toml.contains("peer-pq-1.psk"));
+
+        // 5. MultiWanHealthTracker::snapshot
+        let routing = MultiWanRoutingConfig {
+            gateways: vec![WanGatewayConfig {
+                id: "wan1".to_owned(),
+                interface: "wan0".to_owned(),
+                family: AddressFamily::Ipv4,
+                nexthop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+                table_id: 101,
+                mark_id: 1,
+                health_check: GatewayHealthCheckConfig {
+                    targets: vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+                    interval_ms: 1000,
+                    down_threshold: 2,
+                    up_threshold: 1,
+                    flush_states_on_down: FlushStatesMode::Udp,
+                    flush_states_on_recover: FlushStatesMode::Udp,
+                    ..Default::default()
+                },
+            }],
+            gateway_groups: vec![],
+            pbr_rules: vec![],
+        };
+        let mut tracker = MultiWanHealthTracker::new(&routing);
+        let _ = tracker.record_probe("wan1", true, Some(4200), 1_750_000_000);
+        let snap = tracker.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, "wan1");
+        assert_eq!(snap[0].last_rtt_us, Some(4200));
+        assert_eq!(snap[0].status, GatewayHealthStatus::Up);
+    }
+
+    #[test]
+    fn strongswan_vici_list_sas_event_stream_roundtrip_works() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let sock_path = dir.path().join("charon.vici");
+        let listener = UnixListener::bind(&sock_path).unwrap_or_else(|e| panic!("bind: {e}"));
+
+        let srv = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let read_pkt = |s: &mut std::os::unix::net::UnixStream| -> Option<Vec<u8>> {
+                let mut lb = [0u8; 4];
+                s.read_exact(&mut lb).ok()?;
+                let n = usize::try_from(u32::from_be_bytes(lb)).ok()?;
+                let mut buf = vec![0u8; n];
+                s.read_exact(&mut buf).ok()?;
+                Some(buf)
+            };
+            let write_pkt = |s: &mut std::os::unix::net::UnixStream, payload: &[u8]| {
+                let len = u32::try_from(payload.len()).unwrap_or(0);
+                let _ = s.write_all(&len.to_be_bytes());
+                let _ = s.write_all(payload);
+                let _ = s.flush();
+            };
+
+            // 1. EVENT_REGISTER "list-sa" -> EVENT_CONFIRM
+            let reg = read_pkt(&mut stream).unwrap_or_default();
+            assert_eq!(
+                reg.first().copied(),
+                Some(strongswan_vici::VICI_PKT_EVENT_REGISTER)
+            );
+            write_pkt(&mut stream, &[strongswan_vici::VICI_PKT_EVENT_CONFIRM]);
+
+            // 2. CMD_REQUEST "list-sas" -> EVENT "list-sa" + CMD_RESPONSE
+            let cmd = read_pkt(&mut stream).unwrap_or_default();
+            assert_eq!(
+                cmd.first().copied(),
+                Some(strongswan_vici::VICI_PKT_CMD_REQUEST)
+            );
+
+            let sa_tree = vec![ViciSectionItem::Section(
+                "ipsec_hq".to_owned(),
+                vec![
+                    ViciSectionItem::KeyValue("uniqueid".to_owned(), b"1".to_vec()),
+                    ViciSectionItem::KeyValue("state".to_owned(), b"ESTABLISHED".to_vec()),
+                    ViciSectionItem::KeyValue("local-host".to_owned(), b"198.51.100.2".to_vec()),
+                    ViciSectionItem::KeyValue("remote-host".to_owned(), b"203.0.113.50".to_vec()),
+                    ViciSectionItem::KeyValue("initiator-spi".to_owned(), b"aabbccdd".to_vec()),
+                    ViciSectionItem::KeyValue("responder-spi".to_owned(), b"11223344".to_vec()),
+                    ViciSectionItem::KeyValue("established".to_owned(), b"600".to_vec()),
+                    ViciSectionItem::Section(
+                        "child-sas".to_owned(),
+                        vec![ViciSectionItem::Section(
+                            "ipsec_hq-child".to_owned(),
+                            vec![
+                                ViciSectionItem::KeyValue(
+                                    "state".to_owned(),
+                                    b"INSTALLED".to_vec(),
+                                ),
+                                ViciSectionItem::KeyValue("mode".to_owned(), b"TUNNEL".to_vec()),
+                                ViciSectionItem::KeyValue("bytes-in".to_owned(), b"50000".to_vec()),
+                                ViciSectionItem::KeyValue(
+                                    "bytes-out".to_owned(),
+                                    b"75000".to_vec(),
+                                ),
+                                ViciSectionItem::KeyValue("packets-in".to_owned(), b"100".to_vec()),
+                                ViciSectionItem::KeyValue(
+                                    "packets-out".to_owned(),
+                                    b"150".to_vec(),
+                                ),
+                                ViciSectionItem::List(
+                                    "local-ts".to_owned(),
+                                    vec![b"10.0.10.0/24".to_vec()],
+                                ),
+                                ViciSectionItem::List(
+                                    "remote-ts".to_owned(),
+                                    vec![b"10.100.0.0/24".to_vec()],
+                                ),
+                            ],
+                        )],
+                    ),
+                ],
+            )];
+            let mut ev_pkt = vec![strongswan_vici::VICI_PKT_EVENT, 7];
+            ev_pkt.extend_from_slice(b"list-sa");
+            encode_vici_items(&sa_tree, &mut ev_pkt).unwrap_or_else(|e| panic!("{e}"));
+            write_pkt(&mut stream, &ev_pkt);
+            write_pkt(&mut stream, &[strongswan_vici::VICI_PKT_CMD_RESPONSE]);
+            let _ = read_pkt(&mut stream); // EVENT_UNREGISTER
+        });
+
+        let client = StrongSwanViciClient::new(&sock_path);
+        let sas = client
+            .list_sas()
+            .unwrap_or_else(|e| panic!("list_sas: {e}"));
+        let _ = srv.join();
+        assert_eq!(sas.len(), 1);
+        assert_eq!(sas[0].name, "ipsec_hq");
+        assert_eq!(sas[0].state, "ESTABLISHED");
+        assert_eq!(sas[0].established_sec, 600);
+        assert_eq!(sas[0].children.len(), 1);
+        assert_eq!(sas[0].children[0].bytes_in, 50_000);
+        assert_eq!(sas[0].children[0].bytes_out, 75_000);
+        assert_eq!(sas[0].children[0].local_ts, vec!["10.0.10.0/24"]);
     }
 }

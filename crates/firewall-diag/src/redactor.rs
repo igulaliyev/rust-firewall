@@ -26,6 +26,9 @@ const SECRET_KEYS: &[&str] = &[
     "age_key",
     "hmac",
     "x-api-key",
+    "psk",
+    "preshared",
+    "seed",
 ];
 
 const REDACTED: &str = "[REDACTED]";
@@ -37,11 +40,12 @@ pub fn redact_diagnostic_value(val: &Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
+                let clean_key = sanitize_ansi_and_control(k);
+                let lower = clean_key.to_ascii_lowercase();
                 if SECRET_KEYS.iter().any(|sk| lower.contains(sk)) {
-                    out.insert(k.clone(), Value::String(REDACTED.to_owned()));
+                    out.insert(clean_key, Value::String(REDACTED.to_owned()));
                 } else {
-                    out.insert(k.clone(), redact_diagnostic_value(v));
+                    out.insert(clean_key, redact_diagnostic_value(v));
                 }
             }
             Value::Object(out)
@@ -53,13 +57,17 @@ pub fn redact_diagnostic_value(val: &Value) -> Value {
 }
 
 /// Удаляет многострочные PEM-блоки, ключи `age-secret-key-*` (без учёта регистра),
-/// JWT-токены (`eyJ...`), заголовки `Authorization`/`Cookie`/`Set-Cookie` и пары `password=`/`secret=`/`token=`.
+/// JWT-токены (`eyJ...`), заголовки `Authorization`/`Cookie`/`Set-Cookie`, BIRD `password "..."`
+/// и пары `password=`/`secret=`/`token=`/`psk=`/`seed=` (после предварительной очистки ANSI-последовательностей!).
 #[must_use]
 pub fn redact_text_secrets(input: &str) -> String {
+    // Сначала очищаем ANSI/BiDi/управляющие последовательности, чтобы `password\x1b[0m=secret`
+    // не обходил сопоставление ключей секретов!
+    let normalized = sanitize_ansi_and_control(input);
     let mut out = Vec::new();
     let mut in_pem_secret = false;
 
-    for line in input.lines() {
+    for line in normalized.lines() {
         let trimmed = line.trim();
         let upper = trimmed.to_ascii_uppercase();
 
@@ -89,6 +97,11 @@ pub fn redact_text_secrets(input: &str) -> String {
             || lower.contains("token=")
             || lower.contains("api_key=")
             || lower.contains("apikey=")
+            || lower.contains("psk=")
+            || lower.contains("seed=")
+            || lower.contains("passphrase=")
+            || lower.contains("private_key=")
+            || contains_bird_or_quoted_secret(&lower)
             || contains_colon_secret_kv(&lower)
             || starts_with_sensitive_header(&lower)
             || contains_jwt_like_token(line)
@@ -99,7 +112,7 @@ pub fn redact_text_secrets(input: &str) -> String {
         }
     }
 
-    if input.ends_with('\n') {
+    if normalized.ends_with('\n') {
         let mut s = out.join("\n");
         s.push('\n');
         s
@@ -156,10 +169,10 @@ pub fn sanitize_ansi_and_control(input: &str) -> String {
     out
 }
 
-/// Очищает текст для безопасного включения в отчёты (секреты + ANSI/control + экранирование HTML/XSS).
+/// Очищает текст для безопасного включения в отчёты (ANSI/control ДО редактирования секретов + экранирование HTML/XSS).
 #[must_use]
 pub fn sanitize_report_text(input: &str) -> String {
-    let clean = sanitize_ansi_and_control(&redact_text_secrets(input));
+    let clean = redact_text_secrets(&sanitize_ansi_and_control(input));
     let mut escaped = String::with_capacity(clean.len());
     for ch in clean.chars() {
         match ch {
@@ -169,6 +182,24 @@ pub fn sanitize_report_text(input: &str) -> String {
         }
     }
     escaped
+}
+
+fn contains_bird_or_quoted_secret(lower_line: &str) -> bool {
+    const QUOTED_KEYS: &[&str] = &["password", "passwd", "secret", "psk", "seed", "passphrase"];
+    let mut parts = lower_line.split_whitespace();
+    while let Some(tok) = parts.next() {
+        let clean_tok = tok.trim_matches(|c: char| matches!(c, '{' | '}' | '(' | ')' | ';'));
+        if QUOTED_KEYS.contains(&clean_tok)
+            && let Some(next_tok) = parts.next()
+            && (next_tok.starts_with('"') || next_tok.starts_with('\''))
+            && next_tok != "\"\""
+            && next_tok != "''"
+            && !next_tok.starts_with("\"[redacted]")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_pem_begin_marker(upper_line: &str) -> bool {
@@ -193,6 +224,7 @@ fn contains_colon_secret_kv(lower_line: &str) -> bool {
         "private_key",
         "passphrase",
         "psk",
+        "seed",
     ];
     for key in COLON_KEYS {
         let yaml_pat = format!("{key}:");

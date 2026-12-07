@@ -222,7 +222,7 @@ pub const NFT_PAYLOAD_LL_HEADER: u32 = 0;
 pub const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
 pub const NFT_PAYLOAD_TRANSPORT_HEADER: u32 = 2;
 
-// exthdr (tcpopt)
+// exthdr (ipv6 & tcpopt)
 pub const NFTA_EXTHDR_DREG: u16 = 1;
 pub const NFTA_EXTHDR_TYPE: u16 = 2;
 pub const NFTA_EXTHDR_OFFSET: u16 = 3;
@@ -230,6 +230,8 @@ pub const NFTA_EXTHDR_LEN: u16 = 4;
 pub const NFTA_EXTHDR_FLAGS: u16 = 5;
 pub const NFTA_EXTHDR_OP: u16 = 6;
 pub const NFTA_EXTHDR_SREG: u16 = 7;
+pub const NFT_EXTHDR_F_PRESENT: u32 = 1 << 0;
+pub const NFT_EXTHDR_OP_IPV6: u32 = 0;
 pub const NFT_EXTHDR_OP_TCPOPT: u32 = 1;
 pub const TCPOPT_MAXSEG: u8 = 2;
 
@@ -351,8 +353,11 @@ pub const NFULNL_MSG_CONFIG: u8 = 1;
 pub const NFULA_CFG_CMD: u16 = 1;
 pub const NFULA_CFG_MODE: u16 = 2;
 pub const NFULA_PACKET_HDR: u16 = 1;
+pub const NFULA_IFINDEX_INDEV: u16 = 4;
+pub const NFULA_IFINDEX_PHYSINDEV: u16 = 6;
 pub const NFULA_PAYLOAD: u16 = 9;
 pub const NFULA_PREFIX: u16 = 10;
+pub const NFULA_HWHEADER: u16 = 16;
 pub const NFULNL_COPY_PACKET: u8 = 0x02;
 
 pub const NFTA_TRACE_TABLE: u16 = 1;
@@ -381,6 +386,7 @@ pub const RTM_GETROUTE: u16 = 26;
 
 pub const IFF_UP: u32 = 0x1;
 
+pub const IFLA_ADDRESS: u16 = 1;
 pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MTU: u16 = 4;
 pub const IFLA_LINK: u16 = 5;
@@ -496,6 +502,9 @@ pub const CTA_TUPLE_REPLY: u16 = 2;
 pub const CTA_PROTOINFO: u16 = 4;
 pub const CTA_COUNTERS_ORIG: u16 = 9;
 pub const CTA_COUNTERS_REPLY: u16 = 10;
+pub const CTA_COUNTERS_PACKETS: u16 = 1;
+pub const CTA_COUNTERS_BYTES: u16 = 2;
+pub const NFNLGRP_NFTRACE: u32 = 9;
 pub const CTA_PROTOINFO_TCP: u16 = 1;
 pub const CTA_PROTOINFO_TCP_STATE: u16 = 1;
 pub const CTA_PROTOINFO_TCP_FLAGS_ORIGINAL: u16 = 4;
@@ -565,6 +574,21 @@ pub const TCA_CTINFO_ACT: u16 = 3;
 pub const TCA_CTINFO_ZONE: u16 = 4;
 pub const TCA_CTINFO_PARMS_CPMARK_MASK: u16 = 7;
 
+// ---- TC cls_flower / act_police / act_gact (L2 Storm Control & RSPAN/ERSPAN loop-skip) ----
+pub const TC_ACT_OK: i32 = 0;
+pub const TC_ACT_SHOT: i32 = 2;
+pub const TC_ACT_PIPE: i32 = 3;
+pub const TCA_FLOWER_ACT: u16 = 3;
+pub const TCA_FLOWER_KEY_ETH_DST: u16 = 4;
+pub const TCA_FLOWER_KEY_ETH_DST_MASK: u16 = 5;
+pub const TCA_FLOWER_KEY_ETH_TYPE: u16 = 8;
+pub const TCA_FLOWER_KEY_IP_PROTO: u16 = 9;
+pub const TCA_FLOWER_KEY_VLAN_ID: u16 = 22;
+pub const TCA_POLICE_TBF: u16 = 1;
+pub const TCA_POLICE_RESULT: u16 = 5;
+pub const TCA_POLICE_PKTRATE64: u16 = 11;
+pub const TCA_POLICE_PKTBURST64: u16 = 12;
+
 // ---- Generic Netlink (`WireGuard` & `ETHTOOL_GENL`) + `NETLINK_XFRM` ----
 pub const GENL_ID_CTRL: u16 = 0x10;
 pub const CTRL_CMD_GETFAMILY: u8 = 3;
@@ -575,8 +599,10 @@ pub const WG_GENL_NAME: &str = "wireguard";
 pub const WG_GENL_VERSION: u8 = 1;
 pub const WG_CMD_GET_DEVICE: u8 = 0;
 pub const WG_CMD_SET_DEVICE: u8 = 1;
+pub const WGDEVICE_A_IFINDEX: u16 = 1;
 pub const WGDEVICE_A_IFNAME: u16 = 2;
 pub const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
+pub const WGDEVICE_A_PUBLIC_KEY: u16 = 4;
 pub const WGDEVICE_A_FLAGS: u16 = 5;
 pub const WGDEVICE_F_REPLACE_PEERS: u32 = 1 << 0;
 pub const WGDEVICE_A_LISTEN_PORT: u16 = 6;
@@ -586,6 +612,9 @@ pub const WGPEER_A_PUBLIC_KEY: u16 = 1;
 pub const WGPEER_A_PRESHARED_KEY: u16 = 2;
 pub const WGPEER_A_ENDPOINT: u16 = 4;
 pub const WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL: u16 = 5;
+pub const WGPEER_A_LAST_HANDSHAKE_TIME: u16 = 6;
+pub const WGPEER_A_RX_BYTES: u16 = 7;
+pub const WGPEER_A_TX_BYTES: u16 = 8;
 pub const WGPEER_A_ALLOWEDIPS: u16 = 9;
 pub const WGALLOWEDIP_A_FAMILY: u16 = 1;
 pub const WGALLOWEDIP_A_IPADDR: u16 = 2;
@@ -663,6 +692,18 @@ pub const IFLA_BRPORT_ISOLATED: u16 = 33;
 pub const IFLA_BRPORT_LOCKED: u16 = 39;
 pub const IFLA_BRPORT_MAB: u16 = 40;
 pub const IFLA_BRPORT_MCAST_MAX_GROUPS: u16 = 42;
+
+// Bridge AF_BRIDGE VLAN filtering (`<linux/if_bridge.h>`)
+pub const AF_BRIDGE: u8 = 7;
+pub const IFLA_BRIDGE_FLAGS: u16 = 0;
+pub const IFLA_BRIDGE_VLAN_INFO: u16 = 2;
+pub const BRIDGE_FLAGS_MASTER: u16 = 1;
+pub const BRIDGE_FLAGS_SELF: u16 = 2;
+pub const BRIDGE_VLAN_INFO_MASTER: u16 = 1 << 0;
+pub const BRIDGE_VLAN_INFO_PVID: u16 = 1 << 1;
+pub const BRIDGE_VLAN_INFO_UNTAGGED: u16 = 1 << 2;
+pub const BRIDGE_VLAN_INFO_RANGE_BEGIN: u16 = 1 << 3;
+pub const BRIDGE_VLAN_INFO_RANGE_END: u16 = 1 << 4;
 
 // TC cls_bpf (`TCA_KIND = "bpf"`)
 pub const TCA_BPF_FD: u16 = 6;

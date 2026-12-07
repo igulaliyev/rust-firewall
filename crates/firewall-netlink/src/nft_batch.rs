@@ -6,7 +6,8 @@ use crate::error::NetlinkError;
 use crate::nft_compiler::CompiledNftTable;
 use crate::nft_expr::serialize_expressions;
 use crate::nl_wire::{
-    NetlinkProto, NetlinkSocket, NlBuf, ack_flags, push_batch_begin, push_batch_end,
+    NetlinkProto, NetlinkSocket, NlBuf, ack_flags, batch_req_flags, push_batch_begin,
+    push_batch_end, push_batch_end_ack,
 };
 use crate::uapi::{
     NFNETLINK_V0, NFNL_SUBSYS_NFTABLES, NFPROTO_BRIDGE, NFPROTO_INET, NFT_FLOWTABLE_HW_OFFLOAD,
@@ -157,43 +158,45 @@ impl NftNetlinkClient {
         if keys.is_empty() {
             return Ok(());
         }
-        let mut buf = NlBuf::new();
-        let mut seqs = Vec::new();
-        let s_begin = self.sock.next_seq();
-        push_batch_begin(&mut buf, s_begin);
-
         let msg_type = if delete {
             crate::uapi::NFT_MSG_DELSETELEM
         } else {
             NFT_MSG_NEWSETELEM
         };
         let extra_flags = if delete { 0 } else { NLM_F_CREATE };
-        for chunk in keys.chunks(128) {
-            let se = self.sock.next_seq();
-            seqs.push(se);
-            let me = buf.begin_nlmsg(
-                nfnl_msg_type(NFNL_SUBSYS_NFTABLES, msg_type),
-                ack_flags(extra_flags),
-                se,
-            );
-            buf.push_nfgenmsg(NFPROTO_BRIDGE, NFNETLINK_V0, 0);
-            buf.attr_str(NFTA_SET_ELEM_LIST_TABLE, table_name);
-            buf.attr_str(NFTA_SET_ELEM_LIST_SET, set_name);
-            buf.nested(NFTA_SET_ELEM_LIST_ELEMENTS, |el| {
-                for key in chunk {
-                    el.nested(NFTA_LIST_ELEM, |e| {
-                        e.nested(NFTA_SET_ELEM_KEY, |k| {
-                            k.attr(NFTA_DATA_VALUE, key);
-                        });
-                    });
-                }
-            });
-            buf.end_nlmsg(me);
-        }
+        // Разбиваем крупные обновления на внешние транзакции <= 4096 ключей (исключает EMSGSIZE > 16 МиБ).
+        for outer_chunk in keys.chunks(4096) {
+            let mut buf = NlBuf::new();
+            let s_begin = self.sock.next_seq();
+            push_batch_begin(&mut buf, s_begin);
 
-        let s_end = self.sock.next_seq();
-        push_batch_end(&mut buf, s_end);
-        self.sock.transact_ack(buf.as_slice(), &seqs)
+            for chunk in outer_chunk.chunks(128) {
+                let se = self.sock.next_seq();
+                let me = buf.begin_nlmsg(
+                    nfnl_msg_type(NFNL_SUBSYS_NFTABLES, msg_type),
+                    batch_req_flags(extra_flags),
+                    se,
+                );
+                buf.push_nfgenmsg(NFPROTO_BRIDGE, NFNETLINK_V0, 0);
+                buf.attr_str(NFTA_SET_ELEM_LIST_TABLE, table_name);
+                buf.attr_str(NFTA_SET_ELEM_LIST_SET, set_name);
+                buf.nested(NFTA_SET_ELEM_LIST_ELEMENTS, |el| {
+                    for key in chunk {
+                        el.nested(NFTA_LIST_ELEM, |e| {
+                            e.nested(NFTA_SET_ELEM_KEY, |k| {
+                                k.attr(NFTA_DATA_VALUE, key);
+                            });
+                        });
+                    }
+                });
+                buf.end_nlmsg(me);
+            }
+
+            let s_end = self.sock.next_seq();
+            push_batch_end_ack(&mut buf, s_end);
+            self.sock.transact_ack(buf.as_slice(), &[s_end])?;
+        }
+        Ok(())
     }
 
     /// Инкрементально добавляет (`delete = false`) или удаляет (`delete = true`) интервальные элементы
@@ -208,49 +211,52 @@ impl NftNetlinkClient {
         if elems.is_empty() {
             return Ok(());
         }
-        let mut buf = NlBuf::new();
-        let mut seqs = Vec::new();
-        let s_begin = self.sock.next_seq();
-        push_batch_begin(&mut buf, s_begin);
-
         let msg_type = if delete {
             crate::uapi::NFT_MSG_DELSETELEM
         } else {
             NFT_MSG_NEWSETELEM
         };
         let extra_flags = if delete { 0 } else { NLM_F_CREATE };
-        for chunk in split_set_elem_chunks(elems, 128) {
-            let se = self.sock.next_seq();
-            seqs.push(se);
-            let me = buf.begin_nlmsg(
-                nfnl_msg_type(NFNL_SUBSYS_NFTABLES, msg_type),
-                ack_flags(extra_flags),
-                se,
-            );
-            buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
-            buf.attr_str(NFTA_SET_ELEM_LIST_TABLE, table_name);
-            buf.attr_str(NFTA_SET_ELEM_LIST_SET, set_name);
-            buf.nested(NFTA_SET_ELEM_LIST_ELEMENTS, |el| {
-                for elem in chunk {
-                    el.nested(NFTA_LIST_ELEM, |e| {
-                        e.nested(NFTA_SET_ELEM_KEY, |k| {
-                            k.attr(NFTA_DATA_VALUE, &elem.key);
-                        });
-                        if elem.is_interval_end {
-                            e.attr_be32(
-                                NFTA_SET_ELEM_FLAGS,
-                                crate::uapi::NFTA_SET_ELEM_F_INTERVAL_END,
-                            );
-                        }
-                    });
-                }
-            });
-            buf.end_nlmsg(me);
-        }
+        // Разбиваем крупные интервальные обновления (до 500 000 элементов IPv6 TI) на транзакции <= 4096 элементов
+        // с сохранением границ интервальных пар [start, end), чтобы один send() никогда не превышал 16 МиБ (EMSGSIZE).
+        for outer_chunk in split_set_elem_chunks(elems, 4096) {
+            let mut buf = NlBuf::new();
+            let s_begin = self.sock.next_seq();
+            push_batch_begin(&mut buf, s_begin);
 
-        let s_end = self.sock.next_seq();
-        push_batch_end(&mut buf, s_end);
-        self.sock.transact_ack(buf.as_slice(), &seqs)
+            for chunk in split_set_elem_chunks(outer_chunk, 128) {
+                let se = self.sock.next_seq();
+                let me = buf.begin_nlmsg(
+                    nfnl_msg_type(NFNL_SUBSYS_NFTABLES, msg_type),
+                    batch_req_flags(extra_flags),
+                    se,
+                );
+                buf.push_nfgenmsg(NFPROTO_INET, NFNETLINK_V0, 0);
+                buf.attr_str(NFTA_SET_ELEM_LIST_TABLE, table_name);
+                buf.attr_str(NFTA_SET_ELEM_LIST_SET, set_name);
+                buf.nested(NFTA_SET_ELEM_LIST_ELEMENTS, |el| {
+                    for elem in chunk {
+                        el.nested(NFTA_LIST_ELEM, |e| {
+                            e.nested(NFTA_SET_ELEM_KEY, |k| {
+                                k.attr(NFTA_DATA_VALUE, &elem.key);
+                            });
+                            if elem.is_interval_end {
+                                e.attr_be32(
+                                    NFTA_SET_ELEM_FLAGS,
+                                    crate::uapi::NFTA_SET_ELEM_F_INTERVAL_END,
+                                );
+                            }
+                        });
+                    }
+                });
+                buf.end_nlmsg(me);
+            }
+
+            let s_end = self.sock.next_seq();
+            push_batch_end_ack(&mut buf, s_end);
+            self.sock.transact_ack(buf.as_slice(), &[s_end])?;
+        }
+        Ok(())
     }
 
     /// Собирает транзакционный батч без отправки (удобно для детерминированных unit-тестов и отладки).
@@ -282,11 +288,10 @@ impl NftNetlinkClient {
 
         if destroy_existing {
             let s = self.sock.next_seq();
-            ack_seqs.push(s);
             labels.push((s, format!("DESTROYTABLE {}", plan.table_name)));
             let m = buf.begin_nlmsg(
                 nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_DESTROYTABLE),
-                ack_flags(0),
+                batch_req_flags(0),
                 s,
             );
             buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -297,11 +302,10 @@ impl NftNetlinkClient {
         // 1. NEWTABLE
         {
             let s = self.sock.next_seq();
-            ack_seqs.push(s);
             labels.push((s, format!("NEWTABLE {}", plan.table_name)));
             let m = buf.begin_nlmsg(
                 nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWTABLE),
-                ack_flags(NLM_F_CREATE | NLM_F_EXCL),
+                batch_req_flags(NLM_F_CREATE | NLM_F_EXCL),
                 s,
             );
             buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -316,11 +320,10 @@ impl NftNetlinkClient {
         for (idx, set) in plan.sets.iter().enumerate() {
             let set_id = u32::try_from(idx + 1).unwrap_or(1);
             let s = self.sock.next_seq();
-            ack_seqs.push(s);
             labels.push((s, format!("NEWSET {}", set.name)));
             let m = buf.begin_nlmsg(
                 nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWSET),
-                ack_flags(NLM_F_CREATE | NLM_F_EXCL),
+                batch_req_flags(NLM_F_CREATE | NLM_F_EXCL),
                 s,
             );
             buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -335,11 +338,10 @@ impl NftNetlinkClient {
             if !set.elements.is_empty() {
                 for chunk in split_set_elem_chunks(&set.elements, 128) {
                     let se = self.sock.next_seq();
-                    ack_seqs.push(se);
                     labels.push((se, format!("NEWSETELEM {}", set.name)));
                     let me = buf.begin_nlmsg(
                         nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWSETELEM),
-                        ack_flags(NLM_F_CREATE),
+                        batch_req_flags(NLM_F_CREATE),
                         se,
                     );
                     buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -369,11 +371,10 @@ impl NftNetlinkClient {
         for (midx, map) in plan.maps.iter().enumerate() {
             let set_id = u32::try_from(plan.sets.len() + midx + 1).unwrap_or(1);
             let s = self.sock.next_seq();
-            ack_seqs.push(s);
             labels.push((s, format!("NEWMAP {}", map.name)));
             let m = buf.begin_nlmsg(
                 nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWSET),
-                ack_flags(NLM_F_CREATE | NLM_F_EXCL),
+                batch_req_flags(NLM_F_CREATE | NLM_F_EXCL),
                 s,
             );
             buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -390,11 +391,10 @@ impl NftNetlinkClient {
             if !map.elements.is_empty() {
                 for chunk in map.elements.chunks(128) {
                     let se = self.sock.next_seq();
-                    ack_seqs.push(se);
                     labels.push((se, format!("NEWMAPELEM {}", map.name)));
                     let me = buf.begin_nlmsg(
                         nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWSETELEM),
-                        ack_flags(NLM_F_CREATE),
+                        batch_req_flags(NLM_F_CREATE),
                         se,
                     );
                     buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -420,11 +420,10 @@ impl NftNetlinkClient {
         // 2б. NEWFLOWTABLE (`nf_flowtable @fastpath` для P1)
         for ft in &plan.flowtables {
             let s = self.sock.next_seq();
-            ack_seqs.push(s);
             labels.push((s, format!("NEWFLOWTABLE {}", ft.name)));
             let m = buf.begin_nlmsg(
                 nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWFLOWTABLE),
-                ack_flags(NLM_F_CREATE | NLM_F_EXCL),
+                batch_req_flags(NLM_F_CREATE | NLM_F_EXCL),
                 s,
             );
             buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -448,11 +447,10 @@ impl NftNetlinkClient {
         // 3. NEWCHAIN (поддерживает базовые hook-цепочки и обычные подцепочки, например `check_wan_bogons`)
         for ch in &plan.chains {
             let s = self.sock.next_seq();
-            ack_seqs.push(s);
             labels.push((s, format!("NEWCHAIN {}", ch.name)));
             let m = buf.begin_nlmsg(
                 nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWCHAIN),
-                ack_flags(NLM_F_CREATE | NLM_F_EXCL),
+                batch_req_flags(NLM_F_CREATE | NLM_F_EXCL),
                 s,
             );
             buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -472,11 +470,10 @@ impl NftNetlinkClient {
         // 4. NEWRULE
         for rule in &plan.rules {
             let s = self.sock.next_seq();
-            ack_seqs.push(s);
             labels.push((s, format!("NEWRULE {}::{}", rule.chain, rule.comment)));
             let m = buf.begin_nlmsg(
                 nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWRULE),
-                ack_flags(NLM_F_CREATE | NLM_F_APPEND),
+                batch_req_flags(NLM_F_CREATE | NLM_F_APPEND),
                 s,
             );
             buf.push_nfgenmsg(family, NFNETLINK_V0, 0);
@@ -498,8 +495,14 @@ impl NftNetlinkClient {
             buf.end_nlmsg(m);
         }
 
+        // Ставим единственный `NLM_F_ACK` на `NFNL_MSG_BATCH_END` (после фазы `nf_tables_commit`):
+        // - ошибки фазы 1 возвращаются как `NLMSG_ERROR(errno < 0, seq=k)`;
+        // - ошибки коммита (`ss->commit()`: перекрытие интервалов, `-ELOOP`, `-ENOMEM`) возвращаются как `NLMSG_ERROR(errno < 0, seq=seq_end)`;
+        // - успешный коммит подтверждается ровно одним `NLMSG_ERROR(0, seq=seq_end)` вместо тысяч ACK (`ENOBUFS`).
         let seq_end = self.sock.next_seq();
-        push_batch_end(&mut buf, seq_end);
+        labels.push((seq_end, format!("COMMIT {}", plan.table_name)));
+        ack_seqs.push(seq_end);
+        push_batch_end_ack(&mut buf, seq_end);
 
         (buf.into_vec(), ack_seqs, labels)
     }

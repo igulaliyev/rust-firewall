@@ -7,17 +7,19 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use crate::ct_client::{ConntrackEntrySummary, parse_conntrack_entry};
+use crate::ct_client::{ConntrackEntrySummary, parse_nfq_ct_summary};
 use crate::error::NetlinkError;
-use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas, iter_nlmsgs};
+use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas_lazy, iter_nlmsgs_lazy};
 use crate::uapi::{
     AF_UNSPEC, META_IPS_VERDICT_PENDING, NF_ACCEPT, NF_DROP, NFNETLINK_V0, NFNL_SUBSYS_QUEUE,
     NFQA_CFG_CMD, NFQA_CFG_F_CONNTRACK, NFQA_CFG_F_GSO, NFQA_CFG_FLAGS, NFQA_CFG_MASK,
-    NFQA_CFG_PARAMS, NFQA_CFG_QUEUE_MAXLEN, NFQA_CT, NFQA_IFINDEX_INDEV, NFQA_IFINDEX_OUTDEV,
-    NFQA_MARK, NFQA_PACKET_HDR, NFQA_PAYLOAD, NFQA_VERDICT_HDR, NFQNL_CFG_CMD_BIND,
-    NFQNL_COPY_PACKET, NFQNL_MSG_CONFIG, NFQNL_MSG_PACKET, NFQNL_MSG_VERDICT, NLM_F_ACK,
-    NLM_F_REQUEST, nfnl_msg_type,
+    NFQA_CFG_PARAMS, NFQA_CFG_QUEUE_MAXLEN, NFQA_CT, NFQA_CT_INFO, NFQA_IFINDEX_INDEV,
+    NFQA_IFINDEX_OUTDEV, NFQA_MARK, NFQA_PACKET_HDR, NFQA_PAYLOAD, NFQA_VERDICT_HDR,
+    NFQNL_CFG_CMD_BIND, NFQNL_CFG_CMD_UNBIND, NFQNL_COPY_PACKET, NFQNL_MSG_CONFIG,
+    NFQNL_MSG_PACKET, NFQNL_MSG_VERDICT, NLM_F_ACK, NLM_F_REQUEST, nfnl_msg_type,
 };
 
 /// Linux `NF_REPEAT` (повторный проход цепочки).
@@ -55,6 +57,8 @@ pub struct NfqPacket {
     pub indev: u32,
     pub outdev: u32,
     pub ct: Option<ConntrackEntrySummary>,
+    /// Значение `NFQA_CT_INFO` (`enum ip_conntrack_info`: `>= 3` означает `IP_CT_IS_REPLY`).
+    pub ct_info: Option<u32>,
     pub payload: Vec<u8>,
 }
 
@@ -66,6 +70,7 @@ pub struct NfqSocket {
     queue_id: u16,
     recv_buf: Vec<u8>,
     pending_packets: VecDeque<NfqPacket>,
+    enobufs_count: u64,
 }
 
 impl NfqSocket {
@@ -111,19 +116,22 @@ impl NfqSocket {
             queue_id,
             recv_buf: vec![0u8; 65_536],
             pending_packets: VecDeque::with_capacity(32),
+            enobufs_count: 0,
         })
     }
 
     /// Оборачивает `OwnedFd`, полученный непривилегированным процессом по `SCM_RIGHTS`.
+    /// Выставляет `SO_RCVTIMEO = 200ms`, чтобы воркер мог штатно завершаться и освобождать очередь при сужении диапазона IPS.
     #[must_use]
     pub fn from_owned_fd(fd: OwnedFd, queue_id: u16) -> Self {
         let sock = NetlinkSocket::from_owned_fd(fd);
-        let _ = sock.set_recv_timeout(None);
+        let _ = sock.set_recv_timeout(Some(Duration::from_millis(200)));
         Self {
             sock,
             queue_id,
             recv_buf: vec![0u8; 65_536],
             pending_packets: VecDeque::with_capacity(32),
+            enobufs_count: 0,
         }
     }
 
@@ -138,8 +146,14 @@ impl NfqSocket {
         self.queue_id
     }
 
+    /// Число пережитых событий переполнения приёмного буфера Netlink (`ENOBUFS`) на этом сокете.
+    #[must_use]
+    pub const fn enobufs_count(&self) -> u64 {
+        self.enobufs_count
+    }
+
     /// Читает очередной пакет из `NFQUEUE`, сохраняя ВСЕ сообщения многосообщенческой Netlink-датаграммы
-    /// (исключает утечку `packet_id` без вердикта и падение на `EAGAIN`/`EINTR`).
+    /// и переживая всплески `ENOBUFS`/`EAGAIN`/`EINTR` без обрыва очереди и blackhole трафика.
     pub fn recv_packet(&mut self) -> Result<NfqPacket, NetlinkError> {
         if let Some(pkt) = self.pending_packets.pop_front() {
             return Ok(pkt);
@@ -147,6 +161,14 @@ impl NfqSocket {
         loop {
             let n = match self.sock.recv_raw(&mut self.recv_buf) {
                 Ok(n) => n,
+                Err(NetlinkError::Io(ref e))
+                    if rustix::io::Errno::from_io_error(e) == Some(rustix::io::Errno::NOBUFS) =>
+                {
+                    // В Linux `af_netlink` ошибка `-ENOBUFS` сбрасывает флаг перегрузки сокета
+                    // и оставляет очередь полностью рабочей — увеличиваем счётчик и продолжаем чтение!
+                    self.enobufs_count = self.enobufs_count.saturating_add(1);
+                    continue;
+                }
                 Err(NetlinkError::Io(ref e))
                     if matches!(
                         e.kind(),
@@ -160,7 +182,10 @@ impl NfqSocket {
             if n == 0 {
                 return Err(NetlinkError::InvalidWire("пустой ответ от NFQUEUE сокета"));
             }
-            for msg in iter_nlmsgs(&self.recv_buf[..n])? {
+            let Ok(msgs) = iter_nlmsgs_lazy(&self.recv_buf[..n]) else {
+                continue;
+            };
+            for msg in msgs {
                 if msg.nlmsg_type == nfnl_msg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_PACKET)
                     && let Some(pkt) = decode_nfq_packet_msg(msg.payload)
                 {
@@ -173,6 +198,66 @@ impl NfqSocket {
         }
     }
 
+    /// Читает очередной пакет из `NFQUEUE`, позволяя прервать ожидание по флагу `stop`
+    /// (для штатного освобождения FD при сужении `l7_guard_nfq_range` или отключении IPS).
+    pub fn recv_packet_interruptible(
+        &mut self,
+        stop: &AtomicBool,
+    ) -> Result<Option<NfqPacket>, NetlinkError> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if let Some(pkt) = self.pending_packets.pop_front() {
+            return Ok(Some(pkt));
+        }
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let n = match self.sock.recv_raw(&mut self.recv_buf) {
+                Ok(n) => n,
+                Err(NetlinkError::Io(ref e))
+                    if rustix::io::Errno::from_io_error(e) == Some(rustix::io::Errno::NOBUFS) =>
+                {
+                    self.enobufs_count = self.enobufs_count.saturating_add(1);
+                    continue;
+                }
+                Err(NetlinkError::Io(ref e))
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if n == 0 {
+                return Err(NetlinkError::InvalidWire("пустой ответ от NFQUEUE сокета"));
+            }
+            let Ok(msgs) = iter_nlmsgs_lazy(&self.recv_buf[..n]) else {
+                continue;
+            };
+            for msg in msgs {
+                if msg.nlmsg_type == nfnl_msg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_PACKET)
+                    && let Some(pkt) = decode_nfq_packet_msg(msg.payload)
+                {
+                    self.pending_packets.push_back(pkt);
+                }
+            }
+            if let Some(pkt) = self.pending_packets.pop_front() {
+                return Ok(Some(pkt));
+            }
+        }
+    }
+
+    /// Отвязывает очередь (`NFQNL_CFG_CMD_UNBIND`) перед закрытием сокета (best-effort, без ожидания ACK).
+    pub fn unbind_queue(&mut self) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_nfq_config_unbind_msg(self.queue_id, seq);
+        self.sock.send_bytes(&msg)
+    }
+
     /// Отправляет вердикт по `packet_id`. Если задан `new_mark`, автоматически выставляет
     /// сентинел-бит `META_IPS_VERDICT_PENDING (0x80000000)` для синхронизации `ips_mark_commit`.
     pub fn send_verdict_with_mark(
@@ -183,9 +268,9 @@ impl NfqSocket {
     ) -> Result<(), NetlinkError> {
         let seq = self.sock.next_seq();
         let mark_with_sentinel = new_mark.map(|m| m | META_IPS_VERDICT_PENDING);
-        let msg =
-            encode_nfq_verdict_msg(self.queue_id, packet_id, verdict, mark_with_sentinel, seq);
-        self.sock.send_bytes(&msg)
+        let (buf, len) =
+            encode_nfq_verdict_stack(self.queue_id, packet_id, verdict, mark_with_sentinel, seq);
+        self.sock.send_bytes(&buf[..len])
     }
 }
 
@@ -201,6 +286,22 @@ pub fn encode_nfq_config_bind_msg(queue_id: u16, seq: u32) -> Vec<u8> {
     buf.push_nfgenmsg(AF_UNSPEC, NFNETLINK_V0, queue_id);
     // struct nfqnl_msg_config_cmd { u8 command; u8 _pad; __be16 pf; }
     let cmd = [NFQNL_CFG_CMD_BIND, 0, 0, 0];
+    buf.attr(NFQA_CFG_CMD, &cmd);
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+/// Кодирует Netlink-сообщение `NFQNL_MSG_CONFIG` с командой `NFQNL_CFG_CMD_UNBIND`.
+#[must_use]
+pub fn encode_nfq_config_unbind_msg(queue_id: u16, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        nfnl_msg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_CONFIG),
+        NLM_F_REQUEST,
+        seq,
+    );
+    buf.push_nfgenmsg(AF_UNSPEC, NFNETLINK_V0, queue_id);
+    let cmd = [NFQNL_CFG_CMD_UNBIND, 0, 0, 0];
     buf.attr(NFQA_CFG_CMD, &cmd);
     buf.end_nlmsg(m);
     buf.into_vec()
@@ -237,6 +338,46 @@ pub fn encode_nfq_config_params_msg(
     buf.into_vec()
 }
 
+/// Кодирует Netlink-сообщение `NFQNL_MSG_VERDICT` прямо в стековый массив `[u8; 40]` (0 аллокаций в куче).
+#[must_use]
+pub fn encode_nfq_verdict_stack(
+    queue_id: u16,
+    packet_id: u32,
+    verdict: NfqVerdict,
+    mark: Option<u32>,
+    seq: u32,
+) -> ([u8; 40], usize) {
+    let mut out = [0u8; 40];
+    let total_len: usize = if mark.is_some() { 40 } else { 32 };
+    let msg_type = nfnl_msg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_VERDICT);
+
+    // nlmsghdr (16 B)
+    out[0..4].copy_from_slice(&(total_len as u32).to_ne_bytes());
+    out[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+    out[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    out[8..12].copy_from_slice(&seq.to_ne_bytes());
+    // nlmsg_pid = 0 (bytes 12..16 already 0)
+
+    // nfgenmsg (4 B)
+    out[16] = AF_UNSPEC;
+    out[17] = NFNETLINK_V0;
+    out[18..20].copy_from_slice(&queue_id.to_be_bytes());
+
+    // NFQA_VERDICT_HDR (4 B hdr + 8 B payload = 12 B)
+    out[20..22].copy_from_slice(&12u16.to_ne_bytes());
+    out[22..24].copy_from_slice(&NFQA_VERDICT_HDR.to_ne_bytes());
+    out[24..28].copy_from_slice(&verdict.as_u32().to_be_bytes());
+    out[28..32].copy_from_slice(&packet_id.to_be_bytes());
+
+    // Optional NFQA_MARK (4 B hdr + 4 B payload = 8 B)
+    if let Some(mval) = mark {
+        out[32..34].copy_from_slice(&8u16.to_ne_bytes());
+        out[34..36].copy_from_slice(&NFQA_MARK.to_ne_bytes());
+        out[36..40].copy_from_slice(&mval.to_be_bytes());
+    }
+    (out, total_len)
+}
+
 /// Кодирует Netlink-сообщение `NFQNL_MSG_VERDICT` с `NFQA_VERDICT_HDR` и опциональным `NFQA_MARK`.
 #[must_use]
 pub fn encode_nfq_verdict_msg(
@@ -246,23 +387,8 @@ pub fn encode_nfq_verdict_msg(
     mark: Option<u32>,
     seq: u32,
 ) -> Vec<u8> {
-    let mut buf = NlBuf::new();
-    let m = buf.begin_nlmsg(
-        nfnl_msg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_VERDICT),
-        NLM_F_REQUEST,
-        seq,
-    );
-    buf.push_nfgenmsg(AF_UNSPEC, NFNETLINK_V0, queue_id);
-    // struct nfqnl_msg_verdict_hdr { __be32 verdict; __be32 id; }
-    let mut vhdr = [0u8; 8];
-    vhdr[0..4].copy_from_slice(&verdict.as_u32().to_be_bytes());
-    vhdr[4..8].copy_from_slice(&packet_id.to_be_bytes());
-    buf.attr(NFQA_VERDICT_HDR, &vhdr);
-    if let Some(mval) = mark {
-        buf.attr_be32(NFQA_MARK, mval);
-    }
-    buf.end_nlmsg(m);
-    buf.into_vec()
+    let (buf, len) = encode_nfq_verdict_stack(queue_id, packet_id, verdict, mark, seq);
+    buf[..len].to_vec()
 }
 
 /// Декодирует тело `NFQNL_MSG_PACKET` (начиная с 4-байтного `nfgenmsg`).
@@ -273,7 +399,7 @@ pub fn decode_nfq_packet_msg(payload_with_nfgenmsg: &[u8]) -> Option<NfqPacket> 
     }
     let nf_family = payload_with_nfgenmsg[0];
     let queue_id = u16::from_be_bytes([payload_with_nfgenmsg[2], payload_with_nfgenmsg[3]]);
-    let nlas = iter_nlas(&payload_with_nfgenmsg[4..]).ok()?;
+    let nlas = iter_nlas_lazy(&payload_with_nfgenmsg[4..]).ok()?;
 
     let mut packet_id = None;
     let mut hw_protocol = 0u16;
@@ -282,6 +408,7 @@ pub fn decode_nfq_packet_msg(payload_with_nfgenmsg: &[u8]) -> Option<NfqPacket> 
     let mut indev = 0u32;
     let mut outdev = 0u32;
     let mut ct = None;
+    let mut ct_info = None;
     let mut payload = Vec::new();
 
     for attr in nlas {
@@ -322,11 +449,16 @@ pub fn decode_nfq_packet_msg(payload_with_nfgenmsg: &[u8]) -> Option<NfqPacket> 
                 ]);
             }
             NFQA_CT => {
-                // Ядро передаёт вложенные CTA_* без заголовка nfgenmsg — префиксуем 4 байта nfgenmsg
-                let mut ct_buf = Vec::with_capacity(4 + attr.payload.len());
-                ct_buf.extend_from_slice(&[nf_family, NFNETLINK_V0, 0, 0]);
-                ct_buf.extend_from_slice(attr.payload);
-                ct = parse_conntrack_entry(&ct_buf);
+                // Zero-alloc разбор CTA_ID/CTA_MARK/CTA_TUPLE_ORIG напрямую из среза NFQA_CT
+                ct = parse_nfq_ct_summary(nf_family, attr.payload);
+            }
+            NFQA_CT_INFO if attr.payload.len() == 4 => {
+                ct_info = Some(u32::from_be_bytes([
+                    attr.payload[0],
+                    attr.payload[1],
+                    attr.payload[2],
+                    attr.payload[3],
+                ]));
             }
             NFQA_PAYLOAD => {
                 payload = attr.payload.to_vec();
@@ -344,6 +476,7 @@ pub fn decode_nfq_packet_msg(payload_with_nfgenmsg: &[u8]) -> Option<NfqPacket> 
         indev,
         outdev,
         ct,
+        ct_info,
         payload,
     })
 }
@@ -351,6 +484,7 @@ pub fn decode_nfq_packet_msg(payload_with_nfgenmsg: &[u8]) -> Option<NfqPacket> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nl_wire::{iter_nlas, iter_nlmsgs};
     use crate::uapi::{AF_INET, MARK_IPS_BYPASS};
 
     #[test]

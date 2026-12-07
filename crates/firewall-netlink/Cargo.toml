@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Чисто Rust Netlink data plane (NFNL_SUBSYS_NFTABLES, ctnetlink, rtnetlink, nflog/nftrace) без GPL libnftables/libnftnl"
 
 [dependencies]
+base64.workspace = true
 firewall-config.workspace = true
 ipnet.workspace = true
 packet-core.workspace = true

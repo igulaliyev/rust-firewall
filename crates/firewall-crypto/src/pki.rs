@@ -6,23 +6,25 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::agreement;
 use aws_lc_rs::digest;
 use aws_lc_rs::hkdf;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _,
-    UnparsedPublicKey,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1, ED25519,
+    EcdsaKeyPair, KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, RSA_PKCS1_2048_8192_SHA256,
+    RSA_PKCS1_2048_8192_SHA384, UnparsedPublicKey,
 };
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use picky_asn1::bit_string::BitString;
 use picky_asn1::date::UTCTime;
 use picky_asn1::restricted_string::Ia5String;
 use picky_asn1::wrapper::{BitStringAsn1, ExplicitContextTag0, ExplicitContextTag3, IntegerAsn1};
 use picky_asn1_x509::{
     AlgorithmIdentifier, Certificate, ExtendedKeyUsage, Extension, ExtensionView, Extensions,
-    GeneralName, KeyUsage, Name, SubjectPublicKeyInfo, TbsCertificate, Time, Validity, Version,
-    oids,
+    GeneralName, KeyUsage, Name, PublicKey, SubjectPublicKeyInfo, TbsCertificate, Time, Validity,
+    Version, oids,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -217,6 +219,8 @@ impl ManagementClientCa {
         let ca_pkcs8_der = hsm.unseal_secret(&sealed.ca_private_pkcs8_sealed)?;
         let ca_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &ca_pkcs8_der)
             .map_err(|e| CryptoError::HsmError(format!("unseal CA P-256 key: {e}")))?;
+        let (ca_tbs_raw, ca_sig_bytes) =
+            validate_canonical_x509_ecdsa_p256_envelope(&sealed.ca_cert_der)?;
         let ca_cert: Certificate = picky_asn1_der::from_bytes(&sealed.ca_cert_der)
             .map_err(|e| CryptoError::HsmError(format!("parse CA cert DER: {e}")))?;
         if ca_cert.tbs_certificate.version.0 != Version::V3
@@ -228,8 +232,13 @@ impl ManagementClientCa {
                 "невалидные метаданные корневого сертификата Management Client CA".to_owned(),
             ));
         }
-        let ca_tbs_raw = extract_first_sequence_element_der(&sealed.ca_cert_der)?;
-        let ca_sig_bytes = ca_cert.signature_value.0.payload_view();
+        let ca_spki_pub =
+            extract_p256_spki_uncompressed_point(&ca_cert.tbs_certificate.subject_public_key_info)?;
+        if ca_spki_pub != ca_key.public_key().as_ref() {
+            return Err(CryptoError::HsmError(
+                "SubjectPublicKeyInfo корневого CA не совпадает с ключом из TPM".to_owned(),
+            ));
+        }
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, ca_key.public_key().as_ref())
             .verify(ca_tbs_raw, ca_sig_bytes)
             .map_err(|_| {
@@ -391,6 +400,10 @@ impl ManagementClientCa {
                 "недопустимый размер DER клиентского сертификата".to_owned(),
             ));
         }
+        // Строгая побайтовая проверка каноничности внешнего конверта DER (SEQUENCE, signatureAlgorithm,
+        // signatureValue BIT STRING с unused_bits == 0, без хвостовых полей и без пустого BIT STRING)
+        // выполняется ДО десериализации и криптографической проверки.
+        let (tbs_raw, sig_bytes) = validate_canonical_x509_ecdsa_p256_envelope(cert_der)?;
         let cert: Certificate = picky_asn1_der::from_bytes(cert_der)
             .map_err(|e| CryptoError::MalformedEnvelope(format!("X.509 DER parse: {e}")))?;
 
@@ -485,12 +498,11 @@ impl ManagementClientCa {
             )));
         }
 
-        // Извлекаем исходные DER-байты TBSCertificate напрямую из внешнего SEQUENCE с проверкой точной длины
-        // (отклоняет лишние хвостовые байты, способные изменить x5t#S256).
-        let tbs_raw = extract_first_sequence_element_der(cert_der)?;
-        let sig_bytes = cert.signature_value.0.payload_view();
-        // Защита от пластичности ECDSA P-256 (s vs n - s) и неканонического DER, меняющих x5t#S256:
-        validate_canonical_p256_low_s_der_sig(sig_bytes)?;
+        // Обязательная проверка SubjectPublicKeyInfo конечного сертификата (EC P-256 на кривой, unused_bits == 0).
+        let _leaf_pub_point =
+            extract_p256_spki_uncompressed_point(&cert.tbs_certificate.subject_public_key_info)?;
+
+        // Проверяем подпись CA над точными DER-байтами TBSCertificate (каноничность и low-S уже проверены).
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, self.ca_key.public_key().as_ref())
             .verify(tbs_raw, sig_bytes)
             .map_err(|_| {
@@ -838,41 +850,575 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Извлекает сырые DER-байты первого дочернего TLV (TBSCertificate) внутри корневого `SEQUENCE`,
-/// строго проверяя отсутствие хвостовых байтов после внешней `SEQUENCE`.
-fn extract_first_sequence_element_der(der: &[u8]) -> Result<&[u8], CryptoError> {
+/// Канонический DER `AlgorithmIdentifier` для `ecdsa-with-SHA256` (`1.2.840.10045.4.3.2`, RFC 5758 §3.2 — без NULL).
+const CANONICAL_ECDSA_WITH_SHA256_ALG_DER: &[u8] = &[
+    0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+];
+
+/// Максимально допустимый размер одного PEM/DER бандла корневых сертификатов (1 МиБ).
+const MAX_CERT_BUNDLE_BYTES: usize = 1024 * 1024;
+/// Максимальная глубина проверяемой цепочки X.509 (leaf + до 4 промежуточных/корневых CA).
+const MAX_X509_CHAIN_LEN: usize = 5;
+
+/// Разбирает PEM-бандл (один или несколько блоков `-----BEGIN CERTIFICATE-----`) либо одиночный DER-сертификат.
+pub fn parse_pem_or_der_cert_bundle(raw: &[u8]) -> Result<Vec<Vec<u8>>, CryptoError> {
+    if raw.is_empty() || raw.len() > MAX_CERT_BUNDLE_BYTES {
+        return Err(CryptoError::MalformedEnvelope(
+            "недопустимый размер PEM/DER бандла сертификатов".to_owned(),
+        ));
+    }
+    if let Ok(text) = std::str::from_utf8(raw)
+        && text.contains("-----BEGIN CERTIFICATE-----")
+    {
+        let mut out = Vec::new();
+        let mut inside = false;
+        let mut b64_buf = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed == "-----BEGIN CERTIFICATE-----" {
+                if inside {
+                    return Err(CryptoError::MalformedEnvelope(
+                        "вложенный блок BEGIN CERTIFICATE в PEM".to_owned(),
+                    ));
+                }
+                inside = true;
+                b64_buf.clear();
+            } else if trimmed == "-----END CERTIFICATE-----" {
+                if !inside {
+                    return Err(CryptoError::MalformedEnvelope(
+                        "неожиданный END CERTIFICATE в PEM".to_owned(),
+                    ));
+                }
+                let der = BASE64_STD.decode(b64_buf.as_bytes()).map_err(|e| {
+                    CryptoError::MalformedEnvelope(format!(
+                        "невалидный base64 в PEM сертификате: {e}"
+                    ))
+                })?;
+                if der.is_empty() || der.len() > MAX_CLIENT_CERT_DER_BYTES || der[0] != 0x30 {
+                    return Err(CryptoError::MalformedEnvelope(
+                        "некорректный DER внутри PEM блока сертификата".to_owned(),
+                    ));
+                }
+                out.push(der);
+                inside = false;
+                b64_buf.clear();
+            } else if inside {
+                b64_buf.push_str(trimmed);
+            }
+        }
+        if inside || out.is_empty() {
+            return Err(CryptoError::MalformedEnvelope(
+                "незавершённый или пустой PEM-бандл сертификатов".to_owned(),
+            ));
+        }
+        return Ok(out);
+    }
+
+    if raw.len() > MAX_CLIENT_CERT_DER_BYTES || raw[0] != 0x30 {
+        return Err(CryptoError::MalformedEnvelope(
+            "некорректный одиночный DER сертификат".to_owned(),
+        ));
+    }
+    Ok(vec![raw.to_vec()])
+}
+
+/// Проверяет срок действия сертификата X.509 (`notBefore <= now_unix <= notAfter`) и возвращает `(not_before, not_after)`.
+pub fn verify_x509_cert_validity(
+    cert: &Certificate,
+    now_unix: u64,
+) -> Result<(u64, u64), CryptoError> {
+    let not_before = asn1_time_to_unix(&cert.tbs_certificate.validity.not_before)?;
+    let not_after = asn1_time_to_unix(&cert.tbs_certificate.validity.not_after)?;
+    if now_unix < not_before || now_unix > not_after {
+        return Err(CryptoError::MalformedEnvelope(format!(
+            "сертификат X.509 вне срока действия (now={now_unix}, valid={not_before}..={not_after})"
+        )));
+    }
+    Ok((not_before, not_after))
+}
+
+/// Строго извлекает `(tbs_raw, signature_bytes)` из канонического DER-конверта `Certificate`
+/// для любого алгоритма подписи (ECDSA P-256/P-384, Ed25519, RSA, ML-DSA-65), без хвостовых байт и с `unused_bits == 0`.
+fn extract_x509_tbs_and_sig_raw(der: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
     if der.first().copied() != Some(0x30) {
         return Err(CryptoError::MalformedEnvelope(
             "X.509 DER должен начинаться с тега SEQUENCE (0x30)".to_owned(),
         ));
     }
     let (outer_val_len, outer_hdr_len) = parse_der_tlv_len(&der[1..])?;
-    let child_start = 1 + outer_hdr_len;
-    if child_start.checked_add(outer_val_len) != Some(der.len()) {
+    let c1_start = 1 + outer_hdr_len;
+    if c1_start.checked_add(outer_val_len) != Some(der.len()) {
+        return Err(CryptoError::MalformedEnvelope(
+            "несовпадение длины внешнего SEQUENCE X.509 DER (обнаружены хвостовые байты)"
+                .to_owned(),
+        ));
+    }
+
+    // 1. tbsCertificate (SEQUENCE)
+    if c1_start >= der.len() || der[c1_start] != 0x30 {
+        return Err(CryptoError::MalformedEnvelope(
+            "TBSCertificate внутри X.509 должен начинаться с SEQUENCE (0x30)".to_owned(),
+        ));
+    }
+    let (c1_val_len, c1_hdr_len) = parse_der_tlv_len(&der[c1_start + 1..])?;
+    let c1_end = c1_start
+        .checked_add(1)
+        .and_then(|v| v.checked_add(c1_hdr_len))
+        .and_then(|v| v.checked_add(c1_val_len))
+        .ok_or_else(|| {
+            CryptoError::MalformedEnvelope("переполнение длины TBSCertificate".to_owned())
+        })?;
+    if c1_end > der.len() {
+        return Err(CryptoError::MalformedEnvelope(
+            "усечённый TBSCertificate DER".to_owned(),
+        ));
+    }
+    let tbs_raw = &der[c1_start..c1_end];
+
+    // 2. signatureAlgorithm (SEQUENCE)
+    let c2_start = c1_end;
+    if c2_start >= der.len() || der[c2_start] != 0x30 {
+        return Err(CryptoError::MalformedEnvelope(
+            "signatureAlgorithm внутри X.509 должен начинаться с SEQUENCE (0x30)".to_owned(),
+        ));
+    }
+    let (c2_val_len, c2_hdr_len) = parse_der_tlv_len(&der[c2_start + 1..])?;
+    let c2_end = c2_start
+        .checked_add(1)
+        .and_then(|v| v.checked_add(c2_hdr_len))
+        .and_then(|v| v.checked_add(c2_val_len))
+        .ok_or_else(|| {
+            CryptoError::MalformedEnvelope("переполнение длины signatureAlgorithm".to_owned())
+        })?;
+    if c2_end > der.len() {
+        return Err(CryptoError::MalformedEnvelope(
+            "усечённый signatureAlgorithm DER".to_owned(),
+        ));
+    }
+
+    // 3. signatureValue (BIT STRING, unused_bits == 0, без лишних хвостовых полей)
+    let c3_start = c2_end;
+    if c3_start >= der.len() || der[c3_start] != 0x03 {
+        return Err(CryptoError::MalformedEnvelope(
+            "signatureValue внутри X.509 должен начинаться с BIT STRING (0x03)".to_owned(),
+        ));
+    }
+    let (c3_val_len, c3_hdr_len) = parse_der_tlv_len(&der[c3_start + 1..])?;
+    let c3_val_start = c3_start
+        .checked_add(1)
+        .and_then(|v| v.checked_add(c3_hdr_len))
+        .ok_or_else(|| {
+            CryptoError::MalformedEnvelope("переполнение заголовка signatureValue".to_owned())
+        })?;
+    let c3_end = c3_val_start.checked_add(c3_val_len).ok_or_else(|| {
+        CryptoError::MalformedEnvelope("переполнение длины signatureValue".to_owned())
+    })?;
+    if c3_end != der.len() {
+        return Err(CryptoError::MalformedEnvelope(
+            "обнаружены лишние поля/байты после signatureValue внутри X.509 SEQUENCE".to_owned(),
+        ));
+    }
+    if c3_val_len < 2 || der[c3_val_start] != 0x00 {
+        return Err(CryptoError::MalformedEnvelope(
+            "некорректный BIT STRING в signatureValue X.509 (пустой или unused_bits != 0)"
+                .to_owned(),
+        ));
+    }
+    Ok((tbs_raw, &der[c3_val_start + 1..c3_end]))
+}
+
+/// Проверяет, что `child_cert` криптографически подписан `issuer_cert` (`CA=true`, `keyCertSign`, совпадение `issuer`/`subject`).
+pub fn verify_x509_cert_signed_by_issuer(
+    child_der: &[u8],
+    child_cert: &Certificate,
+    issuer_cert: &Certificate,
+) -> Result<(), CryptoError> {
+    if child_cert.tbs_certificate.issuer != issuer_cert.tbs_certificate.subject {
+        return Err(CryptoError::MalformedEnvelope(
+            "issuer дочернего сертификата X.509 не совпадает с subject издателя".to_owned(),
+        ));
+    }
+    if issuer_cert.tbs_certificate.version.0 != Version::V3
+        || issuer_cert.basic_constraints().and_then(|bc| bc.ca()) != Some(true)
+    {
+        return Err(CryptoError::MalformedEnvelope(
+            "сертификат издателя X.509 обязан быть X.509 v3 с BasicConstraints CA=true".to_owned(),
+        ));
+    }
+    for ext in &issuer_cert.tbs_certificate.extensions.0.0 {
+        if let ExtensionView::KeyUsage(ku) = ext.extn_value()
+            && !ku.key_cert_sign()
+        {
+            return Err(CryptoError::MalformedEnvelope(
+                "сертификат издателя X.509 не имеет флага KeyUsage::keyCertSign".to_owned(),
+            ));
+        }
+    }
+    if child_cert.signature_algorithm != child_cert.tbs_certificate.signature {
+        return Err(CryptoError::MalformedEnvelope(
+            "несовпадение signatureAlgorithm и tbsCertificate.signature в X.509".to_owned(),
+        ));
+    }
+
+    let (tbs_raw, sig_bytes) = extract_x509_tbs_and_sig_raw(child_der)?;
+    let sig_alg = &child_cert.signature_algorithm;
+    let spki = &issuer_cert.tbs_certificate.subject_public_key_info;
+
+    let verified = if sig_alg.is_a(oids::ecdsa_with_sha256()) {
+        let pub_pt = extract_p256_spki_uncompressed_point(spki)?;
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, pub_pt).verify(tbs_raw, sig_bytes)
+    } else if sig_alg.is_a(oids::ecdsa_with_sha384()) {
+        if spki.algorithm != AlgorithmIdentifier::new_elliptic_curve(oids::secp384r1().into()) {
+            return Err(CryptoError::MalformedEnvelope(
+                "ecdsa-with-SHA384 требует SPKI кривой secp384r1 (P-384)".to_owned(),
+            ));
+        }
+        let PublicKey::Ec(bs) = &spki.subject_public_key else {
+            return Err(CryptoError::MalformedEnvelope(
+                "отсутствует EC BIT STRING для P-384".to_owned(),
+            ));
+        };
+        if bs.0.get_num_bits() != 97 * 8 || bs.0.get_num_unused_bits() != 0 {
+            return Err(CryptoError::MalformedEnvelope(
+                "некорректный BIT STRING открытого ключа P-384 в SPKI".to_owned(),
+            ));
+        }
+        let raw = bs.0.payload_view();
+        if raw.len() != 97 || raw[0] != 0x04 {
+            return Err(CryptoError::MalformedEnvelope(
+                "открытый ключ P-384 должен быть 97-байтовой несжатой точкой SEC1".to_owned(),
+            ));
+        }
+        UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, raw).verify(tbs_raw, sig_bytes)
+    } else if sig_alg.is_a(oids::ed25519()) {
+        if !spki.algorithm.is_a(oids::ed25519()) {
+            return Err(CryptoError::MalformedEnvelope(
+                "подпись Ed25519 требует SPKI Ed25519".to_owned(),
+            ));
+        }
+        let PublicKey::Ed(bs) = &spki.subject_public_key else {
+            return Err(CryptoError::MalformedEnvelope(
+                "отсутствует Ed25519 BIT STRING в SPKI".to_owned(),
+            ));
+        };
+        if bs.0.get_num_bits() != 32 * 8 || bs.0.get_num_unused_bits() != 0 {
+            return Err(CryptoError::MalformedEnvelope(
+                "некорректный Ed25519 BIT STRING в SPKI".to_owned(),
+            ));
+        }
+        UnparsedPublicKey::new(&ED25519, bs.0.payload_view()).verify(tbs_raw, sig_bytes)
+    } else if sig_alg.is_a(oids::sha256_with_rsa_encryption())
+        || sig_alg.is_a(oids::sha384_with_rsa_encryption())
+    {
+        let PublicKey::Rsa(rsa) = &spki.subject_public_key else {
+            return Err(CryptoError::MalformedEnvelope(
+                "подпись RSA требует RSA SubjectPublicKeyInfo".to_owned(),
+            ));
+        };
+        let rsa_der = picky_asn1_der::to_vec(&rsa.0).map_err(|e| {
+            CryptoError::MalformedEnvelope(format!("кодирование RSAPublicKey DER: {e}"))
+        })?;
+        let alg = if sig_alg.is_a(oids::sha256_with_rsa_encryption()) {
+            &RSA_PKCS1_2048_8192_SHA256
+        } else {
+            &RSA_PKCS1_2048_8192_SHA384
+        };
+        UnparsedPublicKey::new(alg, &rsa_der).verify(tbs_raw, sig_bytes)
+    } else if sig_alg.is_a(oids::id_mldsa_65()) {
+        if !spki.algorithm.is_a(oids::id_mldsa_65()) {
+            return Err(CryptoError::MalformedEnvelope(
+                "подпись ML-DSA-65 требует SPKI id-ml-dsa-65".to_owned(),
+            ));
+        }
+        let PublicKey::Mldsa(bs) = &spki.subject_public_key else {
+            return Err(CryptoError::MalformedEnvelope(
+                "отсутствует ML-DSA BIT STRING в SPKI".to_owned(),
+            ));
+        };
+        if bs.0.get_num_unused_bits() != 0
+            || bs.0.payload_view().len() != ML_DSA_65_SIGNING.public_key_len()
+            || sig_bytes.len() != ML_DSA_65_SIGNING.signature_len()
+        {
+            return Err(CryptoError::MalformedEnvelope(
+                "некорректный размер ключа или подписи ML-DSA-65 в X.509".to_owned(),
+            ));
+        }
+        UnparsedPublicKey::new(&ML_DSA_65, bs.0.payload_view()).verify(tbs_raw, sig_bytes)
+    } else {
+        return Err(CryptoError::MalformedEnvelope(format!(
+            "неподдерживаемый алгоритм подписи X.509: {}",
+            Into::<String>::into(sig_alg.oid())
+        )));
+    };
+
+    verified.map_err(|_| {
+        CryptoError::MalformedEnvelope(
+            "криптографическая подпись X.509 не прошла проверку ключом издателя".to_owned(),
+        )
+    })
+}
+
+/// Проверяет цепочку X.509 v3 `[leaf, intermediate_1, ...]` (длиной `1..=5`):
+/// - отклоняет самоподписанный `leaf` (`issuer == subject`) и `leaf` с `CA=true`;
+/// - при заданном `now_unix` проверяет `notBefore <= now_unix <= notAfter` на каждом звене и на корневом CA;
+/// - проверяет криптографическую подпись каждого звена и `BasicConstraints pathLenConstraint`;
+/// - если `trusted_roots_der` непуст, требует восхождение цепочки к одному из доверенных корневых CA.
+pub fn verify_x509_chain_to_trusted_roots(
+    chain_der: &[&[u8]],
+    trusted_roots_der: &[Vec<u8>],
+    now_unix: Option<u64>,
+) -> Result<(), CryptoError> {
+    if chain_der.is_empty() || chain_der.len() > MAX_X509_CHAIN_LEN {
+        return Err(CryptoError::MalformedEnvelope(
+            "недопустимая длина цепочки сертификатов X.509 (требуется 1..=5)".to_owned(),
+        ));
+    }
+    let mut certs = Vec::with_capacity(chain_der.len());
+    for der in chain_der {
+        if der.is_empty() || der.len() > MAX_CLIENT_CERT_DER_BYTES {
+            return Err(CryptoError::MalformedEnvelope(
+                "недопустимый размер DER сертификата в цепочке X.509".to_owned(),
+            ));
+        }
+        let cert: Certificate = picky_asn1_der::from_bytes(der)
+            .map_err(|e| CryptoError::MalformedEnvelope(format!("X.509 chain DER parse: {e}")))?;
+        certs.push(cert);
+    }
+
+    if certs[0].basic_constraints().and_then(|bc| bc.ca()) == Some(true) {
+        return Err(CryptoError::MalformedEnvelope(
+            "конечный сертификат цепочки X.509 не может иметь BasicConstraints CA=true".to_owned(),
+        ));
+    }
+    if certs[0].tbs_certificate.issuer == certs[0].tbs_certificate.subject {
+        return Err(CryptoError::MalformedEnvelope(
+            "самоподписанный конечный сертификат X.509 (issuer == subject) запрещён".to_owned(),
+        ));
+    }
+
+    if let Some(now) = now_unix {
+        for cert in &certs {
+            verify_x509_cert_validity(cert, now)?;
+        }
+    }
+
+    for i in 0..(certs.len() - 1) {
+        verify_x509_cert_signed_by_issuer(chain_der[i], &certs[i], &certs[i + 1])?;
+        if let Some(max_len) = certs[i + 1].basic_constraints().and_then(|bc| bc.pathlen())
+            && i > usize::from(max_len)
+        {
+            return Err(CryptoError::MalformedEnvelope(format!(
+                "нарушен pathLenConstraint={max_len} промежуточного CA (глубина={i})"
+            )));
+        }
+    }
+
+    if !trusted_roots_der.is_empty() {
+        let top_idx = certs.len() - 1;
+        let top_der = chain_der[top_idx];
+        let top_cert = &certs[top_idx];
+        let mut matched_root = false;
+
+        for root_der in trusted_roots_der {
+            if root_der.is_empty() || root_der.len() > MAX_CLIENT_CERT_DER_BYTES {
+                continue;
+            }
+            let Ok(root_cert) = picky_asn1_der::from_bytes::<Certificate>(root_der) else {
+                continue;
+            };
+            if root_cert.basic_constraints().and_then(|bc| bc.ca()) != Some(true) {
+                continue;
+            }
+            if let Some(now) = now_unix
+                && verify_x509_cert_validity(&root_cert, now).is_err()
+            {
+                continue;
+            }
+            let path_ok_for_included = root_cert
+                .basic_constraints()
+                .and_then(|bc| bc.pathlen())
+                .is_none_or(|m| top_idx.saturating_sub(1) <= usize::from(m));
+            if top_idx >= 1
+                && top_der == root_der.as_slice()
+                && path_ok_for_included
+                && verify_x509_cert_signed_by_issuer(root_der, &root_cert, &root_cert).is_ok()
+            {
+                matched_root = true;
+                break;
+            }
+            let path_ok_for_parent = root_cert
+                .basic_constraints()
+                .and_then(|bc| bc.pathlen())
+                .is_none_or(|m| top_idx <= usize::from(m));
+            if path_ok_for_parent
+                && verify_x509_cert_signed_by_issuer(top_der, top_cert, &root_cert).is_ok()
+            {
+                matched_root = true;
+                break;
+            }
+        }
+        if !matched_root {
+            return Err(CryptoError::MalformedEnvelope(
+                "цепочка X.509 не восходит ни к одному доверенному корневому CA".to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Проверяет, что 65-байтовый несжатый SEC1-ключ (`0x04 || X || Y`) является валидной точкой кривой NIST P-256.
+pub fn validate_sec1_uncompressed_p256_point(bytes: &[u8]) -> Result<(), CryptoError> {
+    if bytes.len() != 65 || bytes[0] != 0x04 {
+        return Err(CryptoError::MalformedEnvelope(
+            "открытый ключ P-256 должен быть 65-байтовой несжатой точкой SEC1 (0x04 || X || Y)"
+                .to_owned(),
+        ));
+    }
+    let rng = SystemRandom::new();
+    let ephem =
+        agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).map_err(|_| {
+            CryptoError::MalformedEnvelope("сбой RNG при проверке точки P-256".to_owned())
+        })?;
+    let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, bytes);
+    agreement::agree_ephemeral(
+        ephem,
+        peer,
+        CryptoError::MalformedEnvelope(
+            "открытый ключ не является валидной точкой кривой NIST P-256".to_owned(),
+        ),
+        |_shared| Ok(()),
+    )
+}
+
+/// Проверяет `SubjectPublicKeyInfo` на соответствие `id-ecPublicKey (secp256r1)` с валидной точкой на кривой
+/// и возвращает 65-байтовый срез несжатой точки `0x04 || X || Y`.
+pub fn extract_p256_spki_uncompressed_point(
+    spki: &SubjectPublicKeyInfo,
+) -> Result<&[u8], CryptoError> {
+    if spki.algorithm != AlgorithmIdentifier::new_elliptic_curve(oids::secp256r1().into()) {
+        return Err(CryptoError::MalformedEnvelope(
+            "поддерживается только SubjectPublicKeyInfo ECDSA NIST P-256 (secp256r1)".to_owned(),
+        ));
+    }
+    let PublicKey::Ec(bs) = &spki.subject_public_key else {
+        return Err(CryptoError::MalformedEnvelope(
+            "SubjectPublicKeyInfo не содержит EC BIT STRING".to_owned(),
+        ));
+    };
+    if bs.0.get_num_bits() != 65 * 8 || bs.0.get_num_unused_bits() != 0 {
+        return Err(CryptoError::MalformedEnvelope(
+            "некорректный BIT STRING открытого ключа P-256 в SPKI (размер или unused_bits != 0)"
+                .to_owned(),
+        ));
+    }
+    let raw = bs.0.payload_view();
+    validate_sec1_uncompressed_p256_point(raw)?;
+    Ok(raw)
+}
+
+/// Строго разбирает внешний DER-конверт `Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }`,
+/// отклоняя неканонические BER-длины, любые лишние поля/байты после `signatureValue`, пустой `BIT STRING`,
+/// `unused_bits != 0` и high-S/неканонический DER подписи. Возвращает `(tbs_raw, sig_bytes)`.
+fn validate_canonical_x509_ecdsa_p256_envelope(der: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
+    if der.first().copied() != Some(0x30) {
+        return Err(CryptoError::MalformedEnvelope(
+            "X.509 DER должен начинаться с тега SEQUENCE (0x30)".to_owned(),
+        ));
+    }
+    let (outer_val_len, outer_hdr_len) = parse_der_tlv_len(&der[1..])?;
+    let c1_start = 1 + outer_hdr_len;
+    if c1_start.checked_add(outer_val_len) != Some(der.len()) {
         return Err(CryptoError::MalformedEnvelope(
             "несовпадение длины внешнего SEQUENCE X.509 DER (обнаружены лишние хвостовые байты)"
                 .to_owned(),
         ));
     }
-    if child_start >= der.len() || der[child_start] != 0x30 {
+
+    // 1. tbsCertificate (SEQUENCE)
+    if c1_start >= der.len() || der[c1_start] != 0x30 {
         return Err(CryptoError::MalformedEnvelope(
             "TBSCertificate внутри X.509 должен начинаться с SEQUENCE (0x30)".to_owned(),
         ));
     }
-    let (child_val_len, child_len_bytes) = parse_der_tlv_len(&der[child_start + 1..])?;
-    let child_end = child_start
+    let (c1_val_len, c1_hdr_len) = parse_der_tlv_len(&der[c1_start + 1..])?;
+    let c1_end = c1_start
         .checked_add(1)
-        .and_then(|v| v.checked_add(child_len_bytes))
-        .and_then(|v| v.checked_add(child_val_len))
+        .and_then(|v| v.checked_add(c1_hdr_len))
+        .and_then(|v| v.checked_add(c1_val_len))
         .ok_or_else(|| {
             CryptoError::MalformedEnvelope("переполнение длины TBSCertificate".to_owned())
         })?;
-    if child_end > der.len() {
+    if c1_end > der.len() {
         return Err(CryptoError::MalformedEnvelope(
             "усечённый TBSCertificate DER".to_owned(),
         ));
     }
-    Ok(&der[child_start..child_end])
+    let tbs_raw = &der[c1_start..c1_end];
+
+    // 2. signatureAlgorithm (канонический SEQUENCE для ecdsa-with-SHA256)
+    let c2_start = c1_end;
+    if c2_start >= der.len() || der[c2_start] != 0x30 {
+        return Err(CryptoError::MalformedEnvelope(
+            "signatureAlgorithm внутри X.509 должен начинаться с SEQUENCE (0x30)".to_owned(),
+        ));
+    }
+    let (c2_val_len, c2_hdr_len) = parse_der_tlv_len(&der[c2_start + 1..])?;
+    let c2_end = c2_start
+        .checked_add(1)
+        .and_then(|v| v.checked_add(c2_hdr_len))
+        .and_then(|v| v.checked_add(c2_val_len))
+        .ok_or_else(|| {
+            CryptoError::MalformedEnvelope("переполнение длины signatureAlgorithm".to_owned())
+        })?;
+    if c2_end > der.len() {
+        return Err(CryptoError::MalformedEnvelope(
+            "усечённый signatureAlgorithm DER".to_owned(),
+        ));
+    }
+    if &der[c2_start..c2_end] != CANONICAL_ECDSA_WITH_SHA256_ALG_DER {
+        return Err(CryptoError::MalformedEnvelope(
+            "неканонический или неподдерживаемый DER signatureAlgorithm (требуется ecdsa-with-SHA256 без параметров)"
+                .to_owned(),
+        ));
+    }
+
+    // 3. signatureValue (BIT STRING с канонической длиной, unused_bits == 0 и без хвостовых элементов внутри SEQUENCE)
+    let c3_start = c2_end;
+    if c3_start >= der.len() || der[c3_start] != 0x03 {
+        return Err(CryptoError::MalformedEnvelope(
+            "signatureValue внутри X.509 должен начинаться с BIT STRING (0x03)".to_owned(),
+        ));
+    }
+    let (c3_val_len, c3_hdr_len) = parse_der_tlv_len(&der[c3_start + 1..])?;
+    let c3_val_start = c3_start
+        .checked_add(1)
+        .and_then(|v| v.checked_add(c3_hdr_len))
+        .ok_or_else(|| {
+            CryptoError::MalformedEnvelope("переполнение заголовка signatureValue".to_owned())
+        })?;
+    let c3_end = c3_val_start.checked_add(c3_val_len).ok_or_else(|| {
+        CryptoError::MalformedEnvelope("переполнение длины signatureValue".to_owned())
+    })?;
+    if c3_end != der.len() {
+        return Err(CryptoError::MalformedEnvelope(
+            "обнаружены лишние поля/байты после signatureValue внутри внешнего SEQUENCE X.509"
+                .to_owned(),
+        ));
+    }
+    if c3_val_len < 2 {
+        return Err(CryptoError::MalformedEnvelope(
+            "пустой или усечённый BIT STRING в signatureValue X.509".to_owned(),
+        ));
+    }
+    if der[c3_val_start] != 0x00 {
+        return Err(CryptoError::MalformedEnvelope(
+            "ненулевое поле unused_bits в signatureValue BIT STRING X.509".to_owned(),
+        ));
+    }
+    let sig_bytes = &der[c3_val_start + 1..c3_end];
+    validate_canonical_p256_low_s_der_sig(sig_bytes)?;
+    Ok((tbs_raw, sig_bytes))
 }
 
 fn parse_der_tlv_len(rest: &[u8]) -> Result<(usize, usize), CryptoError> {
@@ -1135,6 +1681,378 @@ mod tests {
         );
         assert_eq!(ks1.client_ca().ca_cert_der(), ks2.client_ca().ca_cert_der());
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    fn encode_der_len_canonical(len: usize) -> Vec<u8> {
+        if len < 128 {
+            vec![len as u8]
+        } else if len <= 0xFF {
+            vec![0x81, len as u8]
+        } else {
+            vec![0x82, (len >> 8) as u8, (len & 0xFF) as u8]
+        }
+    }
+
+    #[test]
+    fn x509_der_malleability_empty_bitstring_and_invalid_spki_are_rejected()
+    -> Result<(), CryptoError> {
+        let now = 1_765_000_000u64;
+        let ca = ManagementClientCa::generate("fw-strict-ca", now, 86_400 * 365)?;
+        let issued = ca.issue_client_cert("admin-bob", now, 3600)?;
+
+        // Извлекаем исходные части валидного сертификата
+        let (tbs_raw, sig_bytes) = validate_canonical_x509_ecdsa_p256_envelope(&issued.cert_der)?;
+
+        // 1. Хвостовое поле ВНУТРИ внешнего SEQUENCE после signatureValue -> отказ (не позволяет сменить x5t#S256!)
+        let mut inner_trailing = Vec::new();
+        inner_trailing.extend_from_slice(tbs_raw);
+        inner_trailing.extend_from_slice(CANONICAL_ECDSA_WITH_SHA256_ALG_DER);
+        inner_trailing.push(0x03);
+        inner_trailing.extend_from_slice(&encode_der_len_canonical(1 + sig_bytes.len()));
+        inner_trailing.push(0x00);
+        inner_trailing.extend_from_slice(sig_bytes);
+        inner_trailing.extend_from_slice(&[0x05, 0x00]); // лишний NULL внутри outer SEQUENCE
+        let mut cert_inner_trailing = vec![0x30];
+        cert_inner_trailing.extend_from_slice(&encode_der_len_canonical(inner_trailing.len()));
+        cert_inner_trailing.extend_from_slice(&inner_trailing);
+        assert!(
+            ca.verify_client_cert_der(&cert_inner_trailing, now + 60)
+                .is_err()
+        );
+
+        // 2. Неканоническая BER-длина (0x81 <len> для длины < 128) на signatureValue -> отказ
+        let mut inner_ber = Vec::new();
+        inner_ber.extend_from_slice(tbs_raw);
+        inner_ber.extend_from_slice(CANONICAL_ECDSA_WITH_SHA256_ALG_DER);
+        inner_ber.push(0x03);
+        inner_ber.push(0x81); // неканоническая длинная форма
+        inner_ber.push((1 + sig_bytes.len()) as u8);
+        inner_ber.push(0x00);
+        inner_ber.extend_from_slice(sig_bytes);
+        let mut cert_ber = vec![0x30];
+        cert_ber.extend_from_slice(&encode_der_len_canonical(inner_ber.len()));
+        cert_ber.extend_from_slice(&inner_ber);
+        assert!(ca.verify_client_cert_der(&cert_ber, now + 60).is_err());
+
+        // 3. Ненулевой unused_bits в signatureValue BIT STRING -> отказ
+        let mut inner_unused = Vec::new();
+        inner_unused.extend_from_slice(tbs_raw);
+        inner_unused.extend_from_slice(CANONICAL_ECDSA_WITH_SHA256_ALG_DER);
+        inner_unused.push(0x03);
+        inner_unused.extend_from_slice(&encode_der_len_canonical(1 + sig_bytes.len()));
+        inner_unused.push(0x01); // unused_bits = 1
+        inner_unused.extend_from_slice(sig_bytes);
+        let mut cert_unused = vec![0x30];
+        cert_unused.extend_from_slice(&encode_der_len_canonical(inner_unused.len()));
+        cert_unused.extend_from_slice(&inner_unused);
+        assert!(ca.verify_client_cert_der(&cert_unused, now + 60).is_err());
+
+        // 4. Пустой signatureValue BIT STRING (0x03 0x00) -> безопасный Err без паники!
+        let mut inner_empty_bs = Vec::new();
+        inner_empty_bs.extend_from_slice(tbs_raw);
+        inner_empty_bs.extend_from_slice(CANONICAL_ECDSA_WITH_SHA256_ALG_DER);
+        inner_empty_bs.extend_from_slice(&[0x03, 0x00]);
+        let mut cert_empty_bs = vec![0x30];
+        cert_empty_bs.extend_from_slice(&encode_der_len_canonical(inner_empty_bs.len()));
+        cert_empty_bs.extend_from_slice(&inner_empty_bs);
+        assert!(ca.verify_client_cert_der(&cert_empty_bs, now + 60).is_err());
+
+        // 5. Невалидная (вне кривой P-256) точка в SubjectPublicKeyInfo -> отказ!
+        let mut off_curve_pt = vec![0x04u8];
+        off_curve_pt.extend_from_slice(&[0x11u8; 32]);
+        off_curve_pt.extend_from_slice(&[0x22u8; 32]);
+        assert!(validate_sec1_uncompressed_p256_point(&off_curve_pt).is_err());
+
+        let mut ku = KeyUsage::new(1);
+        ku.set_digital_signature(true);
+        let bad_tbs = TbsCertificate {
+            version: ExplicitContextTag0(Version::V3),
+            serial_number: random_positive_serial()?,
+            signature: AlgorithmIdentifier::new_ecdsa_with_sha256(),
+            issuer: ca.ca_cert.tbs_certificate.subject.clone(),
+            validity: Validity {
+                not_before: unix_to_asn1_time(now)?,
+                not_after: unix_to_asn1_time(now + 3600)?,
+            },
+            subject: Name::new_common_name("bad-spki-user"),
+            subject_public_key_info: SubjectPublicKeyInfo::new_ec_key(
+                oids::secp256r1(),
+                BitString::with_bytes(off_curve_pt),
+            ),
+            extensions: ExplicitContextTag3(Extensions(vec![
+                Extension::new_basic_constraints(false, None),
+                Extension::new_key_usage(ku),
+                Extension::new_extended_key_usage(ExtendedKeyUsage::new(vec![
+                    oids::kp_client_auth(),
+                ])),
+            ])),
+        };
+        let bad_cert = sign_tbs_certificate(bad_tbs, &ca.ca_key)?;
+        let bad_cert_der = picky_asn1_der::to_vec(&bad_cert)
+            .map_err(|e| CryptoError::SigningFailed(format!("bad cert encode: {e}")))?;
+        assert!(ca.verify_client_cert_der(&bad_cert_der, now + 60).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn x509_chain_verification_mldsa65_and_tpm_ek_vendor_ca_trust() -> Result<(), CryptoError> {
+        use aws_lc_rs::signature::{Ed25519KeyPair, PqdsaKeyPair};
+
+        let now = 1_765_000_000u64;
+        let rng = SystemRandom::new();
+
+        // 1. Root CA (ECDSA P-256, CA=true, pathlen=1)
+        let root_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|e| CryptoError::SigningFailed(format!("root keygen: {e}")))?;
+        let root_key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, root_pkcs8.as_ref())
+                .map_err(|e| CryptoError::SigningFailed(format!("root load: {e}")))?;
+        let mut ca_ku = KeyUsage::new(7);
+        ca_ku.set_key_cert_sign(true);
+        ca_ku.set_crl_sign(true);
+
+        let root_tbs = TbsCertificate {
+            version: ExplicitContextTag0(Version::V3),
+            serial_number: random_positive_serial()?,
+            signature: AlgorithmIdentifier::new_ecdsa_with_sha256(),
+            issuer: Name::new_common_name("Vendor-Root-CA"),
+            validity: Validity {
+                not_before: unix_to_asn1_time(now - 60)?,
+                not_after: unix_to_asn1_time(now + 86_400)?,
+            },
+            subject: Name::new_common_name("Vendor-Root-CA"),
+            subject_public_key_info: SubjectPublicKeyInfo::new_ec_key(
+                oids::secp256r1(),
+                BitString::with_bytes(root_key.public_key().as_ref().to_vec()),
+            ),
+            extensions: ExplicitContextTag3(Extensions(vec![
+                Extension::new_basic_constraints(true, 1),
+                Extension::new_key_usage(ca_ku.clone()),
+            ])),
+        };
+        let root_cert = sign_tbs_certificate(root_tbs, &root_key)?;
+        let root_der = picky_asn1_der::to_vec(&root_cert)
+            .map_err(|e| CryptoError::SigningFailed(format!("root encode: {e}")))?;
+
+        // Проверяем PEM-бандл парсер
+        let root_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            BASE64_STD.encode(&root_der)
+        );
+        let parsed_bundle = parse_pem_or_der_cert_bundle(root_pem.as_bytes())?;
+        assert_eq!(parsed_bundle, vec![root_der.clone()]);
+
+        // 2. Intermediate CA (CA=true, pathlen=0)
+        let int_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|e| CryptoError::SigningFailed(format!("int keygen: {e}")))?;
+        let int_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, int_pkcs8.as_ref())
+            .map_err(|e| CryptoError::SigningFailed(format!("int load: {e}")))?;
+        let int_tbs = TbsCertificate {
+            version: ExplicitContextTag0(Version::V3),
+            serial_number: random_positive_serial()?,
+            signature: AlgorithmIdentifier::new_ecdsa_with_sha256(),
+            issuer: Name::new_common_name("Vendor-Root-CA"),
+            validity: Validity {
+                not_before: unix_to_asn1_time(now - 60)?,
+                not_after: unix_to_asn1_time(now + 86_400)?,
+            },
+            subject: Name::new_common_name("Vendor-Intermediate-CA"),
+            subject_public_key_info: SubjectPublicKeyInfo::new_ec_key(
+                oids::secp256r1(),
+                BitString::with_bytes(int_key.public_key().as_ref().to_vec()),
+            ),
+            extensions: ExplicitContextTag3(Extensions(vec![
+                Extension::new_basic_constraints(true, 0),
+                Extension::new_key_usage(ca_ku),
+            ])),
+        };
+        let int_cert = sign_tbs_certificate(int_tbs, &root_key)?;
+        let int_der = picky_asn1_der::to_vec(&int_cert)
+            .map_err(|e| CryptoError::SigningFailed(format!("int encode: {e}")))?;
+
+        // 3. Leaf (ECDSA P-256) подписанный Intermediate -> валидная цепочка Root -> Int -> Leaf
+        let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|e| CryptoError::SigningFailed(format!("leaf keygen: {e}")))?;
+        let leaf_key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref())
+                .map_err(|e| CryptoError::SigningFailed(format!("leaf load: {e}")))?;
+        let leaf_tbs = TbsCertificate {
+            version: ExplicitContextTag0(Version::V3),
+            serial_number: random_positive_serial()?,
+            signature: AlgorithmIdentifier::new_ecdsa_with_sha256(),
+            issuer: Name::new_common_name("Vendor-Intermediate-CA"),
+            validity: Validity {
+                not_before: unix_to_asn1_time(now - 30)?,
+                not_after: unix_to_asn1_time(now + 3600)?,
+            },
+            subject: Name::new_common_name("TPM-EK-Leaf"),
+            subject_public_key_info: SubjectPublicKeyInfo::new_ec_key(
+                oids::secp256r1(),
+                BitString::with_bytes(leaf_key.public_key().as_ref().to_vec()),
+            ),
+            extensions: ExplicitContextTag3(Extensions(vec![Extension::new_basic_constraints(
+                false, None,
+            )])),
+        };
+        let leaf_cert = sign_tbs_certificate(leaf_tbs, &int_key)?;
+        let leaf_der = picky_asn1_der::to_vec(&leaf_cert)
+            .map_err(|e| CryptoError::SigningFailed(format!("leaf encode: {e}")))?;
+
+        assert!(
+            verify_x509_chain_to_trusted_roots(
+                &[&leaf_der, &int_der],
+                std::slice::from_ref(&root_der),
+                Some(now)
+            )
+            .is_ok()
+        );
+        // Просроченный момент времени отклоняется
+        assert!(
+            verify_x509_chain_to_trusted_roots(
+                &[&leaf_der, &int_der],
+                std::slice::from_ref(&root_der),
+                Some(now + 7200)
+            )
+            .is_err()
+        );
+        // Чужой корневой CA отклоняется
+        let other_ca = ManagementClientCa::generate("Untrusted-Root", now, 86_400)?;
+        assert!(
+            verify_x509_chain_to_trusted_roots(
+                &[&leaf_der, &int_der],
+                &[other_ca.ca_cert_der().to_vec()],
+                Some(now)
+            )
+            .is_err()
+        );
+
+        // 4. Самоподписанный leaf (имитация SPI/LPC interposer EK!) с совпадающим ключом строго отклоняется!
+        let self_leaf_tbs = TbsCertificate {
+            version: ExplicitContextTag0(Version::V3),
+            serial_number: random_positive_serial()?,
+            signature: AlgorithmIdentifier::new_ecdsa_with_sha256(),
+            issuer: Name::new_common_name("Interposer-Fake-EK"),
+            validity: Validity {
+                not_before: unix_to_asn1_time(now - 30)?,
+                not_after: unix_to_asn1_time(now + 3600)?,
+            },
+            subject: Name::new_common_name("Interposer-Fake-EK"),
+            subject_public_key_info: SubjectPublicKeyInfo::new_ec_key(
+                oids::secp256r1(),
+                BitString::with_bytes(leaf_key.public_key().as_ref().to_vec()),
+            ),
+            extensions: ExplicitContextTag3(Extensions(vec![Extension::new_basic_constraints(
+                false, None,
+            )])),
+        };
+        let self_leaf = sign_tbs_certificate(self_leaf_tbs, &leaf_key)?;
+        let self_leaf_der = picky_asn1_der::to_vec(&self_leaf)
+            .map_err(|e| CryptoError::SigningFailed(format!("self leaf encode: {e}")))?;
+
+        let mut ek_x = [0u8; 32];
+        let mut ek_y = [0u8; 32];
+        ek_x.copy_from_slice(&leaf_key.public_key().as_ref()[1..33]);
+        ek_y.copy_from_slice(&leaf_key.public_key().as_ref()[33..65]);
+        assert!(
+            crate::hsm::verify_tpm_ek_cert_against_roots(
+                &ek_x,
+                &ek_y,
+                &self_leaf_der,
+                std::slice::from_ref(&root_der),
+                now
+            )
+            .is_err()
+        );
+        // Пустой список Root CA при TOFU также отклоняется
+        assert!(
+            crate::hsm::verify_tpm_ek_cert_against_roots(&ek_x, &ek_y, &leaf_der, &[], now)
+                .is_err()
+        );
+        // Валидный EK-сертификат, подписанный напрямую доверенным CA производителя, проходит проверку
+        assert!(
+            crate::hsm::verify_tpm_ek_cert_against_roots(
+                &ek_x,
+                &ek_y,
+                &leaf_der,
+                std::slice::from_ref(&int_der),
+                now
+            )
+            .is_ok()
+        );
+
+        // 5. Проверка подписи Ed25519 и постквантового ML-DSA-65 CA в X.509 цепочке
+        let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|e| CryptoError::SigningFailed(format!("ed keygen: {e}")))?;
+        let ed_kp = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref())
+            .map_err(|e| CryptoError::SigningFailed(format!("ed load: {e}")))?;
+        let ed_ca_tbs = TbsCertificate {
+            version: ExplicitContextTag0(Version::V3),
+            serial_number: random_positive_serial()?,
+            signature: AlgorithmIdentifier::new_ed25519(),
+            issuer: Name::new_common_name("Ed25519-Root-CA"),
+            validity: Validity {
+                not_before: unix_to_asn1_time(now - 30)?,
+                not_after: unix_to_asn1_time(now + 3600)?,
+            },
+            subject: Name::new_common_name("Ed25519-Root-CA"),
+            subject_public_key_info: SubjectPublicKeyInfo::new_ed_key(
+                oids::ed25519(),
+                BitString::with_bytes(ed_kp.public_key().as_ref().to_vec()),
+            ),
+            extensions: ExplicitContextTag3(Extensions(vec![Extension::new_basic_constraints(
+                true, 0,
+            )])),
+        };
+        let ed_ca_tbs_der = picky_asn1_der::to_vec(&ed_ca_tbs)
+            .map_err(|e| CryptoError::SigningFailed(format!("ed ca tbs: {e}")))?;
+        let ed_ca_cert = Certificate {
+            tbs_certificate: ed_ca_tbs,
+            signature_algorithm: AlgorithmIdentifier::new_ed25519(),
+            signature_value: BitStringAsn1(BitString::with_bytes(
+                ed_kp.sign(&ed_ca_tbs_der).as_ref().to_vec(),
+            )),
+        };
+        let ed_ca_der = picky_asn1_der::to_vec(&ed_ca_cert)
+            .map_err(|e| CryptoError::SigningFailed(format!("ed ca encode: {e}")))?;
+
+        let pq_kp = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .map_err(|e| CryptoError::SigningFailed(format!("mldsa keygen: {e}")))?;
+        let pq_leaf_tbs = TbsCertificate {
+            version: ExplicitContextTag0(Version::V3),
+            serial_number: random_positive_serial()?,
+            signature: AlgorithmIdentifier::new_ed25519(),
+            issuer: Name::new_common_name("Ed25519-Root-CA"),
+            validity: Validity {
+                not_before: unix_to_asn1_time(now - 30)?,
+                not_after: unix_to_asn1_time(now + 3600)?,
+            },
+            subject: Name::new_common_name("PQ-Leaf"),
+            subject_public_key_info: SubjectPublicKeyInfo {
+                algorithm: AlgorithmIdentifier::new_mldsa_65(),
+                subject_public_key: PublicKey::Mldsa(
+                    BitString::with_bytes(pq_kp.public_key().as_ref().to_vec()).into(),
+                ),
+            },
+            extensions: ExplicitContextTag3(Extensions(vec![Extension::new_basic_constraints(
+                false, None,
+            )])),
+        };
+        let pq_leaf_tbs_der = picky_asn1_der::to_vec(&pq_leaf_tbs)
+            .map_err(|e| CryptoError::SigningFailed(format!("pq leaf tbs: {e}")))?;
+        let pq_leaf_cert = Certificate {
+            tbs_certificate: pq_leaf_tbs,
+            signature_algorithm: AlgorithmIdentifier::new_ed25519(),
+            signature_value: BitStringAsn1(BitString::with_bytes(
+                ed_kp.sign(&pq_leaf_tbs_der).as_ref().to_vec(),
+            )),
+        };
+        let pq_leaf_der = picky_asn1_der::to_vec(&pq_leaf_cert)
+            .map_err(|e| CryptoError::SigningFailed(format!("pq leaf encode: {e}")))?;
+
+        assert!(
+            verify_x509_chain_to_trusted_roots(&[&pq_leaf_der], &[ed_ca_der], Some(now)).is_ok()
+        );
         Ok(())
     }
 }

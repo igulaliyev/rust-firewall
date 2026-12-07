@@ -5,13 +5,14 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
-use policy_ir::CtRuleLabel;
+use policy_ir::{CtRuleLabel, IpIntervalSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::NetlinkError;
-use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas};
+use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf, iter_nlas_lazy};
 use crate::uapi::{
-    AF_INET, AF_INET6, CTA_ID, CTA_IP_V4_DST, CTA_IP_V4_SRC, CTA_IP_V6_DST, CTA_IP_V6_SRC,
+    AF_INET, AF_INET6, CTA_COUNTERS_BYTES, CTA_COUNTERS_ORIG, CTA_COUNTERS_PACKETS,
+    CTA_COUNTERS_REPLY, CTA_ID, CTA_IP_V4_DST, CTA_IP_V4_SRC, CTA_IP_V6_DST, CTA_IP_V6_SRC,
     CTA_LABELS, CTA_MARK, CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_PROTOINFO,
     CTA_PROTOINFO_TCP, CTA_PROTOINFO_TCP_FLAGS_ORIGINAL, CTA_PROTOINFO_TCP_FLAGS_REPLY,
     CTA_PROTOINFO_TCP_STATE, CTA_STATUS, CTA_TIMEOUT, CTA_TUPLE_IP, CTA_TUPLE_ORIG,
@@ -39,9 +40,122 @@ pub struct ConntrackEntrySummary {
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
     pub tcp_state: Option<u8>,
+    #[serde(default)]
+    pub orig_packets: u64,
+    #[serde(default)]
+    pub orig_bytes: u64,
+    #[serde(default)]
+    pub reply_packets: u64,
+    #[serde(default)]
+    pub reply_bytes: u64,
     pub tuple_orig_raw: Vec<u8>,
     pub tuple_reply_raw: Vec<u8>,
     pub zone_raw: Option<Vec<u8>>,
+}
+
+impl ConntrackEntrySummary {
+    /// Декодирует идентификатор conntrack-зоны из `CTA_ZONE` (`u16` BE).
+    #[must_use]
+    pub fn zone_id(&self) -> Option<u16> {
+        let z = self.zone_raw.as_deref()?;
+        if z.len() == 2 {
+            Some(u16::from_be_bytes([z[0], z[1]]))
+        } else {
+            None
+        }
+    }
+
+    /// Декодирует 128-бит `CtRuleLabel` (`uid`, `gen`) из `CTA_LABELS`.
+    #[must_use]
+    pub fn decoded_ct_label(&self) -> Option<CtRuleLabel> {
+        let arr = self.labels?;
+        let lbl = CtRuleLabel::from_be_bytes(arr);
+        if lbl.rule_uid == 0 && lbl.rule_gen == 0 {
+            None
+        } else {
+            Some(lbl)
+        }
+    }
+}
+
+/// Структурированный фильтр поиска и хирургического обрыва активных сессий `conntrack`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConntrackFilterSpec {
+    #[serde(default)]
+    pub ct_id: Option<u32>,
+    #[serde(default)]
+    pub src_cidr: Option<IpNet>,
+    #[serde(default)]
+    pub dst_cidr: Option<IpNet>,
+    #[serde(default)]
+    pub l4_proto: Option<u8>,
+    #[serde(default)]
+    pub src_port: Option<u16>,
+    #[serde(default)]
+    pub dst_port: Option<u16>,
+    #[serde(default)]
+    pub mark: Option<u32>,
+}
+
+impl ConntrackFilterSpec {
+    #[must_use]
+    pub const fn has_any_selector(&self) -> bool {
+        self.ct_id.is_some()
+            || self.src_cidr.is_some()
+            || self.dst_cidr.is_some()
+            || self.l4_proto.is_some()
+            || self.src_port.is_some()
+            || self.dst_port.is_some()
+            || self.mark.is_some()
+    }
+
+    #[must_use]
+    pub fn matches_entry(&self, entry: &ConntrackEntrySummary) -> bool {
+        if let Some(id) = self.ct_id
+            && entry.ct_id != Some(id)
+        {
+            return false;
+        }
+        if let Some(net) = self.src_cidr {
+            let hit = [entry.src_ip, entry.reply_dst_ip]
+                .into_iter()
+                .flatten()
+                .any(|ip| net.contains(&ip));
+            if !hit {
+                return false;
+            }
+        }
+        if let Some(net) = self.dst_cidr {
+            let hit = [entry.dst_ip, entry.reply_src_ip]
+                .into_iter()
+                .flatten()
+                .any(|ip| net.contains(&ip));
+            if !hit {
+                return false;
+            }
+        }
+        if let Some(proto) = self.l4_proto
+            && entry.l4_proto != Some(proto)
+        {
+            return false;
+        }
+        if let Some(sp) = self.src_port
+            && entry.src_port != Some(sp)
+        {
+            return false;
+        }
+        if let Some(dp) = self.dst_port
+            && entry.dst_port != Some(dp)
+        {
+            return false;
+        }
+        if let Some(m) = self.mark
+            && entry.mark != Some(m)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// Клиент `NFNL_SUBSYS_CTNETLINK` (без `libnetfilter_conntrack` и без вызова `conntrack` CLI).
@@ -78,6 +192,50 @@ impl CtNetlinkClient {
         Ok(entries)
     }
 
+    /// Возвращает отфильтрованные сессии `conntrack` (`AF_INET` + `AF_INET6`) для UI Conntrack Explorer
+    /// (включая `SYN_SENT`/`TIME_WAIT`/UDP/ICMP; очищает сырые `tuple_*_raw` для компактного IPC).
+    pub fn query_entries(
+        &mut self,
+        filter: &ConntrackFilterSpec,
+        max_entries: usize,
+    ) -> Result<(usize, Vec<ConntrackEntrySummary>), NetlinkError> {
+        let cap = max_entries.clamp(1, 1000);
+        let mut total_matched = 0usize;
+        let mut out = Vec::with_capacity(cap.min(256));
+        for family in [AF_INET, AF_INET6] {
+            let entries = match self.dump_entries(family) {
+                Ok(v) => v,
+                Err(_) if family == AF_INET6 => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            for mut entry in entries {
+                if !filter.matches_entry(&entry) {
+                    continue;
+                }
+                total_matched += 1;
+                if out.len() < cap {
+                    entry.tuple_orig_raw.clear();
+                    entry.tuple_reply_raw.clear();
+                    out.push(entry);
+                }
+            }
+        }
+        Ok((total_matched, out))
+    }
+
+    /// Хирургически удаляет сессии `conntrack`, совпадающие с `filter` (fail-closed: пустой фильтр запрещён!).
+    pub fn delete_by_filter(
+        &mut self,
+        filter: &ConntrackFilterSpec,
+    ) -> Result<usize, NetlinkError> {
+        if !filter.has_any_selector() {
+            return Err(NetlinkError::CompileError(
+                "удаление conntrack-сессий требует минимум один сужающий фильтр".to_owned(),
+            ));
+        }
+        self.delete_matching(|entry| filter.matches_entry(entry))
+    }
+
     /// Удаляет все активные conntrack-сессии, помеченные одной из меток `labels` (`RULE-05` / `revoke_mode: immediate`).
     pub fn delete_by_ct_labels(&mut self, labels: &[CtRuleLabel]) -> Result<usize, NetlinkError> {
         if labels.is_empty() {
@@ -112,10 +270,12 @@ impl CtNetlinkClient {
     }
 
     /// Удаляет активные сессии, чей `orig` или `reply` IP (`src`/`dst`, включая DNAT-цели!) попадает в `cidrs`.
+    /// Использует `IpIntervalSet` (`O(N log M)`) и многосообщенческий батчинг Netlink (`<= 512` сообщений на `sendto`).
     pub fn delete_by_cidrs(&mut self, cidrs: &[IpNet]) -> Result<usize, NetlinkError> {
         if cidrs.is_empty() {
             return Ok(0);
         }
+        let interval_set = IpIntervalSet::from_ip_nets(cidrs);
         self.delete_matching(|entry| {
             [
                 entry.src_ip,
@@ -125,7 +285,7 @@ impl CtNetlinkClient {
             ]
             .into_iter()
             .flatten()
-            .any(|ip| cidrs.iter().any(|c| c.contains(&ip)))
+            .any(|ip| interval_set.contains(ip))
         })
     }
 
@@ -133,34 +293,43 @@ impl CtNetlinkClient {
         &mut self,
         predicate: impl Fn(&ConntrackEntrySummary) -> bool,
     ) -> Result<usize, NetlinkError> {
+        const CT_DELETE_BATCH_CHUNK: usize = 512;
         let mut deleted = 0usize;
         for family in [AF_INET, AF_INET6] {
             let entries = self.dump_entries(family)?;
-            for entry in entries {
-                if !predicate(&entry) || entry.tuple_orig_raw.is_empty() {
-                    continue;
-                }
+            let matched: Vec<ConntrackEntrySummary> = entries
+                .into_iter()
+                .filter(|entry| predicate(entry) && !entry.tuple_orig_raw.is_empty())
+                .collect();
+            for chunk in matched.chunks(CT_DELETE_BATCH_CHUNK) {
                 let mut buf = NlBuf::new();
-                let seq = self.sock.next_seq();
-                let m = buf.begin_nlmsg(
-                    nfnl_msg_type(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE),
-                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
-                    seq,
-                );
-                buf.push_nfgenmsg(entry.family, NFNETLINK_V0, 0);
-                buf.attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &entry.tuple_orig_raw);
-                if let Some(id) = entry.ct_id {
-                    buf.attr_be32(CTA_ID, id);
+                let mut last_start = 0usize;
+                let mut last_seq = 0u32;
+                for entry in chunk {
+                    let seq = self.sock.next_seq();
+                    let m = buf.begin_nlmsg(
+                        nfnl_msg_type(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE),
+                        NLM_F_REQUEST,
+                        seq,
+                    );
+                    buf.push_nfgenmsg(entry.family, NFNETLINK_V0, 0);
+                    buf.attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &entry.tuple_orig_raw);
+                    if let Some(id) = entry.ct_id {
+                        buf.attr_be32(CTA_ID, id);
+                    }
+                    if let Some(z) = &entry.zone_raw {
+                        buf.attr(CTA_ZONE, z);
+                    }
+                    buf.end_nlmsg(m);
+                    last_start = m;
+                    last_seq = seq;
                 }
-                if let Some(z) = &entry.zone_raw {
-                    buf.attr(CTA_ZONE, z);
-                }
-                buf.end_nlmsg(m);
-
-                match self.sock.transact_ack(buf.as_slice(), &[seq]) {
-                    Ok(()) => deleted += 1,
-                    Err(NetlinkError::KernelAck { code: -2, .. }) => {}
-                    Err(e) => return Err(e),
+                if !chunk.is_empty() {
+                    buf.enable_ack_on_nlmsg(last_start);
+                    let missing =
+                        self.sock
+                            .transact_multi_msg_ack(buf.as_slice(), last_seq, Some(-2))?;
+                    deleted += chunk.len().saturating_sub(missing);
                 }
             }
         }
@@ -183,85 +352,363 @@ impl CtNetlinkClient {
             Err(e) => Err(e),
         }
     }
+
+    /// Пакетно инжектирует отфильтрованные HA-записи `conntrack` чанками до 512 `IPCTNL_MSG_CT_NEW`
+    /// сообщений за один `sendto()` (без `NFNL_MSG_BATCH_BEGIN`, который для `ctnetlink` даёт `-EOPNOTSUPP`).
+    pub fn inject_ha_promoted_batch(
+        &mut self,
+        items: &[(&ConntrackEntrySummary, u32, bool)],
+    ) -> Result<usize, NetlinkError> {
+        const CT_PROMOTE_BATCH_CHUNK: usize = 512;
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut injected = 0usize;
+        for chunk in items.chunks(CT_PROMOTE_BATCH_CHUNK) {
+            let mut buf = NlBuf::new();
+            let mut last_start = 0usize;
+            let mut last_seq = 0u32;
+            for &(entry, sanitized_mark, set_tcp_be_liberal) in chunk {
+                let seq = self.sock.next_seq();
+                last_start = append_ha_promote_ct_new_msg(
+                    &mut buf,
+                    entry,
+                    sanitized_mark,
+                    set_tcp_be_liberal,
+                    seq,
+                    false,
+                )?;
+                last_seq = seq;
+            }
+            if !chunk.is_empty() {
+                buf.enable_ack_on_nlmsg(last_start);
+                let _existed =
+                    self.sock
+                        .transact_multi_msg_ack(buf.as_slice(), last_seq, Some(-17))?;
+                injected += chunk.len();
+            }
+        }
+        Ok(injected)
+    }
+}
+
+/// Канонически провалидированный 5-кортеж `ctnetlink` (`CTA_TUPLE_IP` + `CTA_TUPLE_PROTO`),
+/// исключающий NLA-smuggling (подмену семейства, дубликаты, `CTA_TUPLE_ZONE` и лишние атрибуты).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedCtTuple {
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    pub l4_proto: u8,
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
+/// Строгий разбор и валидация сырого NLA-кортежа `CTA_TUPLE_ORIG` / `CTA_TUPLE_REPLY`.
+/// Допускает исключительно ровно один `CTA_TUPLE_IP` (строго соответствующий `family`) и один `CTA_TUPLE_PROTO`
+/// с ровно одним `CTA_PROTO_NUM`, `CTA_PROTO_SRC_PORT` и `CTA_PROTO_DST_PORT`; любые дубликаты,
+/// несовпадающие семейства, `CTA_TUPLE_ZONE` и неизвестные NLA немедленно отклоняются!
+pub fn parse_tuple_strict(family: u8, tuple_raw: &[u8]) -> Result<ValidatedCtTuple, NetlinkError> {
+    if family != AF_INET && family != AF_INET6 {
+        return Err(NetlinkError::CompileError(format!(
+            "неподдерживаемое семейство адресов в HA promote: {family}"
+        )));
+    }
+    if tuple_raw.is_empty() {
+        return Err(NetlinkError::CompileError(
+            "пустой NLA-кортеж в HA promote".to_owned(),
+        ));
+    }
+    let nlas = iter_nlas_lazy(tuple_raw)?;
+    let mut ip_payload: Option<&[u8]> = None;
+    let mut proto_payload: Option<&[u8]> = None;
+
+    for a in nlas {
+        match a.attr_type {
+            CTA_TUPLE_IP => {
+                if ip_payload.is_some() {
+                    return Err(NetlinkError::CompileError(
+                        "дубликат CTA_TUPLE_IP в кортеже HA promote".to_owned(),
+                    ));
+                }
+                ip_payload = Some(a.payload);
+            }
+            CTA_TUPLE_PROTO => {
+                if proto_payload.is_some() {
+                    return Err(NetlinkError::CompileError(
+                        "дубликат CTA_TUPLE_PROTO в кортеже HA promote".to_owned(),
+                    ));
+                }
+                proto_payload = Some(a.payload);
+            }
+            other => {
+                return Err(NetlinkError::CompileError(format!(
+                    "запрещённый NLA-атрибут ({other}) внутри кортежа HA promote"
+                )));
+            }
+        }
+    }
+
+    let ip_raw = ip_payload.ok_or_else(|| {
+        NetlinkError::CompileError("отсутствует CTA_TUPLE_IP в кортеже HA promote".to_owned())
+    })?;
+    let proto_raw = proto_payload.ok_or_else(|| {
+        NetlinkError::CompileError("отсутствует CTA_TUPLE_PROTO в кортеже HA promote".to_owned())
+    })?;
+
+    let mut src_ip: Option<IpAddr> = None;
+    let mut dst_ip: Option<IpAddr> = None;
+    for ia in iter_nlas_lazy(ip_raw)? {
+        match (family, ia.attr_type) {
+            (AF_INET, CTA_IP_V4_SRC) => {
+                if src_ip.is_some() || ia.payload.len() != 4 {
+                    return Err(NetlinkError::CompileError(
+                        "некорректный или дублирующийся CTA_IP_V4_SRC".to_owned(),
+                    ));
+                }
+                src_ip = Some(IpAddr::V4(Ipv4Addr::new(
+                    ia.payload[0],
+                    ia.payload[1],
+                    ia.payload[2],
+                    ia.payload[3],
+                )));
+            }
+            (AF_INET, CTA_IP_V4_DST) => {
+                if dst_ip.is_some() || ia.payload.len() != 4 {
+                    return Err(NetlinkError::CompileError(
+                        "некорректный или дублирующийся CTA_IP_V4_DST".to_owned(),
+                    ));
+                }
+                dst_ip = Some(IpAddr::V4(Ipv4Addr::new(
+                    ia.payload[0],
+                    ia.payload[1],
+                    ia.payload[2],
+                    ia.payload[3],
+                )));
+            }
+            (AF_INET6, CTA_IP_V6_SRC) => {
+                if src_ip.is_some() || ia.payload.len() != 16 {
+                    return Err(NetlinkError::CompileError(
+                        "некорректный или дублирующийся CTA_IP_V6_SRC".to_owned(),
+                    ));
+                }
+                let mut b = [0u8; 16];
+                b.copy_from_slice(ia.payload);
+                src_ip = Some(IpAddr::V6(Ipv6Addr::from(b)));
+            }
+            (AF_INET6, CTA_IP_V6_DST) => {
+                if dst_ip.is_some() || ia.payload.len() != 16 {
+                    return Err(NetlinkError::CompileError(
+                        "некорректный или дублирующийся CTA_IP_V6_DST".to_owned(),
+                    ));
+                }
+                let mut b = [0u8; 16];
+                b.copy_from_slice(ia.payload);
+                dst_ip = Some(IpAddr::V6(Ipv6Addr::from(b)));
+            }
+            (_, other) => {
+                return Err(NetlinkError::CompileError(format!(
+                    "недопустимый или несовпадающий с семейством ({family}) NLA-атрибут IP ({other})"
+                )));
+            }
+        }
+    }
+
+    let mut l4_proto: Option<u8> = None;
+    let mut src_port: Option<u16> = None;
+    let mut dst_port: Option<u16> = None;
+    for pa in iter_nlas_lazy(proto_raw)? {
+        match pa.attr_type {
+            CTA_PROTO_NUM => {
+                if l4_proto.is_some() || pa.payload.len() != 1 {
+                    return Err(NetlinkError::CompileError(
+                        "некорректный или дублирующийся CTA_PROTO_NUM".to_owned(),
+                    ));
+                }
+                l4_proto = Some(pa.payload[0]);
+            }
+            CTA_PROTO_SRC_PORT => {
+                if src_port.is_some() || pa.payload.len() != 2 {
+                    return Err(NetlinkError::CompileError(
+                        "некорректный или дублирующийся CTA_PROTO_SRC_PORT".to_owned(),
+                    ));
+                }
+                src_port = Some(u16::from_be_bytes([pa.payload[0], pa.payload[1]]));
+            }
+            CTA_PROTO_DST_PORT => {
+                if dst_port.is_some() || pa.payload.len() != 2 {
+                    return Err(NetlinkError::CompileError(
+                        "некорректный или дублирующийся CTA_PROTO_DST_PORT".to_owned(),
+                    ));
+                }
+                dst_port = Some(u16::from_be_bytes([pa.payload[0], pa.payload[1]]));
+            }
+            other => {
+                return Err(NetlinkError::CompileError(format!(
+                    "запрещённый NLA-атрибут ({other}) внутри CTA_TUPLE_PROTO"
+                )));
+            }
+        }
+    }
+
+    let src_ip = src_ip.ok_or_else(|| {
+        NetlinkError::CompileError("отсутствует src_ip в CTA_TUPLE_IP".to_owned())
+    })?;
+    let dst_ip = dst_ip.ok_or_else(|| {
+        NetlinkError::CompileError("отсутствует dst_ip в CTA_TUPLE_IP".to_owned())
+    })?;
+    let l4_proto = l4_proto.ok_or_else(|| {
+        NetlinkError::CompileError("отсутствует CTA_PROTO_NUM в CTA_TUPLE_PROTO".to_owned())
+    })?;
+    let src_port = src_port.ok_or_else(|| {
+        NetlinkError::CompileError("отсутствует CTA_PROTO_SRC_PORT в CTA_TUPLE_PROTO".to_owned())
+    })?;
+    let dst_port = dst_port.ok_or_else(|| {
+        NetlinkError::CompileError("отсутствует CTA_PROTO_DST_PORT в CTA_TUPLE_PROTO".to_owned())
+    })?;
+
+    Ok(ValidatedCtTuple {
+        src_ip,
+        dst_ip,
+        l4_proto,
+        src_port,
+        dst_port,
+    })
+}
+
+/// Канонически кодирует провалидированный 5-кортеж в байты вложенного NLA `CTA_TUPLE_ORIG` / `CTA_TUPLE_REPLY`.
+#[must_use]
+pub fn encode_canonical_ct_tuple(t: &ValidatedCtTuple) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    buf.nested(CTA_TUPLE_IP, |ip| match (t.src_ip, t.dst_ip) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            ip.attr(CTA_IP_V4_SRC, &s.octets());
+            ip.attr(CTA_IP_V4_DST, &d.octets());
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            ip.attr(CTA_IP_V6_SRC, &s.octets());
+            ip.attr(CTA_IP_V6_DST, &d.octets());
+        }
+        _ => {}
+    });
+    buf.nested(CTA_TUPLE_PROTO, |pr| {
+        pr.attr_u8(CTA_PROTO_NUM, t.l4_proto);
+        pr.attr_be16(CTA_PROTO_SRC_PORT, t.src_port);
+        pr.attr_be16(CTA_PROTO_DST_PORT, t.dst_port);
+    });
+    buf.into_vec()
 }
 
 /// Собирает бинарное сообщение `IPCTNL_MSG_CT_NEW` для HA promote (используется и в живом ядре, и в unit-тестах).
-/// Валидирует структуру сырых кортежей `CTA_TUPLE_ORIG` и `CTA_TUPLE_REPLY` на соответствие заявленным IP-адресам
-/// (исключает инъекцию произвольных Netlink-атрибутов в обход санитарного фильтра HA).
+/// Строго парсит оба кортежа и пересобирает `CTA_TUPLE_ORIG`/`CTA_TUPLE_REPLY` заново из `ValidatedCtTuple`
+/// (полностью исключает NLA-smuggling в обход санитарного фильтра HA).
 pub fn build_ha_promote_ct_new_msg(
     entry: &ConntrackEntrySummary,
     sanitized_mark: u32,
     set_tcp_be_liberal: bool,
     seq: u32,
 ) -> Result<Vec<u8>, NetlinkError> {
-    if entry.tuple_orig_raw.is_empty() || entry.tuple_reply_raw.is_empty() {
-        return Err(NetlinkError::CompileError(
-            "HA promote требует оба кортежа CTA_TUPLE_ORIG и CTA_TUPLE_REPLY".to_owned(),
-        ));
-    }
-    let (mut raw_orig_src, mut raw_orig_dst, mut raw_orig_p, mut _p1, mut _p2) =
-        (None, None, None, None, None);
-    let (mut raw_rep_src, mut raw_rep_dst, mut _rp, mut _p3, mut _p4) =
-        (None, None, None, None, None);
-    if iter_nlas(&entry.tuple_orig_raw).is_err() || iter_nlas(&entry.tuple_reply_raw).is_err() {
-        return Err(NetlinkError::CompileError(
-            "повреждённые сырые NLA-кортежи в HA promote".to_owned(),
-        ));
-    }
-    parse_tuple_fields(
-        &entry.tuple_orig_raw,
-        &mut raw_orig_src,
-        &mut raw_orig_dst,
-        &mut raw_orig_p,
-        &mut _p1,
-        &mut _p2,
-    );
-    parse_tuple_fields(
-        &entry.tuple_reply_raw,
-        &mut raw_rep_src,
-        &mut raw_rep_dst,
-        &mut _rp,
-        &mut _p3,
-        &mut _p4,
-    );
-    // Если в сырых кортежах присутствуют IP, они обязаны совпадать с проверенными полями ConntrackEntrySummary
-    if let (Some(decl), Some(raw)) = (entry.src_ip, raw_orig_src)
-        && decl != raw
-    {
-        return Err(NetlinkError::CompileError(
-            "несовпадение src_ip и сырого CTA_TUPLE_ORIG при HA promote".to_owned(),
-        ));
-    }
-    if let (Some(decl), Some(raw)) = (entry.dst_ip, raw_orig_dst)
-        && decl != raw
-    {
-        return Err(NetlinkError::CompileError(
-            "несовпадение dst_ip и сырого CTA_TUPLE_ORIG при HA promote".to_owned(),
-        ));
-    }
-    if let (Some(decl), Some(raw)) = (entry.reply_src_ip, raw_rep_src)
-        && decl != raw
-    {
-        return Err(NetlinkError::CompileError(
-            "несовпадение reply_src_ip и сырого CTA_TUPLE_REPLY при HA promote".to_owned(),
-        ));
-    }
-    if let (Some(decl), Some(raw)) = (entry.reply_dst_ip, raw_rep_dst)
-        && decl != raw
-    {
-        return Err(NetlinkError::CompileError(
-            "несовпадение reply_dst_ip и сырого CTA_TUPLE_REPLY при HA promote".to_owned(),
-        ));
-    }
     let mut buf = NlBuf::new();
+    append_ha_promote_ct_new_msg(
+        &mut buf,
+        entry,
+        sanitized_mark,
+        set_tcp_be_liberal,
+        seq,
+        true,
+    )?;
+    Ok(buf.into_vec())
+}
+
+fn append_ha_promote_ct_new_msg(
+    buf: &mut NlBuf,
+    entry: &ConntrackEntrySummary,
+    sanitized_mark: u32,
+    set_tcp_be_liberal: bool,
+    seq: u32,
+    with_ack: bool,
+) -> Result<usize, NetlinkError> {
+    let orig = parse_tuple_strict(entry.family, &entry.tuple_orig_raw)?;
+    let reply = parse_tuple_strict(entry.family, &entry.tuple_reply_raw)?;
+    if orig.l4_proto != reply.l4_proto {
+        return Err(NetlinkError::CompileError(
+            "несовпадение l4_proto между orig и reply кортежами HA promote".to_owned(),
+        ));
+    }
+    if let Some(decl) = entry.src_ip
+        && decl != orig.src_ip
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение src_ip и CTA_TUPLE_ORIG при HA promote".to_owned(),
+        ));
+    }
+    if let Some(decl) = entry.dst_ip
+        && decl != orig.dst_ip
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение dst_ip и CTA_TUPLE_ORIG при HA promote".to_owned(),
+        ));
+    }
+    if let Some(decl) = entry.reply_src_ip
+        && decl != reply.src_ip
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение reply_src_ip и CTA_TUPLE_REPLY при HA promote".to_owned(),
+        ));
+    }
+    if let Some(decl) = entry.reply_dst_ip
+        && decl != reply.dst_ip
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение reply_dst_ip и CTA_TUPLE_REPLY при HA promote".to_owned(),
+        ));
+    }
+    if let Some(decl) = entry.l4_proto
+        && decl != orig.l4_proto
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение l4_proto и CTA_TUPLE_ORIG при HA promote".to_owned(),
+        ));
+    }
+    if let Some(decl) = entry.src_port
+        && decl != orig.src_port
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение src_port и CTA_TUPLE_ORIG при HA promote".to_owned(),
+        ));
+    }
+    if let Some(decl) = entry.dst_port
+        && decl != orig.dst_port
+    {
+        return Err(NetlinkError::CompileError(
+            "несовпадение dst_port и CTA_TUPLE_ORIG при HA promote".to_owned(),
+        ));
+    }
+    let validated_zone: Option<u16> = match &entry.zone_raw {
+        None => None,
+        Some(z) if z.len() == 2 => Some(u16::from_be_bytes([z[0], z[1]])),
+        Some(_) => {
+            return Err(NetlinkError::CompileError(
+                "некорректный размер CTA_ZONE в HA promote (ожидалось 2 байта)".to_owned(),
+            ));
+        }
+    };
+
+    let canonical_orig = encode_canonical_ct_tuple(&orig);
+    let canonical_reply = encode_canonical_ct_tuple(&reply);
+
+    let flags = if with_ack {
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE
+    } else {
+        NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE
+    };
     let m = buf.begin_nlmsg(
         nfnl_msg_type(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_NEW),
-        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        flags,
         seq,
     );
     buf.push_nfgenmsg(entry.family, NFNETLINK_V0, 0);
-    buf.attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &entry.tuple_orig_raw);
-    buf.attr(CTA_TUPLE_REPLY | NLA_F_NESTED, &entry.tuple_reply_raw);
+    buf.attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &canonical_orig);
+    buf.attr(CTA_TUPLE_REPLY | NLA_F_NESTED, &canonical_reply);
     buf.attr_be32(
         CTA_STATUS,
         entry
@@ -276,10 +723,10 @@ pub fn build_ha_promote_ct_new_msg(
     if let Some(lbl) = entry.labels {
         buf.attr(CTA_LABELS, &lbl);
     }
-    if let Some(z) = &entry.zone_raw {
-        buf.attr(CTA_ZONE, z);
+    if let Some(zone_id) = validated_zone {
+        buf.attr_be16(CTA_ZONE, zone_id);
     }
-    if entry.l4_proto == Some(6) {
+    if orig.l4_proto == 6 {
         let tcp_state = entry.tcp_state.unwrap_or(TCP_CONNTRACK_ESTABLISHED);
         buf.nested(CTA_PROTOINFO, |pi| {
             pi.nested(CTA_PROTOINFO_TCP, |tcp| {
@@ -294,7 +741,123 @@ pub fn build_ha_promote_ct_new_msg(
         });
     }
     buf.end_nlmsg(m);
-    Ok(buf.into_vec())
+    Ok(m)
+}
+
+/// Zero-alloc парсер атрибута `NFQA_CT` для горячего пути `NFQUEUE`: извлекает только поля
+/// `ct_id`, `mark`, `status` и `CTA_TUPLE_ORIG` без копирования сырых `tuple_*_raw` и `zone_raw`.
+#[must_use]
+pub(crate) fn parse_nfq_ct_summary(family: u8, nlas_raw: &[u8]) -> Option<ConntrackEntrySummary> {
+    let nlas = iter_nlas_lazy(nlas_raw).ok()?;
+    let mut ct_id = None;
+    let mut mark = None;
+    let mut status = None;
+    let mut l4_proto = None;
+    let mut src_ip = None;
+    let mut dst_ip = None;
+    let mut src_port = None;
+    let mut dst_port = None;
+
+    for attr in nlas {
+        match attr.attr_type {
+            CTA_TUPLE_ORIG => {
+                parse_tuple_fields(
+                    attr.payload,
+                    &mut src_ip,
+                    &mut dst_ip,
+                    &mut l4_proto,
+                    &mut src_port,
+                    &mut dst_port,
+                );
+            }
+            CTA_ID if attr.payload.len() == 4 => {
+                ct_id = Some(u32::from_be_bytes([
+                    attr.payload[0],
+                    attr.payload[1],
+                    attr.payload[2],
+                    attr.payload[3],
+                ]));
+            }
+            CTA_MARK if attr.payload.len() == 4 => {
+                mark = Some(u32::from_be_bytes([
+                    attr.payload[0],
+                    attr.payload[1],
+                    attr.payload[2],
+                    attr.payload[3],
+                ]));
+            }
+            CTA_STATUS if attr.payload.len() == 4 => {
+                status = Some(u32::from_be_bytes([
+                    attr.payload[0],
+                    attr.payload[1],
+                    attr.payload[2],
+                    attr.payload[3],
+                ]));
+            }
+            _ => {}
+        }
+    }
+
+    Some(ConntrackEntrySummary {
+        family,
+        ct_id,
+        labels: None,
+        mark,
+        status,
+        timeout_secs: None,
+        l4_proto,
+        src_ip,
+        dst_ip,
+        reply_src_ip: None,
+        reply_dst_ip: None,
+        src_port,
+        dst_port,
+        tcp_state: None,
+        orig_packets: 0,
+        orig_bytes: 0,
+        reply_packets: 0,
+        reply_bytes: 0,
+        tuple_orig_raw: Vec::new(),
+        tuple_reply_raw: Vec::new(),
+        zone_raw: None,
+    })
+}
+
+fn parse_ct_counters(payload: &[u8]) -> (u64, u64) {
+    let mut packets = 0u64;
+    let mut bytes = 0u64;
+    if let Ok(nlas) = iter_nlas_lazy(payload) {
+        for a in nlas {
+            match a.attr_type {
+                CTA_COUNTERS_PACKETS if a.payload.len() == 8 => {
+                    packets = u64::from_be_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                        a.payload[4],
+                        a.payload[5],
+                        a.payload[6],
+                        a.payload[7],
+                    ]);
+                }
+                CTA_COUNTERS_BYTES if a.payload.len() == 8 => {
+                    bytes = u64::from_be_bytes([
+                        a.payload[0],
+                        a.payload[1],
+                        a.payload[2],
+                        a.payload[3],
+                        a.payload[4],
+                        a.payload[5],
+                        a.payload[6],
+                        a.payload[7],
+                    ]);
+                }
+                _ => {}
+            }
+        }
+    }
+    (packets, bytes)
 }
 
 #[must_use]
@@ -303,7 +866,7 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
         return None;
     }
     let family = payload_with_nfgenmsg[0];
-    let nlas = iter_nlas(&payload_with_nfgenmsg[4..]).ok()?;
+    let nlas = iter_nlas_lazy(&payload_with_nfgenmsg[4..]).ok()?;
     let mut ct_id = None;
     let mut labels = None;
     let mut mark = None;
@@ -320,6 +883,10 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
     let mut src_port = None;
     let mut dst_port = None;
     let mut tcp_state = None;
+    let mut orig_packets = 0u64;
+    let mut orig_bytes = 0u64;
+    let mut reply_packets = 0u64;
+    let mut reply_bytes = 0u64;
 
     for attr in nlas {
         match attr.attr_type {
@@ -381,10 +948,10 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
                 ]));
             }
             CTA_PROTOINFO => {
-                if let Ok(pi_nlas) = iter_nlas(attr.payload) {
+                if let Ok(pi_nlas) = iter_nlas_lazy(attr.payload) {
                     for pa in pi_nlas {
                         if pa.attr_type == CTA_PROTOINFO_TCP
-                            && let Ok(tcp_nlas) = iter_nlas(pa.payload)
+                            && let Ok(tcp_nlas) = iter_nlas_lazy(pa.payload)
                         {
                             for ta in tcp_nlas {
                                 if ta.attr_type == CTA_PROTOINFO_TCP_STATE && !ta.payload.is_empty()
@@ -395,6 +962,16 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
                         }
                     }
                 }
+            }
+            CTA_COUNTERS_ORIG => {
+                let (p, b) = parse_ct_counters(attr.payload);
+                orig_packets = p;
+                orig_bytes = b;
+            }
+            CTA_COUNTERS_REPLY => {
+                let (p, b) = parse_ct_counters(attr.payload);
+                reply_packets = p;
+                reply_bytes = b;
             }
             CTA_LABELS if attr.payload.len() >= 16 => {
                 let mut arr = [0u8; 16];
@@ -423,6 +1000,10 @@ pub fn parse_conntrack_entry(payload_with_nfgenmsg: &[u8]) -> Option<ConntrackEn
         src_port,
         dst_port,
         tcp_state,
+        orig_packets,
+        orig_bytes,
+        reply_packets,
+        reply_bytes,
         tuple_orig_raw,
         tuple_reply_raw,
         zone_raw,
@@ -456,13 +1037,13 @@ fn parse_tuple_fields(
     src_port: &mut Option<u16>,
     dst_port: &mut Option<u16>,
 ) {
-    let Ok(nlas) = iter_nlas(tuple_raw) else {
+    let Ok(nlas) = iter_nlas_lazy(tuple_raw) else {
         return;
     };
     for a in nlas {
         match a.attr_type {
             CTA_TUPLE_IP => {
-                if let Ok(ip_nlas) = iter_nlas(a.payload) {
+                if let Ok(ip_nlas) = iter_nlas_lazy(a.payload) {
                     for ia in ip_nlas {
                         match ia.attr_type {
                             CTA_IP_V4_SRC if ia.payload.len() == 4 => {
@@ -497,7 +1078,7 @@ fn parse_tuple_fields(
                 }
             }
             CTA_TUPLE_PROTO => {
-                if let Ok(pr_nlas) = iter_nlas(a.payload) {
+                if let Ok(pr_nlas) = iter_nlas_lazy(a.payload) {
                     for pa in pr_nlas {
                         match pa.attr_type {
                             CTA_PROTO_NUM if !pa.payload.is_empty() => {

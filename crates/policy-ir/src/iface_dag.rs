@@ -36,6 +36,8 @@ pub struct CompiledInterface {
     pub zone: Option<String>,
     pub untagged_trunk: bool,
     pub mtu: u16,
+    #[serde(default)]
+    pub pci_or_mac_match: Option<String>,
     pub ipv6_addr_gen_mode: Ipv6AddrGenMode,
     pub node_addresses: Vec<IpNet>,
     pub floating_vips: Vec<firewall_config::FloatingVipConfig>,
@@ -100,6 +102,84 @@ pub fn is_valid_linux_ifname(name: &str) -> bool {
     }
     name.bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Нормализует unicast MAC-адрес (`aa:bb:cc:dd:ee:ff` или `aa-bb-cc-dd-ee-ff`) в нижний регистр.
+/// Отклоняет нулевой (`00:00:00:00:00:00`), broadcast (`ff:ff:ff:ff:ff:ff`) и multicast (младший бит первого октета == 1).
+#[must_use]
+pub fn normalize_mac_match(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let sep = if trimmed.contains(':') && !trimmed.contains('-') {
+        ':'
+    } else if trimmed.contains('-') && !trimmed.contains(':') {
+        '-'
+    } else {
+        return None;
+    };
+    let mut octets = [0u8; 6];
+    let mut count = 0usize;
+    for part in trimmed.split(sep) {
+        if count >= 6 || part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        octets[count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    if count != 6 {
+        return None;
+    }
+    if octets == [0u8; 6] || (octets[0] & 0x01) != 0 {
+        return None;
+    }
+    Some(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
+/// Нормализует PCI BDF адрес (`DDDD:BB:DD.F` или короткий `BB:DD.F`) в канонический вид `dddd:bb:dd.f`.
+#[must_use]
+pub fn normalize_pci_match(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (domain, rest) = match trimmed.split_once(':') {
+        Some((first, after))
+            if first.len() == 4 && first.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            (first.to_ascii_lowercase(), after)
+        }
+        Some(_) => ("0000".to_owned(), trimmed),
+        None => return None,
+    };
+    let (bus, dev_fn) = rest.split_once(':')?;
+    let (dev, func) = dev_fn.split_once('.')?;
+    if bus.len() != 2
+        || dev.len() != 2
+        || func.len() != 1
+        || !bus.bytes().all(|b| b.is_ascii_hexdigit())
+        || !dev.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let dev_val = u8::from_str_radix(dev, 16).ok()?;
+    if dev_val > 0x1f {
+        return None;
+    }
+    let func_val = u8::from_str_radix(func, 16).ok()?;
+    if func_val > 7 {
+        return None;
+    }
+    Some(format!(
+        "{domain}:{}:{}.{}",
+        bus.to_ascii_lowercase(),
+        dev.to_ascii_lowercase(),
+        func.to_ascii_lowercase()
+    ))
+}
+
+/// Нормализует аппаратную привязку `pci_or_mac_match`: unicast MAC или PCI BDF слот.
+#[must_use]
+pub fn normalize_pci_or_mac_match(raw: &str) -> Option<String> {
+    normalize_mac_match(raw).or_else(|| normalize_pci_match(raw))
 }
 
 /// Валидирует и компилирует `Interface DAG`, `routed_nat_pools` и `static_routes`.
@@ -230,8 +310,43 @@ pub fn compile_interface_dag(
     }
 
     // 1. Проверка базовых и P1 ограничений на каждый интерфейс
+    let mut seen_hw_matches: BTreeSet<String> = BTreeSet::new();
+    let mut normalized_hw_matches: BTreeMap<&str, String> = BTreeMap::new();
     for iface in &cfg.node_local.interfaces {
         let p = format!("interfaces.{}", iface.name);
+
+        if let Some(raw_hw) = iface
+            .pci_or_mac_match
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if iface.kind != InterfaceKind::Physical {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrInvalidRuleSpec,
+                    &p,
+                    "pci_or_mac_match допустим только для физических интерфейсов (kind=physical)",
+                ));
+            } else if let Some(norm) = normalize_pci_or_mac_match(raw_hw) {
+                if !seen_hw_matches.insert(norm.clone()) {
+                    errors.push(ValidationError::new(
+                        ValidationCode::ErrDuplicateObjectId,
+                        &p,
+                        format!("дублирующаяся аппаратная привязка pci_or_mac_match '{norm}'"),
+                    ));
+                } else {
+                    normalized_hw_matches.insert(iface.name.as_str(), norm);
+                }
+            } else {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrInvalidRuleSpec,
+                    &p,
+                    format!(
+                        "некорректный pci_or_mac_match '{raw_hw}': ожидался unicast MAC (aa:bb:cc:dd:ee:ff) или PCI BDF (0000:01:00.0)"
+                    ),
+                ));
+            }
+        }
 
         if iface.mtu < 68 {
             errors.push(ValidationError::new(
@@ -544,6 +659,7 @@ pub fn compile_interface_dag(
                 zone: iface.zone.clone(),
                 untagged_trunk: iface.untagged_trunk,
                 mtu: iface.mtu,
+                pci_or_mac_match: normalized_hw_matches.get(iface.name.as_str()).cloned(),
                 ipv6_addr_gen_mode: addr_gen,
                 node_addresses: iface.node_addresses.clone(),
                 floating_vips: iface.floating_vips.clone(),

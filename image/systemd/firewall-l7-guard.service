@@ -1,12 +1,14 @@
 [Unit]
 Description=Rust Firewall Layer-1 Inline IPS (firewall-l7-guard, 0 capabilities via SCM_RIGHTS)
 After=firewall-privileged.service
+Before=firewall-agent.service
 Requires=firewall-privileged.service
 
 [Service]
 Type=simple
 User=_fwl7
-Group=_fwctrl
+Group=_fwl7
+SupplementaryGroups=_fwtelem
 UMask=0007
 ExecStart=/usr/bin/firewall-l7-guard
 CapabilityBoundingSet=

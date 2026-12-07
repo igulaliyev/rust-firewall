@@ -5,6 +5,7 @@
 //! - Согласование `VLAN-aware Bridge / SVI`, `table bridge` (`NFPROTO_BRIDGE`), проверка `br_netfilter == 0`,
 //!   и `Multi-Tenant VRF-Lite` (`RPDB pref 160/150` + меж-VRF маршруты).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -14,8 +15,8 @@ use firewall_bpf_sys::{
     BPF_ANY, BPF_F_NO_PREALLOC, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LPM_TRIE,
     BPF_MAP_TYPE_PERCPU_ARRAY, BPF_MAP_TYPE_RINGBUF, BPF_PROG_TYPE_RAW_TRACEPOINT,
     BPF_PROG_TYPE_SCHED_CLS, BPF_PROG_TYPE_XDP, BpfSysError, BpfTestRunOutcome, create_bpf_map,
-    load_bpf_prog, map_delete_elem, map_lookup_elem, map_update_elem, num_possible_cpus,
-    open_raw_tracepoint, prog_test_run_pkt,
+    load_bpf_prog, map_delete_batch, map_lookup_elem, map_update_batch, map_update_elem,
+    num_possible_cpus, open_raw_tracepoint, prog_test_run_pkt,
 };
 use firewall_ebpf::{
     BpfInsn, EBPF_LICENSE_BYTES, XdpProgramMapFds, build_pwru_kfree_skb_prog,
@@ -77,6 +78,7 @@ pub struct XdpLoadedState {
     pub active_gen: u32,
     gen0_cidrs: Vec<IpNet>,
     gen1_cidrs: Vec<IpNet>,
+    attached_ifaces: BTreeMap<i32, bool>,
 }
 
 impl XdpLoadedState {
@@ -155,6 +157,7 @@ impl XdpLoadedState {
             active_gen: 0,
             gen0_cidrs: Vec::new(),
             gen1_cidrs: Vec::new(),
+            attached_ifaces: BTreeMap::new(),
         })
     }
 
@@ -178,24 +181,68 @@ impl XdpLoadedState {
             )
         };
 
+        let mut old_v4_keys = Vec::new();
+        let mut old_v4_count = 0u32;
+        let mut old_v6_keys = Vec::new();
+        let mut old_v6_count = 0u32;
+        let mut seen_old = BTreeSet::new();
         for old in tracked.drain(..) {
+            if !seen_old.insert(old) {
+                continue;
+            }
             let key = encode_lpm_key(old);
-            let target_map = match old.addr() {
-                IpAddr::V4(_) => v4_map,
-                IpAddr::V6(_) => v6_map,
-            };
-            let _ = map_delete_elem(target_map, &key);
+            match old.addr() {
+                IpAddr::V4(_) => {
+                    old_v4_keys.extend_from_slice(&key);
+                    old_v4_count = old_v4_count.saturating_add(1);
+                }
+                IpAddr::V6(_) => {
+                    old_v6_keys.extend_from_slice(&key);
+                    old_v6_count = old_v6_count.saturating_add(1);
+                }
+            }
+        }
+        if old_v4_count > 0 {
+            let _ = map_delete_batch(v4_map, &old_v4_keys, old_v4_count);
+        }
+        if old_v6_count > 0 {
+            let _ = map_delete_batch(v6_map, &old_v6_keys, old_v6_count);
         }
 
         let one_val = 1u32.to_ne_bytes();
+        let mut new_v4_keys = Vec::new();
+        let mut new_v4_vals = Vec::new();
+        let mut new_v4_count = 0u32;
+        let mut new_v6_keys = Vec::new();
+        let mut new_v6_vals = Vec::new();
+        let mut new_v6_count = 0u32;
+        let mut seen_new = BTreeSet::new();
         for &cidr in deny_cidrs {
+            if !seen_new.insert(cidr) {
+                continue;
+            }
             let key = encode_lpm_key(cidr);
-            let target_map = match cidr.addr() {
-                IpAddr::V4(_) => v4_map,
-                IpAddr::V6(_) => v6_map,
-            };
-            map_update_elem(target_map, &key, &one_val, BPF_ANY).map_err(map_bpf_err)?;
+            match cidr.addr() {
+                IpAddr::V4(_) => {
+                    new_v4_keys.extend_from_slice(&key);
+                    new_v4_vals.extend_from_slice(&one_val);
+                    new_v4_count = new_v4_count.saturating_add(1);
+                }
+                IpAddr::V6(_) => {
+                    new_v6_keys.extend_from_slice(&key);
+                    new_v6_vals.extend_from_slice(&one_val);
+                    new_v6_count = new_v6_count.saturating_add(1);
+                }
+            }
             tracked.push(cidr);
+        }
+        if new_v4_count > 0 {
+            map_update_batch(v4_map, &new_v4_keys, &new_v4_vals, new_v4_count, BPF_ANY)
+                .map_err(map_bpf_err)?;
+        }
+        if new_v6_count > 0 {
+            map_update_batch(v6_map, &new_v6_keys, &new_v6_vals, new_v6_count, BPF_ANY)
+                .map_err(map_bpf_err)?;
         }
         Ok(target_gen)
     }
@@ -221,6 +268,56 @@ impl XdpLoadedState {
         Ok(())
     }
 
+    /// Синхронизирует привязку `IFLA_XDP` с целевым списком `desired_ifindices`:
+    /// - открепляет снятые интерфейсы (`prog_fd = -1`, игнорируя `-ENODEV`);
+    /// - прикрепляет новые в `driver_mode`, с автоматическим откатом на `XDP_FLAGS_SKB_MODE`
+    ///   при `-EOPNOTSUPP` (`-95`) или `-EINVAL` (`-22`, например `veth`/`virtio`).
+    pub fn sync_interfaces(&mut self, desired_ifindices: &[i32]) -> Result<usize, PrivilegedError> {
+        let desired_set: BTreeSet<i32> = desired_ifindices.iter().copied().collect();
+        let mut rt = RtNetlinkClient::open()?;
+        let to_detach: Vec<(i32, bool)> = self
+            .attached_ifaces
+            .iter()
+            .filter(|(idx, _)| !desired_set.contains(idx))
+            .map(|(&idx, &drv)| (idx, drv))
+            .collect();
+        for (old_idx, was_drv) in to_detach {
+            match rt.attach_xdp_fd(old_idx, -1, was_drv) {
+                Ok(())
+                | Err(firewall_netlink::NetlinkError::KernelAck { code: -19, .. })
+                | Err(firewall_netlink::NetlinkError::KernelAck { code: -2, .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            self.attached_ifaces.remove(&old_idx);
+        }
+
+        let prog_raw = self.prog_fd.as_raw_fd();
+        for &ifidx in &desired_set {
+            if self.attached_ifaces.contains_key(&ifidx) {
+                continue;
+            }
+            match rt.attach_xdp_fd(ifidx, prog_raw, true) {
+                Ok(()) => {
+                    self.attached_ifaces.insert(ifidx, true);
+                }
+                Err(firewall_netlink::NetlinkError::KernelAck {
+                    code: -95 | -22, ..
+                }) => {
+                    rt.attach_xdp_fd(ifidx, prog_raw, false)?;
+                    self.attached_ifaces.insert(ifidx, false);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(self.attached_ifaces.len())
+    }
+
+    /// Число интерфейсов, к которым сейчас прикреплён `XDP Early Filter`.
+    #[must_use]
+    pub fn attached_ifaces_len(&self) -> usize {
+        self.attached_ifaces.len()
+    }
+
     /// Выполняет реальный прогон пакета через загруженную XDP-программу (`BPF_PROG_TEST_RUN`).
     pub fn test_run_packet(&self, pkt: &[u8]) -> Result<BpfTestRunOutcome, PrivilegedError> {
         prog_test_run_pkt(self.prog_fd.as_fd(), pkt, 1).map_err(map_bpf_err)
@@ -228,7 +325,7 @@ impl XdpLoadedState {
 
     /// Суммирует per-CPU счётчики `[pass, drop_v4, drop_v6, frag_pass]` из `stats_map`.
     pub fn read_percpu_stats(&self) -> Result<[u64; 4], PrivilegedError> {
-        let cpus = num_possible_cpus();
+        let cpus = num_possible_cpus().map_err(map_bpf_err)?;
         let mut buf = vec![0u8; cpus.saturating_mul(8)];
         let mut totals = [0u64; 4];
         for (idx, slot) in totals.iter_mut().enumerate() {
@@ -398,7 +495,7 @@ pub fn exec_apply_p2_bridge_and_vrf(
     }
 
     let mut rt = RtNetlinkClient::open()?;
-    rt.reconcile(&ir.network)?;
+    rt.reconcile_with_ha(&ir.network, ha_standby)?;
 
     if !ir.bridge_profiles.is_empty() {
         rt.reconcile_bridge_profiles(&ir.bridge_profiles, ha_standby)?;

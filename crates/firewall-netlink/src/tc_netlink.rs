@@ -10,19 +10,22 @@ use std::collections::BTreeMap;
 
 use firewall_config::{
     MirrorDestinationKind, MirrorDirection, MirroringConfig, QosConfig, QosInterfaceConfig,
-    QosProfileKind, StormControlConfig,
+    QosProfileKind, StormControlConfig, StormControlInterfaceConfig,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::NetlinkError;
 use crate::nl_wire::{NetlinkProto, NetlinkSocket, NlBuf};
 use crate::uapi::{
-    AF_UNSPEC, MARK_QOS_CLASS_MASK, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE, NLM_F_REPLACE,
-    NLM_F_REQUEST, RTM_NEWQDISC, RTM_NEWTCLASS, RTM_NEWTFILTER, TC_H_CLSACT, TC_H_MIN_EGRESS,
-    TC_H_MIN_INGRESS, TC_H_ROOT, TCA_BPF_FD, TCA_BPF_FLAG_ACT_DIRECT, TCA_BPF_FLAGS, TCA_BPF_NAME,
-    TCA_CAKE_BASE_RATE64, TCA_CAKE_DIFFSERV_MODE, TCA_CAKE_FWMARK, TCA_CAKE_NAT, TCA_CAKE_OVERHEAD,
-    TCA_CTINFO_ACT, TCA_CTINFO_PARMS_CPMARK_MASK, TCA_CTINFO_ZONE, TCA_EGRESS_MIRROR,
-    TCA_EGRESS_REDIR, TCA_KIND, TCA_MIRRED_PARMS, TCA_OPTIONS,
+    AF_UNSPEC, ETH_P_8021Q, ETH_P_IP, MARK_QOS_CLASS_MASK, NLM_F_ACK, NLM_F_ACK_TLVS, NLM_F_CREATE,
+    NLM_F_REPLACE, NLM_F_REQUEST, RTM_DELQDISC, RTM_NEWQDISC, RTM_NEWTCLASS, RTM_NEWTFILTER,
+    TC_ACT_OK, TC_ACT_SHOT, TC_H_CLSACT, TC_H_MIN_EGRESS, TC_H_MIN_INGRESS, TC_H_ROOT, TCA_BPF_FD,
+    TCA_BPF_FLAG_ACT_DIRECT, TCA_BPF_FLAGS, TCA_BPF_NAME, TCA_CAKE_BASE_RATE64,
+    TCA_CAKE_DIFFSERV_MODE, TCA_CAKE_FWMARK, TCA_CAKE_NAT, TCA_CAKE_OVERHEAD, TCA_CTINFO_ACT,
+    TCA_CTINFO_PARMS_CPMARK_MASK, TCA_CTINFO_ZONE, TCA_EGRESS_MIRROR, TCA_EGRESS_REDIR,
+    TCA_FLOWER_ACT, TCA_FLOWER_KEY_ETH_DST, TCA_FLOWER_KEY_ETH_DST_MASK, TCA_FLOWER_KEY_ETH_TYPE,
+    TCA_FLOWER_KEY_IP_PROTO, TCA_FLOWER_KEY_VLAN_ID, TCA_KIND, TCA_MIRRED_PARMS, TCA_OPTIONS,
+    TCA_POLICE_PKTBURST64, TCA_POLICE_PKTRATE64, TCA_POLICE_RESULT, TCA_POLICE_TBF,
 };
 
 pub const TC_PREF_LOOP_SKIP_BASE: u16 = 100;
@@ -127,6 +130,7 @@ pub fn build_tc_plan(
         }
     }
 
+    let mut next_mirror_prio: BTreeMap<(String, bool), u16> = BTreeMap::new();
     for sess in &mirroring.sessions {
         let Some(dst) = dst_map.get(sess.destination.as_str()) else {
             continue;
@@ -165,10 +169,17 @@ pub fn build_tc_plan(
                 MirrorDirection::Both => &[false, true],
             };
             for &is_egress in dirs {
+                let entry = next_mirror_prio
+                    .entry((src.interface.clone(), is_egress))
+                    .or_insert(TC_PREF_PORT_MIRROR_BASE);
+                let prio = (*entry).min(TC_PREF_EBPF_TELEMETRY_BASE.saturating_sub(1));
+                *entry = entry
+                    .saturating_add(1)
+                    .min(TC_PREF_EBPF_TELEMETRY_BASE.saturating_sub(1));
                 plan.filters.push(TcFilterPlanItem {
                     interface: src.interface.clone(),
                     is_egress,
-                    priority: TC_PREF_PORT_MIRROR_BASE,
+                    priority: prio,
                     stage: "port_mirror_act_mirred".to_owned(),
                     detail: format!(
                         "session={} dst={} rate={}Mbps sample=1/{}",
@@ -202,6 +213,20 @@ impl TcNetlinkClient {
             Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Атомарно пересоздаёт `clsact` (`RTM_DELQDISC` + `RTM_NEWQDISC`), очищая устаревшие TC-фильтры
+    /// перед идемпотентным применением актуального `TcReconcilePlan`.
+    pub fn reset_clsact(&mut self, ifindex: i32) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let del_msg = encode_del_clsact_qdisc_msg(ifindex, seq);
+        match self.sock.transact_ack(&del_msg, &[seq]) {
+            Ok(())
+            | Err(NetlinkError::KernelAck { code: -2, .. })
+            | Err(NetlinkError::KernelAck { code: -22, .. }) => {}
+            Err(e) => return Err(e),
+        }
+        self.ensure_clsact(ifindex)
     }
 
     /// Устанавливает root qdisc `sch_cake` (`fair_aqm`: `nat` + `diffserv4` + `fwmark 0x00FF0000` + `overhead`).
@@ -310,6 +335,92 @@ impl TcNetlinkClient {
         let msg = encode_tc_bpf_filter_msg(ifindex, is_egress, priority, prog_fd, name, seq);
         self.sock.transact_ack(&msg, &[seq])
     }
+
+    /// Устанавливает фильтры `L2 Storm Control` (`pref 150..=152`, `cls_flower` + `act_police` PPS) на `clsact ingress`.
+    pub fn add_storm_control_filters(
+        &mut self,
+        ifindex: i32,
+        sc: &StormControlInterfaceConfig,
+    ) -> Result<usize, NetlinkError> {
+        let mut applied = 0usize;
+        if sc.broadcast_pps > 0 {
+            let seq = self.sock.next_seq();
+            let msg = encode_flower_police_mac_msg(
+                ifindex,
+                TC_PREF_STORM_CONTROL_BASE,
+                [0xff; 6],
+                [0xff; 6],
+                u64::from(sc.broadcast_pps),
+                seq,
+            );
+            self.sock.transact_ack(&msg, &[seq])?;
+            applied += 1;
+        }
+        if sc.multicast_pps > 0 {
+            let seq = self.sock.next_seq();
+            let msg = encode_flower_police_mac_msg(
+                ifindex,
+                TC_PREF_STORM_CONTROL_BASE + 1,
+                [0x01, 0, 0, 0, 0, 0],
+                [0x01, 0, 0, 0, 0, 0],
+                u64::from(sc.multicast_pps),
+                seq,
+            );
+            self.sock.transact_ack(&msg, &[seq])?;
+            applied += 1;
+        }
+        if sc.unknown_unicast_pps > 0 {
+            let seq = self.sock.next_seq();
+            let msg = encode_flower_police_mac_msg(
+                ifindex,
+                TC_PREF_STORM_CONTROL_BASE + 2,
+                [0x00; 6],
+                [0x01, 0, 0, 0, 0, 0],
+                u64::from(sc.unknown_unicast_pps),
+                seq,
+            );
+            self.sock.transact_ack(&msg, &[seq])?;
+            applied += 1;
+        }
+        Ok(applied)
+    }
+
+    /// Вешает `cls_flower` loop-skip для `RSPAN` (`vlan_id == rspan_vid`, `pref 100`, `TC_ACT_OK`).
+    pub fn add_rspan_loop_skip(
+        &mut self,
+        ifindex: i32,
+        vlan_id: u16,
+        priority: u16,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_flower_vlan_skip_msg(ifindex, vlan_id, priority, seq);
+        self.sock.transact_ack(&msg, &[seq])
+    }
+
+    /// Вешает `cls_flower` loop-skip для `ERSPAN` (`ip proto GRE=47`, `pref 101`, `TC_ACT_OK`).
+    pub fn add_erspan_loop_skip(
+        &mut self,
+        ifindex: i32,
+        priority: u16,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_flower_gre_skip_msg(ifindex, priority, seq);
+        self.sock.transact_ack(&msg, &[seq])
+    }
+}
+
+#[must_use]
+pub fn encode_del_clsact_qdisc_msg(ifindex: i32, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_DELQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS,
+        seq,
+    );
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 0xFFFF_0000, TC_H_CLSACT, 0);
+    buf.attr_str(TCA_KIND, "clsact");
+    buf.end_nlmsg(m);
+    buf.into_vec()
 }
 
 #[must_use]
@@ -448,10 +559,10 @@ pub fn encode_matchall_mirred_filter_msg(
         } else {
             TC_H_MIN_INGRESS
         };
-    // tcm_info = (priority << 16) | htons(ETH_P_ALL = 0x0003)
+    // tcm_info = (priority << 16) | htons(ETH_P_ALL = 0x0003); tcm_handle = 1 для идемпотентного REPLACE (иначе -EEXIST!)
     let proto_be = u32::from(0x0003u16.to_be());
     let info = (u32::from(priority) << 16) | proto_be;
-    buf.push_tcmsg(AF_UNSPEC, src_ifindex, 0, parent, info);
+    buf.push_tcmsg(AF_UNSPEC, src_ifindex, 1, parent, info);
     buf.attr_str(TCA_KIND, "matchall");
     buf.nested(TCA_OPTIONS, |opt| {
         opt.nested(2, |acts| {
@@ -491,7 +602,7 @@ pub fn encode_matchall_gact_drop_msg(ifindex: i32, priority: u16, seq: u32) -> V
     );
     let parent = 0xFFFF_0000 | TC_H_MIN_INGRESS;
     let info = (u32::from(priority) << 16) | u32::from(0x0003u16.to_be());
-    buf.push_tcmsg(AF_UNSPEC, ifindex, 0, parent, info);
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 1, parent, info);
     buf.attr_str(TCA_KIND, "matchall");
     buf.nested(TCA_OPTIONS, |opt| {
         opt.nested(2, |acts| {
@@ -500,7 +611,7 @@ pub fn encode_matchall_gact_drop_msg(ifindex: i32, priority: u16, seq: u32) -> V
                 act.nested(2, |gopt| {
                     // struct tc_gact (20B): index, capab, action=TC_ACT_SHOT(2), refcnt, bindcnt
                     let mut parms = [0u8; 20];
-                    parms[8..12].copy_from_slice(&2i32.to_ne_bytes());
+                    parms[8..12].copy_from_slice(&TC_ACT_SHOT.to_ne_bytes());
                     gopt.attr(2, &parms); // TCA_GACT_PARMS = 2
                 });
             });
@@ -525,7 +636,7 @@ pub fn encode_matchall_ctinfo_filter_msg(
     );
     let parent = 0xFFFF_0000 | TC_H_MIN_INGRESS;
     let info = (u32::from(priority) << 16) | u32::from(0x0003u16.to_be());
-    buf.push_tcmsg(AF_UNSPEC, ifindex, 0, parent, info);
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 1, parent, info);
     buf.attr_str(TCA_KIND, "matchall");
     buf.nested(TCA_OPTIONS, |opt| {
         opt.nested(2, |acts| {
@@ -589,6 +700,109 @@ pub fn encode_tc_bpf_filter_msg(
         opt.attr_ne32(TCA_BPF_FD, u32::from_ne_bytes(prog_fd.to_ne_bytes()));
         opt.attr_str(TCA_BPF_NAME, name);
         opt.attr_ne32(TCA_BPF_FLAGS, TCA_BPF_FLAG_ACT_DIRECT);
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+/// Сериализует `RTM_NEWTFILTER` (`cls_flower` по `dst_mac/mask` + `act_police` `PKTRATE64`) для L2 Storm Control.
+#[must_use]
+pub fn encode_flower_police_mac_msg(
+    ifindex: i32,
+    priority: u16,
+    dst_mac: [u8; 6],
+    dst_mac_mask: [u8; 6],
+    pps_limit: u64,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    let parent = 0xFFFF_0000 | TC_H_MIN_INGRESS;
+    let info = (u32::from(priority) << 16) | u32::from(0x0003u16.to_be());
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 1, parent, info);
+    buf.attr_str(TCA_KIND, "flower");
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.attr(TCA_FLOWER_KEY_ETH_DST, &dst_mac);
+        opt.attr(TCA_FLOWER_KEY_ETH_DST_MASK, &dst_mac_mask);
+        opt.nested(TCA_FLOWER_ACT, |acts| {
+            acts.nested(1, |act| {
+                act.attr_str(1, "police");
+                act.nested(2, |popt| {
+                    let mut parms = [0u8; 56];
+                    parms[4..8].copy_from_slice(&TC_ACT_SHOT.to_ne_bytes());
+                    popt.attr(TCA_POLICE_TBF, &parms);
+                    popt.attr(TCA_POLICE_RESULT, &TC_ACT_OK.to_ne_bytes());
+                    let burst = pps_limit.clamp(16, 4096);
+                    popt.attr(TCA_POLICE_PKTRATE64, &pps_limit.to_ne_bytes());
+                    popt.attr(TCA_POLICE_PKTBURST64, &burst.to_ne_bytes());
+                });
+            });
+        });
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+/// Сериализует `RTM_NEWTFILTER` (`cls_flower` по `802.1Q VLAN ID` + `act_gact TC_ACT_OK`) для RSPAN loop-skip.
+#[must_use]
+pub fn encode_flower_vlan_skip_msg(ifindex: i32, vlan_id: u16, priority: u16, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    let parent = 0xFFFF_0000 | TC_H_MIN_INGRESS;
+    let info = (u32::from(priority) << 16) | u32::from(ETH_P_8021Q.to_be());
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 1, parent, info);
+    buf.attr_str(TCA_KIND, "flower");
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.attr_ne16(TCA_FLOWER_KEY_VLAN_ID, vlan_id & 0x0FFF);
+        opt.nested(TCA_FLOWER_ACT, |acts| {
+            acts.nested(1, |act| {
+                act.attr_str(1, "gact");
+                act.nested(2, |gopt| {
+                    let mut parms = [0u8; 20];
+                    parms[8..12].copy_from_slice(&TC_ACT_OK.to_ne_bytes());
+                    gopt.attr(2, &parms);
+                });
+            });
+        });
+    });
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+/// Сериализует `RTM_NEWTFILTER` (`cls_flower` по `IPv4 GRE=47` + `act_gact TC_ACT_OK`) для ERSPAN loop-skip.
+#[must_use]
+pub fn encode_flower_gre_skip_msg(ifindex: i32, priority: u16, seq: u32) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    let parent = 0xFFFF_0000 | TC_H_MIN_INGRESS;
+    let info = (u32::from(priority) << 16) | u32::from(ETH_P_IP.to_be());
+    buf.push_tcmsg(AF_UNSPEC, ifindex, 1, parent, info);
+    buf.attr_str(TCA_KIND, "flower");
+    buf.nested(TCA_OPTIONS, |opt| {
+        opt.attr_be16(TCA_FLOWER_KEY_ETH_TYPE, ETH_P_IP);
+        opt.attr_u8(TCA_FLOWER_KEY_IP_PROTO, 47);
+        opt.nested(TCA_FLOWER_ACT, |acts| {
+            acts.nested(1, |act| {
+                act.attr_str(1, "gact");
+                act.nested(2, |gopt| {
+                    let mut parms = [0u8; 20];
+                    parms[8..12].copy_from_slice(&TC_ACT_OK.to_ne_bytes());
+                    gopt.attr(2, &parms);
+                });
+            });
+        });
     });
     buf.end_nlmsg(m);
     buf.into_vec()

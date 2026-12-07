@@ -16,12 +16,14 @@ firewall-config.workspace = true
 firewall-crypto = { workspace = true, default-features = false }
 firewall-ebpf = { version = "0.1.0", path = "../../ebpf/firewall-ebpf" }
 firewall-netlink.workspace = true
+firewall-services.workspace = true
 firewall-telemetry.workspace = true
 ipnet.workspace = true
 policy-ir.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

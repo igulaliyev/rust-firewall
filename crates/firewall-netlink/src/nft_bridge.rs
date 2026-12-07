@@ -17,9 +17,9 @@ use crate::nft_compiler::{
 };
 use crate::nft_expr::{CmpOp, MetaKey, NftExpr, PayloadBase, VerdictCode, ifname_padded};
 use crate::uapi::{
-    ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, NF_ACCEPT, NF_BR_FORWARD, NF_BR_PRE_ROUTING,
-    NF_BR_PRI_FILTER_BRIDGED, NF_BR_PRI_FIRST, NFPROTO_BRIDGE, NFT_REG_1, NFT_REG_2, NFT_REG32_06,
-    NFT_TYPE_INTEGER,
+    ETH_P_8021AD, ETH_P_8021Q, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, NF_ACCEPT, NF_BR_FORWARD,
+    NF_BR_PRE_ROUTING, NF_BR_PRI_FILTER_BRIDGED, NF_BR_PRI_FIRST, NFPROTO_BRIDGE, NFT_REG_1,
+    NFT_REG_2, NFT_REG32_06, NFT_TYPE_INTEGER,
 };
 
 /// Группа `nfnetlink_log` для пассивного DHCPv4/DHCPv6 Snooping и алертов `L2_ROGUE_DHCP`.
@@ -111,8 +111,8 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
     let mut rules = Vec::new();
 
     // ПРАВИЛО №1 (IFACE-05, RFC 6980 / RFC 7113):
-    // Без br_netfilter ядро не пересобирает IPv6-фрагменты на L2 — безусловно отбрасываем
-    // ip6 nexthdr == 44 (IPPROTO_FRAGMENT) в самом начале bridge_prerouting!
+    // Без br_netfilter ядро не пересобирает IPv6-фрагменты на L2 — отбрасываем любой пакет,
+    // содержащий Fragment Header (44) в ЛЮБОМ месте цепочки IPv6 Extension Headers (`exthdr frag exists`)!
     rules.push(NftRuleSpec {
         chain: "bridge_prerouting".to_owned(),
         comment: "p2-bridge-drop-ipv6-frag-rfc6980".to_owned(),
@@ -126,25 +126,85 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                 op: CmpOp::Eq,
                 data: ETH_P_IPV6.to_be_bytes().to_vec(),
             },
-            NftExpr::PayloadLoad {
-                base: PayloadBase::Network,
-                offset: 6,
-                len: 1,
+            NftExpr::ExthdrIpv6Present {
+                hdr_type: 44,
                 dreg: NFT_REG_1,
             },
             NftExpr::Cmp {
                 sreg: NFT_REG_1,
                 op: CmpOp::Eq,
-                data: vec![44u8],
+                data: vec![1u8],
             },
             NftExpr::Counter,
             NftExpr::ImmediateVerdict(VerdictCode::Drop),
         ],
     });
 
+    // ПРАВИЛО №2: отбрасываем IPv4-фрагменты (MF или non-zero fragment offset: `frag-off & 0x3fff != 0`),
+    // исключая обход L2 DHCP Guard через фрагментацию на уровне L2.
+    rules.push(NftRuleSpec {
+        chain: "bridge_prerouting".to_owned(),
+        comment: "p2-bridge-drop-ipv4-frag".to_owned(),
+        exprs: vec![
+            NftExpr::MetaLoad {
+                key: MetaKey::Protocol,
+                dreg: NFT_REG_1,
+            },
+            NftExpr::Cmp {
+                sreg: NFT_REG_1,
+                op: CmpOp::Eq,
+                data: ETH_P_IP.to_be_bytes().to_vec(),
+            },
+            NftExpr::PayloadLoad {
+                base: PayloadBase::Network,
+                offset: 6,
+                len: 2,
+                dreg: NFT_REG_1,
+            },
+            NftExpr::BitwiseMaskXor {
+                sreg: NFT_REG_1,
+                dreg: NFT_REG_1,
+                len: 2,
+                mask: vec![0x3f, 0xff],
+                xor: vec![0x00, 0x00],
+            },
+            NftExpr::Cmp {
+                sreg: NFT_REG_1,
+                op: CmpOp::Neq,
+                data: vec![0x00, 0x00],
+            },
+            NftExpr::Counter,
+            NftExpr::ImmediateVerdict(VerdictCode::Drop),
+        ],
+    });
+
+    // ПРАВИЛО №3 (Защита от double-tagged QinQ обхода L2-фильтров):
+    // Ядро снимает в `skb->vlan_tci` только внешний тег; вложенные 802.1Q / 802.1ad кадры
+    // оставляют `meta protocol == 0x8100 / 0x88a8` и обходят проверки `0x0800/0x86dd/0x0806` — отбрасываем!
+    for (tag, eth_proto) in [("8021q", ETH_P_8021Q), ("8021ad", ETH_P_8021AD)] {
+        rules.push(NftRuleSpec {
+            chain: "bridge_prerouting".to_owned(),
+            comment: format!("p2-bridge-drop-qinq-double-tag-{tag}"),
+            exprs: vec![
+                NftExpr::MetaLoad {
+                    key: MetaKey::Protocol,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: CmpOp::Eq,
+                    data: eth_proto.to_be_bytes().to_vec(),
+                },
+                NftExpr::Counter,
+                NftExpr::ImmediateVerdict(VerdictCode::Drop),
+            ],
+        });
+    }
+
     for bp in &ir.bridge_profiles {
         for port in &bp.ports {
             // 1. IPv6 RA Guard (`mitm6`): nd-router-advert (134) и nd-redirect (137)
+            // Используем `meta l4proto == icmpv6` и `PayloadBase::Transport` — ядро само проходит IPv6 Extension Headers!
             if port.ra_guard && !port.trusted_ra {
                 for (label, icmp_type) in [("ra", 134u8), ("redirect", 137u8)] {
                     rules.push(NftRuleSpec {
@@ -169,10 +229,8 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                                 op: CmpOp::Eq,
                                 data: ETH_P_IPV6.to_be_bytes().to_vec(),
                             },
-                            NftExpr::PayloadLoad {
-                                base: PayloadBase::Network,
-                                offset: 6,
-                                len: 1,
+                            NftExpr::MetaLoad {
+                                key: MetaKey::L4Proto,
                                 dreg: NFT_REG_1,
                             },
                             NftExpr::Cmp {
@@ -180,10 +238,9 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                                 op: CmpOp::Eq,
                                 data: vec![PROTO_ICMPV6],
                             },
-                            // Так как фрагменты уже сброшены и nexthdr == 58, ICMPv6 type лежит ровно по смещению 40!
                             NftExpr::PayloadLoad {
-                                base: PayloadBase::Network,
-                                offset: 40,
+                                base: PayloadBase::Transport,
+                                offset: 0,
                                 len: 1,
                                 dreg: NFT_REG_1,
                             },
@@ -199,17 +256,17 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                 }
             }
 
-            // 2. DHCPv4 (UDP 67->68) / DHCPv6 (UDP 547->546) Snooping & Guard
+            // 2. DHCPv4 (client dport 68 / server sport 67) и DHCPv6 (client dport 546 / server sport 547)
+            // Используем `meta l4proto == udp` и `PayloadBase::Transport` (защита от IP options и IPv6 ExtHdrs).
             if port.trusted_dhcp {
-                // Доверенный uplink: копируем ответы DHCP/DHCPv6 сервера в nflog (группа 21) для подпитки DAI
+                // Доверенный uplink: копируем ответы DHCP/DHCPv6 сервера (dport 68 / 546) в nflog (группа 21)
                 rules.push(NftRuleSpec {
                     chain: "bridge_prerouting".to_owned(),
                     comment: format!("p2-bridge-dhcp4-snoop-trusted-{}", port.name),
-                    exprs: bridge_udp_port_pair_exprs(
+                    exprs: bridge_udp_port_exprs(
                         &port.name,
                         ETH_P_IP,
-                        20,
-                        67,
+                        2,
                         68,
                         true,
                         "fw-dhcp4-snoop",
@@ -218,26 +275,25 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                 rules.push(NftRuleSpec {
                     chain: "bridge_prerouting".to_owned(),
                     comment: format!("p2-bridge-dhcp6-snoop-trusted-{}", port.name),
-                    exprs: bridge_udp_port_pair_exprs(
+                    exprs: bridge_udp_port_exprs(
                         &port.name,
                         ETH_P_IPV6,
-                        40,
-                        547,
+                        2,
                         546,
                         true,
                         "fw-dhcp6-snoop",
                     ),
                 });
             } else if port.dhcp_snooping {
-                // Недоверенный access-порт: блокируем Rogue DHCP/DHCPv6 Server (`L2-04`)
+                // Недоверенный access-порт: блокируем любой Rogue DHCP/DHCPv6 Server независимо от эфемерного sport!
+                // Дропаем по целевому клиентскому порту (`dport == 68` / `546`) И по серверному порту (`sport == 67` / `547`).
                 rules.push(NftRuleSpec {
                     chain: "bridge_prerouting".to_owned(),
-                    comment: format!("p2-bridge-rogue-dhcp4-drop-{}", port.name),
-                    exprs: bridge_udp_port_pair_exprs(
+                    comment: format!("p2-bridge-rogue-dhcp4-dport-drop-{}", port.name),
+                    exprs: bridge_udp_port_exprs(
                         &port.name,
                         ETH_P_IP,
-                        20,
-                        67,
+                        2,
                         68,
                         false,
                         "L2_ROGUE_DHCP",
@@ -245,20 +301,43 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                 });
                 rules.push(NftRuleSpec {
                     chain: "bridge_prerouting".to_owned(),
-                    comment: format!("p2-bridge-rogue-dhcp6-drop-{}", port.name),
-                    exprs: bridge_udp_port_pair_exprs(
+                    comment: format!("p2-bridge-rogue-dhcp4-sport-drop-{}", port.name),
+                    exprs: bridge_udp_port_exprs(
+                        &port.name,
+                        ETH_P_IP,
+                        0,
+                        67,
+                        false,
+                        "L2_ROGUE_DHCP",
+                    ),
+                });
+                rules.push(NftRuleSpec {
+                    chain: "bridge_prerouting".to_owned(),
+                    comment: format!("p2-bridge-rogue-dhcp6-dport-drop-{}", port.name),
+                    exprs: bridge_udp_port_exprs(
                         &port.name,
                         ETH_P_IPV6,
-                        40,
-                        547,
+                        2,
                         546,
+                        false,
+                        "L2_ROGUE_DHCP",
+                    ),
+                });
+                rules.push(NftRuleSpec {
+                    chain: "bridge_prerouting".to_owned(),
+                    comment: format!("p2-bridge-rogue-dhcp6-sport-drop-{}", port.name),
+                    exprs: bridge_udp_port_exprs(
+                        &port.name,
+                        ETH_P_IPV6,
+                        0,
+                        547,
                         false,
                         "L2_ROGUE_DHCP",
                     ),
                 });
             }
 
-            // 3. DAI (`Dynamic ARP Inspection`): проверка (iifname, ether saddr, arp spa) в `@dai_bindings_v4`
+            // 3. DAI (`Dynamic ARP Inspection`): проверка (iifname, ether saddr, arp spa) И (iifname, arp sha, arp spa) в `@dai_bindings_v4`
             if port.dai && !port.trusted_dhcp {
                 rules.push(NftRuleSpec {
                     chain: "bridge_prerouting".to_owned(),
@@ -308,10 +387,61 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                         NftExpr::ImmediateVerdict(VerdictCode::Drop),
                     ],
                 });
+                // Второе правило DAI: проверяем ARP Sender Hardware Address (`arp.sha` по смещению Network+8) в `@dai_bindings_v4`
+                rules.push(NftRuleSpec {
+                    chain: "bridge_prerouting".to_owned(),
+                    comment: format!("p2-bridge-dai-arp-sha-enforce-{}", port.name),
+                    exprs: vec![
+                        NftExpr::MetaLoad {
+                            key: MetaKey::IifName,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: ifname_padded(&port.name),
+                        },
+                        NftExpr::MetaLoad {
+                            key: MetaKey::Protocol,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: ETH_P_ARP.to_be_bytes().to_vec(),
+                        },
+                        NftExpr::MetaLoad {
+                            key: MetaKey::IifName,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Network,
+                            offset: 8,
+                            len: 6,
+                            dreg: NFT_REG_2,
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Network,
+                            offset: 14,
+                            len: 4,
+                            dreg: NFT_REG32_06,
+                        },
+                        NftExpr::Lookup {
+                            set_name: "dai_bindings_v4".to_owned(),
+                            sreg: NFT_REG_1,
+                            invert: true,
+                        },
+                        NftExpr::Counter,
+                        NftExpr::ImmediateVerdict(VerdictCode::Drop),
+                    ],
+                });
             }
 
-            // 4. NDP Inspection (`nd-neighbor-advert` type 136) против `@ndp_bindings_v6`
+            // 4. NDP Inspection (`nd-neighbor-advert` type 136 + опция Target Link-Layer Address type 2,
+            // а также non-DAD `nd-neighbor-solicit` type 135) против `@ndp_bindings_v6`:
+            // проверяем ICMPv6 Target Address / `ip6.saddr` через `meta l4proto == icmpv6` + `PayloadBase::Transport`.
             if port.ndp_inspection && !port.trusted_ra {
+                // 4а. NA (type 136): `(iifname, ether.saddr, target_address)` обязан быть в `@ndp_bindings_v6`
                 rules.push(NftRuleSpec {
                     chain: "bridge_prerouting".to_owned(),
                     comment: format!("p2-bridge-ndp-inspect-{}", port.name),
@@ -334,10 +464,8 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                             op: CmpOp::Eq,
                             data: ETH_P_IPV6.to_be_bytes().to_vec(),
                         },
-                        NftExpr::PayloadLoad {
-                            base: PayloadBase::Network,
-                            offset: 6,
-                            len: 1,
+                        NftExpr::MetaLoad {
+                            key: MetaKey::L4Proto,
                             dreg: NFT_REG_1,
                         },
                         NftExpr::Cmp {
@@ -346,8 +474,8 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                             data: vec![PROTO_ICMPV6],
                         },
                         NftExpr::PayloadLoad {
-                            base: PayloadBase::Network,
-                            offset: 40,
+                            base: PayloadBase::Transport,
+                            offset: 0,
                             len: 1,
                             dreg: NFT_REG_1,
                         },
@@ -356,7 +484,170 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
                             op: CmpOp::Eq,
                             data: vec![136u8],
                         },
-                        // 40-байтный ключ: ifname (0..16), ether saddr (16..24), ip6 saddr (24..40)
+                        // 40-байтный ключ: ifname (0..16), ether saddr (16..24), ICMPv6 NA Target Address (24..40)
+                        NftExpr::MetaLoad {
+                            key: MetaKey::IifName,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::LinkLayer,
+                            offset: 6,
+                            len: 6,
+                            dreg: NFT_REG_2,
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Transport,
+                            offset: 8,
+                            len: 16,
+                            dreg: NFT_REG32_06,
+                        },
+                        NftExpr::Lookup {
+                            set_name: "ndp_bindings_v6".to_owned(),
+                            sreg: NFT_REG_1,
+                            invert: true,
+                        },
+                        NftExpr::Counter,
+                        NftExpr::ImmediateVerdict(VerdictCode::Drop),
+                    ],
+                });
+
+                // 4б. NA (type 136) с опцией Target Link-Layer Address (RFC 4861 §4.6.1: type=2, len=1 на offset 24):
+                // проверяем `(iifname, option_mac[Transport+26..32], target_address)` против `@ndp_bindings_v6`,
+                // исключая подмену MAC внутри ICMPv6 NA при легитимном L2 `ether.saddr`.
+                rules.push(NftRuleSpec {
+                    chain: "bridge_prerouting".to_owned(),
+                    comment: format!("p2-bridge-ndp-inspect-na-tlla-{}", port.name),
+                    exprs: vec![
+                        NftExpr::MetaLoad {
+                            key: MetaKey::IifName,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: ifname_padded(&port.name),
+                        },
+                        NftExpr::MetaLoad {
+                            key: MetaKey::Protocol,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: ETH_P_IPV6.to_be_bytes().to_vec(),
+                        },
+                        NftExpr::MetaLoad {
+                            key: MetaKey::L4Proto,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: vec![PROTO_ICMPV6],
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Transport,
+                            offset: 0,
+                            len: 1,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: vec![136u8],
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Transport,
+                            offset: 24,
+                            len: 2,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: vec![2u8, 1u8],
+                        },
+                        NftExpr::MetaLoad {
+                            key: MetaKey::IifName,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Transport,
+                            offset: 26,
+                            len: 6,
+                            dreg: NFT_REG_2,
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Transport,
+                            offset: 8,
+                            len: 16,
+                            dreg: NFT_REG32_06,
+                        },
+                        NftExpr::Lookup {
+                            set_name: "ndp_bindings_v6".to_owned(),
+                            sreg: NFT_REG_1,
+                            invert: true,
+                        },
+                        NftExpr::Counter,
+                        NftExpr::ImmediateVerdict(VerdictCode::Drop),
+                    ],
+                });
+
+                // 4в. Non-DAD Neighbor Solicitation (type 135, `ip6.saddr != ::`):
+                // предотвращает отравление кэша соседей через поддельный NS (RFC 4861 §7.2.3).
+                rules.push(NftRuleSpec {
+                    chain: "bridge_prerouting".to_owned(),
+                    comment: format!("p2-bridge-ndp-inspect-ns-{}", port.name),
+                    exprs: vec![
+                        NftExpr::MetaLoad {
+                            key: MetaKey::IifName,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: ifname_padded(&port.name),
+                        },
+                        NftExpr::MetaLoad {
+                            key: MetaKey::Protocol,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: ETH_P_IPV6.to_be_bytes().to_vec(),
+                        },
+                        NftExpr::MetaLoad {
+                            key: MetaKey::L4Proto,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: vec![PROTO_ICMPV6],
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Transport,
+                            offset: 0,
+                            len: 1,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Eq,
+                            data: vec![135u8],
+                        },
+                        NftExpr::PayloadLoad {
+                            base: PayloadBase::Network,
+                            offset: 8,
+                            len: 16,
+                            dreg: NFT_REG_1,
+                        },
+                        NftExpr::Cmp {
+                            sreg: NFT_REG_1,
+                            op: CmpOp::Neq,
+                            data: vec![0u8; 16],
+                        },
                         NftExpr::MetaLoad {
                             key: MetaKey::IifName,
                             dreg: NFT_REG_1,
@@ -397,19 +688,14 @@ pub fn compile_bridge_table(ir: &PolicyIr, table_name: &str) -> CompiledNftTable
     }
 }
 
-fn bridge_udp_port_pair_exprs(
+fn bridge_udp_port_exprs(
     ifname: &str,
     eth_proto: u16,
-    l4_offset_from_network: u32,
-    sport: u16,
-    dport: u16,
+    transport_port_offset: u32,
+    port: u16,
     allow_trusted: bool,
     log_prefix: &str,
 ) -> Vec<NftExpr> {
-    let proto_off = if eth_proto == ETH_P_IP { 9u32 } else { 6u32 };
-    let mut ports = [0u8; 4];
-    ports[0..2].copy_from_slice(&sport.to_be_bytes());
-    ports[2..4].copy_from_slice(&dport.to_be_bytes());
     let mut exprs = vec![
         NftExpr::MetaLoad {
             key: MetaKey::IifName,
@@ -429,10 +715,8 @@ fn bridge_udp_port_pair_exprs(
             op: CmpOp::Eq,
             data: eth_proto.to_be_bytes().to_vec(),
         },
-        NftExpr::PayloadLoad {
-            base: PayloadBase::Network,
-            offset: proto_off,
-            len: 1,
+        NftExpr::MetaLoad {
+            key: MetaKey::L4Proto,
             dreg: NFT_REG_1,
         },
         NftExpr::Cmp {
@@ -441,15 +725,15 @@ fn bridge_udp_port_pair_exprs(
             data: vec![PROTO_UDP],
         },
         NftExpr::PayloadLoad {
-            base: PayloadBase::Network,
-            offset: l4_offset_from_network,
-            len: 4,
+            base: PayloadBase::Transport,
+            offset: transport_port_offset,
+            len: 2,
             dreg: NFT_REG_1,
         },
         NftExpr::Cmp {
             sreg: NFT_REG_1,
             op: CmpOp::Eq,
-            data: ports.to_vec(),
+            data: port.to_be_bytes().to_vec(),
         },
         NftExpr::Log {
             group: BRIDGE_DHCP_SNOOP_NFLOG_GROUP,

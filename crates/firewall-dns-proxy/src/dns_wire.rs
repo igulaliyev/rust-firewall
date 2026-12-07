@@ -16,7 +16,9 @@ pub const DNS_TYPE_SRV: u16 = 33;
 pub const DNS_TYPE_OPT: u16 = 41;
 pub const DNS_TYPE_DS: u16 = 43;
 pub const DNS_TYPE_RRSIG: u16 = 46;
+pub const DNS_TYPE_NSEC: u16 = 47;
 pub const DNS_TYPE_DNSKEY: u16 = 48;
+pub const DNS_TYPE_NSEC3: u16 = 50;
 pub const DNS_TYPE_SVCB: u16 = 64;
 pub const DNS_TYPE_HTTPS: u16 = 65;
 
@@ -183,6 +185,26 @@ pub fn extract_response_answers(pkt: &[u8]) -> Vec<DnsAnswerRecord> {
         pos = rdata_start + rdlen;
     }
     out
+}
+
+/// Строит чистый ответ `NXDOMAIN` (`RCODE=3`, `ancount=0`, БЕЗ ложного `EDE 15: Blocked`)
+/// для попаданий в негативный кэш `harden-below-nxdomain` (RFC 8020 / RFC 2308).
+#[must_use]
+pub fn build_plain_nxdomain_response(query_pkt: &[u8]) -> Option<Vec<u8>> {
+    let (hdr, q) = parse_dns_query(query_pkt)?;
+    let mut out = Vec::with_capacity(q.question_end_offset + 16);
+    let resp_flags = DNS_FLAG_QR
+        | (hdr.flags & (0x7800 | DNS_FLAG_RD | DNS_FLAG_CD))
+        | DNS_FLAG_RA
+        | DNS_RCODE_NXDOMAIN;
+    out.extend_from_slice(&hdr.id.to_be_bytes());
+    out.extend_from_slice(&resp_flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    out.extend_from_slice(&query_pkt[12..q.question_end_offset]);
+    Some(out)
 }
 
 /// Строит чистый ответ `NXDOMAIN` (`RCODE=3`, `ancount=0`, БЕЗ Sinkhole IP!) с EDNS0 `RFC 8914 EDE`
@@ -440,21 +462,32 @@ pub fn strip_svcb_https_ech_params(raw_resp: &[u8]) -> (Vec<u8>, bool) {
 
 /// Декомпрессирует доменные имена внутри RDATA (`NS`, `CNAME`, `PTR`, `MX`, `SOA`, `SRV`),
 /// чтобы пересборка пакета после удаления `ech`/`RRSIG` никогда не ломала указатели сжатия `0xC0xx`.
+/// При чтении имя строго ограничено срезом `&raw_resp[..rstart + rdlen]`, чтобы несжатое имя
+/// не могло вычитать байты следующей записи, а обратные указатели сжатия (`< rstart`) продолжали работать.
 fn decompress_rr_rdata_for_rebuild(
     raw_resp: &[u8],
     rtype: u16,
     rstart: usize,
     rdlen: usize,
 ) -> Vec<u8> {
-    let slice = &raw_resp[rstart..rstart + rdlen];
+    let rend = rstart.saturating_add(rdlen);
+    if rend > raw_resp.len() {
+        return Vec::new();
+    }
+    let bounded_pkt = &raw_resp[..rend];
+    let slice = &raw_resp[rstart..rend];
     match rtype {
         DNS_TYPE_NS | DNS_TYPE_CNAME | DNS_TYPE_PTR => {
-            if let Some((name, _)) = decode_dns_name(raw_resp, rstart) {
+            if let Some((name, after)) = decode_dns_name(bounded_pkt, rstart)
+                && after == rend
+            {
                 return encode_dns_name(&name);
             }
         }
         DNS_TYPE_MX if rdlen >= 3 => {
-            if let Some((exch, _)) = decode_dns_name(raw_resp, rstart + 2) {
+            if let Some((exch, after)) = decode_dns_name(bounded_pkt, rstart + 2)
+                && after == rend
+            {
                 let mut out = Vec::with_capacity(2 + exch.len() + 2);
                 out.extend_from_slice(&slice[..2]);
                 out.extend_from_slice(&encode_dns_name(&exch));
@@ -462,7 +495,9 @@ fn decompress_rr_rdata_for_rebuild(
             }
         }
         DNS_TYPE_SRV if rdlen >= 7 => {
-            if let Some((target, _)) = decode_dns_name(raw_resp, rstart + 6) {
+            if let Some((target, after)) = decode_dns_name(bounded_pkt, rstart + 6)
+                && after == rend
+            {
                 let mut out = Vec::with_capacity(6 + target.len() + 2);
                 out.extend_from_slice(&slice[..6]);
                 out.extend_from_slice(&encode_dns_name(&target));
@@ -470,14 +505,14 @@ fn decompress_rr_rdata_for_rebuild(
             }
         }
         DNS_TYPE_SOA => {
-            if let Some((mname, after_mname)) = decode_dns_name(raw_resp, rstart)
-                && let Some((rname, after_rname)) = decode_dns_name(raw_resp, after_mname)
-                && after_rname + 20 <= rstart + rdlen
+            if let Some((mname, after_mname)) = decode_dns_name(bounded_pkt, rstart)
+                && let Some((rname, after_rname)) = decode_dns_name(bounded_pkt, after_mname)
+                && after_rname + 20 == rend
             {
                 let mut out = Vec::with_capacity(mname.len() + rname.len() + 24);
                 out.extend_from_slice(&encode_dns_name(&mname));
                 out.extend_from_slice(&encode_dns_name(&rname));
-                out.extend_from_slice(&raw_resp[after_rname..after_rname + 20]);
+                out.extend_from_slice(&bounded_pkt[after_rname..after_rname + 20]);
                 return out;
             }
         }
@@ -703,7 +738,7 @@ pub fn build_test_https_ech_response(txid: u16, qname: &str) -> Vec<u8> {
     out
 }
 
-/// Извлекает IP-адреса и минимальный TTL из A/AAAA записей ответа.
+/// Извлекает IP-адреса и TTL из A/AAAA записей ответа (без фильтрации по имени).
 #[must_use]
 pub fn extract_ips_with_ttl(answers: &[DnsAnswerRecord]) -> Vec<(IpAddr, u32)> {
     let mut ips = Vec::new();
@@ -715,6 +750,56 @@ pub fn extract_ips_with_ttl(answers: &[DnsAnswerRecord]) -> Vec<(IpAddr, u32)> {
         }
     }
     ips
+}
+
+/// Извлекает IP-адреса и TTL строго из A/AAAA записей, принадлежащих `qname` либо валидной цепочке
+/// `qname -> CNAME* -> final_name` (макс. 8 переходов, защита от циклов и отравления `@dns_snoop_ip`).
+#[must_use]
+pub fn extract_ips_with_ttl_for_qname(
+    qname: &str,
+    answers: &[DnsAnswerRecord],
+) -> Vec<(IpAddr, u32)> {
+    let norm = |s: &str| s.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut cur = norm(qname);
+    if cur.is_empty() {
+        return Vec::new();
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    visited.insert(cur.clone());
+
+    for _ in 0..8 {
+        let mut matched = Vec::new();
+        for rr in answers {
+            if norm(&rr.name) == cur {
+                match rr.data {
+                    DnsAnswerData::A(v4) => matched.push((IpAddr::V4(v4), rr.ttl)),
+                    DnsAnswerData::Aaaa(v6) => matched.push((IpAddr::V6(v6), rr.ttl)),
+                    _ => {}
+                }
+            }
+        }
+        if !matched.is_empty() {
+            return matched;
+        }
+        let next_cname = answers.iter().find_map(|rr| {
+            if norm(&rr.name) == cur
+                && let DnsAnswerData::Cname(target) = &rr.data
+            {
+                let t = norm(target);
+                (!t.is_empty()).then_some(t)
+            } else {
+                None
+            }
+        });
+        let Some(next) = next_cname else {
+            break;
+        };
+        if !visited.insert(next.clone()) {
+            break;
+        }
+        cur = next;
+    }
+    Vec::new()
 }
 
 /// Полная разобранная ресурсная запись DNS (с декомпрессированным RDATA для итеративного рекурсора и DNSSEC).
@@ -770,6 +855,72 @@ pub struct RrsigRecord {
     pub signature: Vec<u8>,
     /// Каноническая шапка RRSIG без подписи (для подписи/верификации RFC 4034 Section 6.2).
     pub rrsig_rdata_no_sig: Vec<u8>,
+}
+
+/// Разобранная запись `SOA` (RFC 1035 Section 3.3.13 / RFC 2308).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoaRecord {
+    pub mname: String,
+    pub rname: String,
+    pub serial: u32,
+    pub refresh: u32,
+    pub retry: u32,
+    pub expire: u32,
+    pub minimum: u32,
+}
+
+/// Разобранная запись `NSEC` (RFC 4034 Section 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NsecRecord {
+    pub next_domain_name: String,
+    pub type_bit_maps: Vec<u8>,
+}
+
+/// Разобранная запись `NSEC3` (RFC 5155 Section 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nsec3Record {
+    pub hash_algorithm: u8,
+    pub flags: u8,
+    pub iterations: u16,
+    pub salt: Vec<u8>,
+    pub next_hashed_owner: Vec<u8>,
+    pub type_bit_maps: Vec<u8>,
+}
+
+/// Декодирует несжатое доменное имя (`RRSIG`, `NSEC`, декомпрессированный `SOA`) —
+/// строго запрещает любые указатели сжатия `0xC0` (RFC 4034 §3.1.7 / §4.1.1).
+#[must_use]
+pub fn decode_uncompressed_dns_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut total_len = 0usize;
+
+    loop {
+        let &len = buf.get(pos)?;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let llen = usize::from(len);
+        pos += 1;
+        if pos + llen > buf.len() {
+            return None;
+        }
+        total_len = total_len.saturating_add(llen + 1);
+        if total_len > 255 {
+            return None;
+        }
+        let lbl = std::str::from_utf8(&buf[pos..pos + llen])
+            .ok()?
+            .to_ascii_lowercase();
+        labels.push(lbl);
+        pos += llen;
+    }
+
+    Some((labels.join("."), pos))
 }
 
 /// Декодирует DNS-имя с сохранением точного ASCII-регистра (для проверки `0x20`-эхо).
@@ -936,6 +1087,7 @@ pub fn parse_ds_rdata(rdata: &[u8]) -> Option<DsRecord> {
 }
 
 /// Разбирает RDATA записи `RRSIG` (type 46, RFC 4034 Section 3.1).
+/// `Signer's Name` строго обязан быть несжатым (RFC 4034 §3.1.7).
 #[must_use]
 pub fn parse_rrsig_rdata(rdata: &[u8]) -> Option<RrsigRecord> {
     if rdata.len() < 19 {
@@ -948,7 +1100,7 @@ pub fn parse_rrsig_rdata(rdata: &[u8]) -> Option<RrsigRecord> {
     let sig_expiration = u32::from_be_bytes([rdata[8], rdata[9], rdata[10], rdata[11]]);
     let sig_inception = u32::from_be_bytes([rdata[12], rdata[13], rdata[14], rdata[15]]);
     let key_tag = u16::from_be_bytes([rdata[16], rdata[17]]);
-    let (signer_name, sig_offset) = decode_dns_name(rdata, 18)?;
+    let (signer_name, sig_offset) = decode_uncompressed_dns_name(rdata, 18)?;
     if sig_offset >= rdata.len() {
         return None;
     }
@@ -968,6 +1120,305 @@ pub fn parse_rrsig_rdata(rdata: &[u8]) -> Option<RrsigRecord> {
         signature: rdata[sig_offset..].to_vec(),
         rrsig_rdata_no_sig,
     })
+}
+
+/// Разбирает декомпрессированную RDATA записи `SOA` (type 6).
+#[must_use]
+pub fn parse_soa_rdata(rdata: &[u8]) -> Option<SoaRecord> {
+    let (mname, after_m) = decode_uncompressed_dns_name(rdata, 0)?;
+    let (rname, after_r) = decode_uncompressed_dns_name(rdata, after_m)?;
+    if after_r + 20 != rdata.len() {
+        return None;
+    }
+    Some(SoaRecord {
+        mname,
+        rname,
+        serial: u32::from_be_bytes([
+            rdata[after_r],
+            rdata[after_r + 1],
+            rdata[after_r + 2],
+            rdata[after_r + 3],
+        ]),
+        refresh: u32::from_be_bytes([
+            rdata[after_r + 4],
+            rdata[after_r + 5],
+            rdata[after_r + 6],
+            rdata[after_r + 7],
+        ]),
+        retry: u32::from_be_bytes([
+            rdata[after_r + 8],
+            rdata[after_r + 9],
+            rdata[after_r + 10],
+            rdata[after_r + 11],
+        ]),
+        expire: u32::from_be_bytes([
+            rdata[after_r + 12],
+            rdata[after_r + 13],
+            rdata[after_r + 14],
+            rdata[after_r + 15],
+        ]),
+        minimum: u32::from_be_bytes([
+            rdata[after_r + 16],
+            rdata[after_r + 17],
+            rdata[after_r + 18],
+            rdata[after_r + 19],
+        ]),
+    })
+}
+
+/// Валидирует структуру `Type Bit Maps` записей `NSEC`/`NSEC3` по RFC 4034 §4.1.2 / RFC 5155 §3.2.1.
+#[must_use]
+pub fn validate_nsec_type_bitmaps(bitmaps: &[u8], allow_empty: bool) -> bool {
+    if bitmaps.is_empty() {
+        return allow_empty;
+    }
+    let mut pos = 0usize;
+    let mut prev_window: Option<u8> = None;
+    while pos < bitmaps.len() {
+        if pos + 2 > bitmaps.len() {
+            return false;
+        }
+        let window = bitmaps[pos];
+        let len = usize::from(bitmaps[pos + 1]);
+        if len == 0 || len > 32 || pos + 2 + len > bitmaps.len() {
+            return false;
+        }
+        if let Some(prev) = prev_window
+            && window <= prev
+        {
+            return false;
+        }
+        // RFC 4034 §4.1.2: хвостовой нулевой байт в блоке запрещён
+        if bitmaps[pos + 2 + len - 1] == 0 {
+            return false;
+        }
+        prev_window = Some(window);
+        pos += 2 + len;
+    }
+    true
+}
+
+/// Проверяет, установлен ли тип записи `rtype` в валидной битовой карте `NSEC`/`NSEC3`.
+#[must_use]
+pub fn nsec_bitmap_has_type(bitmaps: &[u8], rtype: u16) -> bool {
+    let target_window = (rtype >> 8) as u8;
+    let low = usize::from(rtype & 0x00FF);
+    let byte_idx = low / 8;
+    let bit_mask = 0x80u8 >> (low % 8);
+
+    let mut pos = 0usize;
+    while pos + 2 <= bitmaps.len() {
+        let window = bitmaps[pos];
+        let len = usize::from(bitmaps[pos + 1]);
+        if len == 0 || len > 32 || pos + 2 + len > bitmaps.len() {
+            return false;
+        }
+        if window == target_window {
+            if byte_idx < len {
+                return (bitmaps[pos + 2 + byte_idx] & bit_mask) != 0;
+            }
+            return false;
+        }
+        if window > target_window {
+            return false;
+        }
+        pos += 2 + len;
+    }
+    false
+}
+
+/// Кодирует отсортированный список RR-типов в RFC 4034/5155 `Type Bit Maps` (для сборки тестов и верификации).
+#[must_use]
+pub fn encode_nsec_type_bitmaps(types: &[u16]) -> Vec<u8> {
+    let mut by_window: std::collections::BTreeMap<u8, [u8; 32]> = std::collections::BTreeMap::new();
+    for &rtype in types {
+        let win = (rtype >> 8) as u8;
+        let low = usize::from(rtype & 0x00FF);
+        let entry = by_window.entry(win).or_insert([0u8; 32]);
+        entry[low / 8] |= 0x80u8 >> (low % 8);
+    }
+    let mut out = Vec::new();
+    for (win, block) in by_window {
+        let Some(last_nz) = block.iter().rposition(|&b| b != 0) else {
+            continue;
+        };
+        let len = last_nz + 1;
+        out.push(win);
+        out.push(len as u8);
+        out.extend_from_slice(&block[..len]);
+    }
+    out
+}
+
+/// Разбирает RDATA записи `NSEC` (type 47, RFC 4034 Section 4.1).
+/// `Next Domain Name` строго несжатый; битовая карта обязана быть непустой и валидной.
+#[must_use]
+pub fn parse_nsec_rdata(rdata: &[u8]) -> Option<NsecRecord> {
+    let (next_domain_name, bm_start) = decode_uncompressed_dns_name(rdata, 0)?;
+    let bitmaps = &rdata[bm_start..];
+    if !validate_nsec_type_bitmaps(bitmaps, false) {
+        return None;
+    }
+    Some(NsecRecord {
+        next_domain_name,
+        type_bit_maps: bitmaps.to_vec(),
+    })
+}
+
+/// Разбирает RDATA записи `NSEC3` (type 50, RFC 5155 Section 3.2).
+/// Отклоняет неизвестные флаги (`(flags & !0x01) != 0`), но допускает пустую `type_bit_maps` для ENT.
+#[must_use]
+pub fn parse_nsec3_rdata(rdata: &[u8]) -> Option<Nsec3Record> {
+    if rdata.len() < 6 {
+        return None;
+    }
+    let hash_algorithm = rdata[0];
+    let flags = rdata[1];
+    if (flags & !0x01) != 0 {
+        return None;
+    }
+    let iterations = u16::from_be_bytes([rdata[2], rdata[3]]);
+    let salt_len = usize::from(rdata[4]);
+    let hash_len_pos = 5usize.checked_add(salt_len)?;
+    if hash_len_pos >= rdata.len() {
+        return None;
+    }
+    let salt = rdata[5..hash_len_pos].to_vec();
+    let hash_len = usize::from(rdata[hash_len_pos]);
+    if hash_len == 0 {
+        return None;
+    }
+    let hash_start = hash_len_pos + 1;
+    let bm_start = hash_start.checked_add(hash_len)?;
+    if bm_start > rdata.len() {
+        return None;
+    }
+    let next_hashed_owner = rdata[hash_start..bm_start].to_vec();
+    let bitmaps = &rdata[bm_start..];
+    if !validate_nsec_type_bitmaps(bitmaps, true) {
+        return None;
+    }
+    Some(Nsec3Record {
+        hash_algorithm,
+        flags,
+        iterations,
+        salt,
+        next_hashed_owner,
+        type_bit_maps: bitmaps.to_vec(),
+    })
+}
+
+/// Извлекает EDNS0 флаг `DO` (DNSSEC OK, bit 15) из секции Additional клиентского DNS-запроса.
+#[must_use]
+pub fn extract_edns_do_bit(pkt: &[u8]) -> bool {
+    let Some(hdr) = parse_dns_header(pkt) else {
+        return false;
+    };
+    let mut pos = 12usize;
+    for _ in 0..hdr.qdcount {
+        let Some((_, next)) = decode_dns_name(pkt, pos) else {
+            return false;
+        };
+        pos = match next.checked_add(4) {
+            Some(p) if p <= pkt.len() => p,
+            _ => return false,
+        };
+    }
+    let skip_rrs = usize::from(hdr.ancount) + usize::from(hdr.nscount);
+    for _ in 0..skip_rrs {
+        let Some((_, next)) = decode_dns_name(pkt, pos) else {
+            return false;
+        };
+        if next + 10 > pkt.len() {
+            return false;
+        }
+        let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
+        pos = next + 10 + rdlen;
+        if pos > pkt.len() {
+            return false;
+        }
+    }
+    for _ in 0..hdr.arcount {
+        let Some((_, next)) = decode_dns_name(pkt, pos) else {
+            return false;
+        };
+        if next + 10 > pkt.len() {
+            return false;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let edns_flags =
+            u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
+        let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
+        let rdata_end = next + 10 + rdlen;
+        if rdata_end > pkt.len() {
+            return false;
+        }
+        if rtype == DNS_TYPE_OPT {
+            return (edns_flags & EDNS_DO_BIT) != 0;
+        }
+        pos = rdata_end;
+    }
+    false
+}
+
+/// Извлекает минимальный негативный TTL (RFC 2308 §5: `min(SOA.ttl, SOA.minimum)`) из секции Authority.
+#[must_use]
+pub fn extract_negative_soa_ttl(pkt: &[u8]) -> Option<u32> {
+    let parsed = parse_full_dns_packet(pkt)?;
+    for rr in &parsed.authorities {
+        if rr.rtype == DNS_TYPE_SOA
+            && let Some(soa) = parse_soa_rdata(&rr.rdata)
+        {
+            return Some(rr.ttl.min(soa.minimum));
+        }
+    }
+    None
+}
+
+/// Пересобирает очищенный от out-of-bailiwick записей DNS-ответ, сохраняя клиентский TXID,
+/// `0x20`-регистр вопроса, `RA=1`, `AA` и флаг `AD`.
+#[must_use]
+pub fn rebuild_dns_response(
+    client_query: &[u8],
+    source_flags: u16,
+    rcode: u16,
+    ad_verified: bool,
+    answers: &[ParsedDnsRr],
+    authorities: &[ParsedDnsRr],
+    additionals: &[ParsedDnsRr],
+) -> Option<Vec<u8>> {
+    let (client_hdr, client_q) = parse_dns_query(client_query)?;
+    let resp_flags = DNS_FLAG_QR
+        | (client_hdr.flags & (0x7800 | DNS_FLAG_RD))
+        | (source_flags & DNS_FLAG_AA)
+        | DNS_FLAG_RA
+        | if ad_verified { DNS_FLAG_AD } else { 0 }
+        | (rcode & 0x000F);
+
+    let mut out = Vec::with_capacity(client_q.question_end_offset + 256);
+    out.extend_from_slice(&client_hdr.id.to_be_bytes());
+    out.extend_from_slice(&resp_flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&u16::try_from(answers.len()).ok()?.to_be_bytes());
+    out.extend_from_slice(&u16::try_from(authorities.len()).ok()?.to_be_bytes());
+    out.extend_from_slice(&u16::try_from(additionals.len()).ok()?.to_be_bytes());
+    out.extend_from_slice(&client_query[12..client_q.question_end_offset]);
+
+    for sec in [answers, authorities, additionals] {
+        for rr in sec {
+            if rr.rtype == DNS_TYPE_OPT {
+                out.push(0x00);
+            } else {
+                out.extend_from_slice(&encode_dns_name(&rr.name));
+            }
+            out.extend_from_slice(&rr.rtype.to_be_bytes());
+            out.extend_from_slice(&rr.rclass.to_be_bytes());
+            out.extend_from_slice(&rr.ttl.to_be_bytes());
+            out.extend_from_slice(&u16::try_from(rr.rdata.len()).ok()?.to_be_bytes());
+            out.extend_from_slice(&rr.rdata);
+        }
+    }
+    Some(out)
 }
 
 /// Строит итеративный EDNS0 DNS-запрос (`RD=0`, `UDP payload=1232`, опционально `DO=1`)

@@ -11,7 +11,7 @@ use rustix::net::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::anti_ssrf::{SsrfPolicy, resolve_and_pin_target};
+use crate::anti_ssrf::{SsrfPolicy, resolve_and_pin_target, resolve_and_pin_target_async};
 
 /// Минимальный и максимальный допустимый таймаут диагностических проб.
 pub const MIN_PROBE_TIMEOUT_MS: u64 = 100;
@@ -34,6 +34,23 @@ pub fn icmp_ping_unprivileged(
     policy: &SsrfPolicy,
 ) -> Result<ProbeResult, String> {
     let pinned = resolve_and_pin_target(host, 1, policy)?;
+    icmp_ping_pinned_addr(pinned, timeout)
+}
+
+/// Асинхронный вариант `icmp_ping_unprivileged` (DNS-разрешение через `resolve_and_pin_target_async`,
+/// блокирующий `SOCK_DGRAM` ICMP вынесен в `tokio::task::spawn_blocking`).
+pub async fn icmp_ping_unprivileged_async(
+    host: &str,
+    timeout: Duration,
+    policy: &SsrfPolicy,
+) -> Result<ProbeResult, String> {
+    let pinned = resolve_and_pin_target_async(host, 1, policy).await?;
+    tokio::task::spawn_blocking(move || icmp_ping_pinned_addr(pinned, timeout))
+        .await
+        .map_err(|e| format!("icmp ping task failed: {e}"))?
+}
+
+fn icmp_ping_pinned_addr(pinned: SocketAddr, timeout: Duration) -> Result<ProbeResult, String> {
     let clamped = clamp_timeout(timeout);
     let started = Instant::now();
 
@@ -132,7 +149,7 @@ pub async fn tcping_pinned(
     timeout: Duration,
     policy: &SsrfPolicy,
 ) -> Result<ProbeResult, String> {
-    let pinned: SocketAddr = resolve_and_pin_target(host, port, policy)?;
+    let pinned: SocketAddr = resolve_and_pin_target_async(host, port, policy).await?;
     let clamped = clamp_timeout(timeout);
     let started = Instant::now();
 

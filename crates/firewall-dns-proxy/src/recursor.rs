@@ -1,16 +1,20 @@
 //! 100% Safe-Rust встроенный итеративный DNSSEC-рекурсор (`TI-03` / `TI-05`, ZERO `ring`):
 //! - итеративное разрешение от `root_hints` (`UDP` + автоматический `TCP` fallback при `TC=1`);
 //! - `QNAME minimisation` (RFC 9156), рандомизация `0x20` с проверкой точного эхо регистра;
-//! - строгий bailiwick `harden-glue` и `harden-below-nxdomain` (RFC 8020);
-//! - жёсткие квоты против `NXNSAttack` (`max_delegation_depth <= 16`, `<= 4` NS/уровень, общий бюджет `<= 32`);
+//! - строгий bailiwick `harden-glue`, очистка out-of-bailiwick записей финального ответа,
+//!   преследование cross-zone `CNAME` и sub-resolution для glueless `NS`;
+//! - TTL-ограниченный негативный кэш `harden-below-nxdomain` (RFC 8020 + RFC 2308), применяющий
+//!   поддерево строго для DNSSEC-валидированных `NXDOMAIN`;
+//! - жёсткие квоты против `NXNSAttack` и `KeyTrap` (`CVE-2023-50387`);
 //! - встроенные фильтры `rpz-nsdname` и `rpz-nsip` (`<= 5000` записей -> `NXDOMAIN + EDE 15`);
-//! - полная криптографическая цепочка `DNSSEC` (`DS -> DNSKEY -> RRSIG`) на `aws-lc-rs`
-//!   (`RSASHA256 (8)`, `ECDSAP256SHA256 (13)`, `ECDSAP384SHA384 (14)`, `ED25519 (15)`):
-//!   выставляет `AD=1` строго при валидной цепочке и возвращает `SERVFAIL + RFC 8914 EDE 6 (DNSSEC Bogus)`
-//!   при любой ошибке подписи или цепочки доверия.
+//! - полная криптографическая цепочка `DNSSEC` (`DS -> DNSKEY -> RRSIG` + `NSEC`/`NSEC3` доказательства
+//!   отсутствия для insecure delegation, `NXDOMAIN`, `NODATA` и wildcard-синтеза) на `aws-lc-rs`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,13 +30,16 @@ use ipnet::IpNet;
 use tokio::net::UdpSocket;
 
 use crate::dns_wire::{
-    DNS_FLAG_AA, DNS_FLAG_QR, DNS_FLAG_TC, DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN, DNS_TYPE_A,
-    DNS_TYPE_AAAA, DNS_TYPE_CNAME, DNS_TYPE_DNSKEY, DNS_TYPE_DS, DNS_TYPE_MX, DNS_TYPE_NS,
-    DNS_TYPE_PTR, DNS_TYPE_RRSIG, DNS_TYPE_SOA, DNS_TYPE_SRV, DnskeyRecord, DsRecord, EDE_BLOCKED,
-    EDE_DNSSEC_BOGUS, ParsedDnsPacket, ParsedDnsRr, RrsigRecord, build_iterative_edns0_query,
-    build_nxdomain_with_ede, build_servfail_with_ede, compute_dnskey_key_tag, decode_dns_name,
-    encode_dns_name, parse_dns_query, parse_dnskey_rdata, parse_ds_rdata, parse_full_dns_packet,
-    parse_rrsig_rdata, rewrite_dns_txid_and_qname_case, set_dns_ad_flag,
+    DNS_FLAG_AA, DNS_FLAG_CD, DNS_FLAG_QR, DNS_FLAG_TC, DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN,
+    DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_CNAME, DNS_TYPE_DNSKEY, DNS_TYPE_DS, DNS_TYPE_MX,
+    DNS_TYPE_NS, DNS_TYPE_NSEC, DNS_TYPE_NSEC3, DNS_TYPE_OPT, DNS_TYPE_PTR, DNS_TYPE_RRSIG,
+    DNS_TYPE_SOA, DNS_TYPE_SRV, DnskeyRecord, DsRecord, EDE_BLOCKED, EDE_DNSSEC_BOGUS, Nsec3Record,
+    NsecRecord, ParsedDnsPacket, ParsedDnsRr, RrsigRecord, build_iterative_edns0_query,
+    build_nxdomain_with_ede, build_plain_nxdomain_response, build_servfail_with_ede,
+    compute_dnskey_key_tag, decode_dns_name, encode_dns_name, extract_edns_do_bit,
+    nsec_bitmap_has_type, parse_dns_query, parse_dnskey_rdata, parse_ds_rdata,
+    parse_full_dns_packet, parse_nsec_rdata, parse_nsec3_rdata, parse_rrsig_rdata, parse_soa_rdata,
+    rebuild_dns_response,
 };
 use crate::proxy_engine::query_tcp_dns;
 
@@ -40,6 +47,24 @@ use crate::proxy_engine::query_tcp_dns;
 pub const MAX_TOTAL_ITERATIVE_QUERIES: usize = 32;
 /// Потолок негативного кэша `harden-below-nxdomain`.
 pub const MAX_NXDOMAIN_CACHE_ENTRIES: usize = 4096;
+/// Потолок криптографических проверок `RRSIG` на один RRset (защита от KeyTrap CVE-2023-50387).
+pub const MAX_SIG_VERIFICATIONS_PER_RRSET: usize = 8;
+/// Суммарный потолок криптографических проверок на один клиентский DNS-запрос (KeyTrap).
+pub const MAX_CRYPTO_VALIDATIONS_PER_QUERY: usize = 32;
+/// Потолок числа ключей `DNSKEY` в одной зоне.
+pub const MAX_DNSKEYS_PER_ZONE: usize = 32;
+/// Потолок числа записей `DS` на делегирование.
+pub const MAX_DS_PER_ZONE: usize = 16;
+/// Потолок числа итераций `NSEC3` (RFC 9276 / защита от CPU DoS).
+pub const MAX_NSEC3_ITERATIONS: u16 = 150;
+/// Потолок числа вычислений хеша `NSEC3` на один клиентский запрос.
+pub const MAX_NSEC3_HASH_CALCS: usize = 64;
+/// Потолок длины цепочки `CNAME`.
+pub const MAX_CNAME_CHAIN_HOPS: usize = 8;
+/// Максимальная глубина рекурсивного разрешения glueless `NS`.
+pub const MAX_GLUELESS_DEPTH: usize = 2;
+/// Максимум glueless `NS`, разрешаемых на одном делегировании.
+pub const MAX_GLUELESS_NS_RESOLVES: usize = 2;
 
 /// Алгоритмы DNSSEC, поддерживаемые встроенным валидатором на `aws-lc-rs`.
 pub const DNSSEC_ALG_RSASHA256: u8 = 8;
@@ -51,6 +76,9 @@ pub const DNSSEC_ALG_ED25519: u8 = 15;
 pub const DS_DIGEST_SHA256: u8 = 2;
 pub const DS_DIGEST_SHA384: u8 = 4;
 
+/// Тип RR `DNAME` (RFC 6672), проверяется при поиске Closest Encloser в `NSEC3`.
+const DNS_TYPE_DNAME: u16 = 39;
+
 /// Снимок одного итеративного ответа (используется и для аудита тестов QNAME minimisation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecursorStats {
@@ -60,14 +88,34 @@ pub struct RecursorStats {
     pub rejected_out_of_bailiwick_glue: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NegativeCacheEntry {
+    expires_at_unix: u64,
+    dnssec_validated: bool,
+}
+
+#[derive(Default)]
+struct ValidationBudget {
+    crypto_ops: usize,
+    nsec3_hashes: usize,
+    hash_cache: BTreeMap<(Vec<u8>, u16, String), [u8; 20]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ValidatedRrsetInfo {
+    /// Если подпись была сгенерирована из wildcard-записи (`sig.labels < rr_labels`),
+    /// здесь хранится базовое имя (source of synthesis без `*.`).
+    wildcard_base: Option<String>,
+}
+
 /// Встроенный 100% safe-Rust итеративный DNSSEC-рекурсор.
 #[derive(Clone)]
 pub struct SafeRustRecursor {
     pub cfg: RustRecursorConfig,
     /// Таблица портов по IP для лабораторных/моковых иерархий (в проде пуста -> порт 53).
     pub port_overrides: BTreeMap<IpAddr, u16>,
-    /// Ограниченный кэш `harden-below-nxdomain` (RFC 8020).
-    nxdomain_zones: Arc<Mutex<BTreeSet<String>>>,
+    /// TTL-ограниченный негативный кэш `harden-below-nxdomain` (RFC 8020 + RFC 2308).
+    nxdomain_zones: Arc<Mutex<BTreeMap<String, NegativeCacheEntry>>>,
 }
 
 impl SafeRustRecursor {
@@ -76,7 +124,7 @@ impl SafeRustRecursor {
         Self {
             cfg,
             port_overrides: BTreeMap::new(),
-            nxdomain_zones: Arc::new(Mutex::new(BTreeSet::new())),
+            nxdomain_zones: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -124,28 +172,77 @@ impl SafeRustRecursor {
         None
     }
 
-    fn is_below_cached_nxdomain(&self, qname: &str) -> bool {
+    fn lookup_cached_nxdomain(&self, qname: &str, now_unix: u64) -> Option<bool> {
         let norm = normalize_zone_name(qname);
-        let Ok(guard) = self.nxdomain_zones.lock() else {
-            return false;
+        if norm.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.nxdomain_zones.lock() else {
+            return None;
         };
-        guard
-            .iter()
-            .any(|nx| !nx.is_empty() && is_subdomain_or_equal(&norm, nx))
+        guard.retain(|_, entry| entry.expires_at_unix > now_unix);
+        for (nx, entry) in guard.iter() {
+            if nx.is_empty() {
+                continue;
+            }
+            if entry.dnssec_validated {
+                // RFC 8020 subtree synthesis строго для DNSSEC-валидированного NXDOMAIN
+                if is_subdomain_or_equal(&norm, nx) {
+                    return Some(true);
+                }
+            } else if norm == *nx {
+                // Неподписанный NXDOMAIN никогда не отравляет дочерние/соседние поддеревья!
+                return Some(false);
+            }
+        }
+        None
     }
 
-    fn record_nxdomain_zone(&self, qname: &str) {
+    fn record_nxdomain_zone(
+        &self,
+        qname: &str,
+        authorities: &[ParsedDnsRr],
+        scope_zone: &str,
+        now_unix: u64,
+        dnssec_validated: bool,
+    ) {
         let norm = normalize_zone_name(qname);
         if norm.is_empty() {
             return;
         }
-        if let Ok(mut guard) = self.nxdomain_zones.lock() {
-            if guard.len() >= MAX_NXDOMAIN_CACHE_ENTRIES
-                && let Some(first) = guard.iter().next().cloned()
-            {
-                guard.remove(&first);
+        // RFC 2308 §5: негативный TTL берём строго из in-bailiwick SOA (`min(SOA.ttl, SOA.minimum)`)
+        let Some(raw_ttl) = authorities.iter().find_map(|rr| {
+            if rr.rtype == DNS_TYPE_SOA && is_in_bailiwick(&rr.name, scope_zone) {
+                parse_soa_rdata(&rr.rdata).map(|soa| u64::from(rr.ttl.min(soa.minimum)))
+            } else {
+                None
             }
-            guard.insert(norm);
+        }) else {
+            return;
+        };
+        let ttl = if dnssec_validated {
+            raw_ttl.clamp(5, 900)
+        } else {
+            raw_ttl.clamp(5, 120)
+        };
+        let expires_at_unix = now_unix.saturating_add(ttl);
+        if let Ok(mut guard) = self.nxdomain_zones.lock() {
+            guard.retain(|_, entry| entry.expires_at_unix > now_unix);
+            if guard.len() >= MAX_NXDOMAIN_CACHE_ENTRIES
+                && let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at_unix)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+            guard.insert(
+                norm,
+                NegativeCacheEntry {
+                    expires_at_unix,
+                    dnssec_validated,
+                },
+            );
         }
     }
 
@@ -155,374 +252,772 @@ impl SafeRustRecursor {
         client_query: &[u8],
         now_unix_override: Option<u64>,
     ) -> Result<(Vec<u8>, RecursorStats), String> {
-        let (client_hdr, client_q) = parse_dns_query(client_query)
-            .ok_or_else(|| "recursor: некорректный клиентский DNS-запрос".to_owned())?;
-        let target_qname = normalize_zone_name(&client_q.qname);
         let now_unix = now_unix_override.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs())
         });
-
         let mut stats = RecursorStats {
             total_queries_sent: 0,
             dnssec_validated: false,
             blocked_by_rpz_ns: false,
             rejected_out_of_bailiwick_glue: 0,
         };
+        let mut budget = ValidationBudget::default();
+        let resp = self
+            .resolve_iterative_inner(client_query, now_unix, 0, &mut stats, &mut budget)
+            .await?;
+        Ok((resp, stats))
+    }
 
-        // 1. RFC 8020 `harden-below-nxdomain`: немедленный NXDOMAIN для потомков известного NXDOMAIN
-        if self.is_below_cached_nxdomain(&target_qname) {
-            let resp = build_nxdomain_with_ede(client_query, EDE_BLOCKED, "harden-below-nxdomain")
-                .ok_or_else(|| "build nxdomain failed".to_owned())?;
-            return Ok((resp, stats));
-        }
+    fn resolve_iterative_inner<'a>(
+        &'a self,
+        client_query: &'a [u8],
+        now_unix: u64,
+        glueless_depth: usize,
+        stats: &'a mut RecursorStats,
+        budget: &'a mut ValidationBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let (client_hdr, client_q) = parse_dns_query(client_query)
+                .ok_or_else(|| "recursor: некорректный клиентский DNS-запрос".to_owned())?;
+            let client_do = extract_edns_do_bit(client_query);
+            let client_cd = (client_hdr.flags & DNS_FLAG_CD) != 0;
+            let mut target_qname = normalize_zone_name(&client_q.qname);
 
-        if self.cfg.root_hints.is_empty() {
-            return Err("recursor: пустой список root_hints".to_owned());
-        }
-
-        let max_depth = usize::from(self.cfg.max_delegation_depth.clamp(1, 16));
-        let max_ns_per_level = usize::from(self.cfg.max_ns_queries_per_level.clamp(1, 4));
-        let want_dnssec = self.cfg.dnssec_validate;
-
-        let mut current_zone = String::new(); // "." (корень)
-        let mut current_servers: Vec<SocketAddr> = self.cfg.root_hints.clone();
-
-        // Активная цепочка доверия DNSSEC для текущей зоны (`DS` из родителя или Trust Anchor)
-        let mut active_ds_set: Vec<DsRecord> = self
-            .cfg
-            .trust_anchors_ds
-            .iter()
-            .filter(|ta| normalize_zone_name(&ta.zone) == current_zone)
-            .filter_map(trust_anchor_to_ds)
-            .collect();
-        let mut zone_dnskeys_cache: BTreeMap<String, Vec<(u16, DnskeyRecord)>> = BTreeMap::new();
-        let mut chain_is_signed = want_dnssec && !active_ds_set.is_empty();
-
-        for _depth in 0..max_depth {
-            if stats.total_queries_sent >= MAX_TOTAL_ITERATIVE_QUERIES {
-                let sf = build_servfail_with_ede(
-                    client_query,
-                    EDE_DNSSEC_BOGUS,
-                    "nxnsattack-query-budget-exceeded",
-                )
-                .ok_or_else(|| "build servfail".to_owned())?;
-                return Ok((sf, stats));
+            // 1. RFC 8020 + RFC 2308 TTL-ограниченный негативный кэш (без ложного `EDE 15: Blocked`)
+            if let Some(validated) = self.lookup_cached_nxdomain(&target_qname, now_unix) {
+                let effective_ad = validated && !client_cd;
+                stats.dnssec_validated = effective_ad;
+                let resp = build_plain_nxdomain_response(client_query)
+                    .ok_or_else(|| "build nxdomain failed".to_owned())?;
+                return Ok(crate::dns_wire::set_dns_ad_flag(&resp, effective_ad));
             }
 
-            // Проверка `rpz-nsip` для текущих серверов зоны
-            for srv in &current_servers {
-                if let Some(cidr) = self.match_rpz_nsip(srv.ip()) {
-                    stats.blocked_by_rpz_ns = true;
-                    let resp = build_nxdomain_with_ede(
-                        client_query,
-                        EDE_BLOCKED,
-                        &format!("rpz-nsip={cidr}"),
-                    )
-                    .ok_or_else(|| "build nxdomain".to_owned())?;
-                    return Ok((resp, stats));
-                }
+            if self.cfg.root_hints.is_empty() {
+                return Err("recursor: пустой список root_hints".to_owned());
             }
 
-            // Если зона подписана (имеет активные DS / Trust Anchor), предварительно запрашиваем и
-            // криптографически валидируем `DNSKEY` текущей зоны (`DS -> DNSKEY` + `RRSIG(DNSKEY)`).
-            if chain_is_signed && !zone_dnskeys_cache.contains_key(&current_zone) {
-                let dnskey_res = self
-                    .fetch_and_validate_zone_dnskeys(
-                        &current_zone,
-                        &current_servers,
-                        &active_ds_set,
-                        now_unix,
-                        &mut stats,
-                    )
-                    .await;
-                match dnskey_res {
-                    Ok(keys) => {
-                        zone_dnskeys_cache.insert(current_zone.clone(), keys);
-                    }
-                    Err(reason) => {
-                        let sf = build_servfail_with_ede(client_query, EDE_DNSSEC_BOGUS, &reason)
-                            .ok_or_else(|| "build servfail".to_owned())?;
-                        return Ok((sf, stats));
-                    }
-                }
-            }
+            let max_depth = usize::from(self.cfg.max_delegation_depth.clamp(1, 16));
+            let max_ns_per_level = usize::from(self.cfg.max_ns_queries_per_level.clamp(1, 4));
+            // RFC 4035 §3.2.2: при `CD=1` локальная DNSSEC-блокировка отключена (`AD=0`),
+            // но при `DO=1` всё равно запрашиваем DNSSEC-записи у авторитетного сервера для клиента.
+            let want_dnssec = self.cfg.dnssec_validate && !client_cd;
+            let upstream_do = want_dnssec || client_do;
 
-            // QNAME minimisation (RFC 9156): на промежуточных серверах посылаем только следующую метку!
-            let (step_qname, step_qtype, is_final_step) = if self.cfg.qname_minimisation {
-                match qname_minimisation_next_label(&current_zone, &target_qname) {
-                    Some(next_lbl) if next_lbl != target_qname => (next_lbl, DNS_TYPE_NS, false),
-                    _ => (target_qname.clone(), client_q.qtype, true),
-                }
-            } else {
-                (target_qname.clone(), client_q.qtype, true)
-            };
+            let mut current_zone = String::new(); // "." (корень)
+            let mut qmin_cursor = String::new();
+            let mut current_servers: Vec<SocketAddr> = self.cfg.root_hints.clone();
 
-            let (raw_resp, parsed) = match self
-                .send_iterative_query(
-                    &current_servers,
-                    &step_qname,
-                    step_qtype,
-                    want_dnssec,
-                    max_ns_per_level,
-                    &mut stats,
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    let sf = build_servfail_with_ede(client_query, EDE_DNSSEC_BOGUS, &e)
-                        .ok_or_else(|| "build servfail".to_owned())?;
-                    return Ok((sf, stats));
-                }
-            };
-
-            let rcode = parsed.header.flags & 0x000F;
-            let is_aa = (parsed.header.flags & DNS_FLAG_AA) != 0;
-
-            // Обработка NXDOMAIN (и запись в кэш `harden-below-nxdomain`)
-            if rcode == DNS_RCODE_NXDOMAIN {
-                self.record_nxdomain_zone(&step_qname);
-                if is_final_step || step_qname == target_qname {
-                    let fixed =
-                        rewrite_dns_txid_and_qname_case(&raw_resp, client_query, client_hdr.id);
-                    return Ok((set_dns_ad_flag(&fixed, false), stats));
-                }
-                let nx = build_nxdomain_with_ede(
-                    client_query,
-                    EDE_BLOCKED,
-                    "nxdomain-intermediate-qname",
-                )
-                .ok_or_else(|| "build nxdomain".to_owned())?;
-                return Ok((nx, stats));
-            }
-
-            // Проверяем, является ли ответ делегированием (NS в Authority без финального ответа)
-            let referral_ns: Vec<ParsedDnsRr> = parsed
-                .authorities
+            let mut active_ds_set: Vec<DsRecord> = self
+                .cfg
+                .trust_anchors_ds
                 .iter()
-                .filter(|rr| rr.rtype == DNS_TYPE_NS)
-                .cloned()
+                .filter(|ta| normalize_zone_name(&ta.zone) == current_zone)
+                .filter_map(trust_anchor_to_ds)
                 .collect();
+            let mut zone_dnskeys_cache: BTreeMap<String, Vec<(u16, DnskeyRecord)>> =
+                BTreeMap::new();
+            let mut chain_is_signed = want_dnssec && !active_ds_set.is_empty();
 
-            if !referral_ns.is_empty() && (!is_aa || !is_final_step) && parsed.answers.is_empty() {
-                let child_zone = normalize_zone_name(&referral_ns[0].name);
-                // Защита от зацикливания делегирования: дочерняя зона обязана быть глубже текущей
-                if !is_strict_subdomain(&child_zone, &current_zone)
-                    || !is_subdomain_or_equal(&target_qname, &child_zone)
-                {
+            let mut accumulated_cname_answers: Vec<ParsedDnsRr> = Vec::new();
+            let mut seen_cnames: BTreeSet<String> = BTreeSet::new();
+            let mut cname_hops: usize = 0;
+            let mut all_cname_hops_validated = true;
+
+            for _depth in 0..(max_depth + MAX_CNAME_CHAIN_HOPS * 4) {
+                if _depth >= max_depth && cname_hops == 0 {
                     let sf = build_servfail_with_ede(
                         client_query,
                         EDE_DNSSEC_BOGUS,
-                        "invalid-delegation-loop",
+                        "max-delegation-depth-exceeded",
                     )
                     .ok_or_else(|| "build servfail".to_owned())?;
-                    return Ok((sf, stats));
+                    return Ok(sf);
+                }
+                if stats.total_queries_sent >= MAX_TOTAL_ITERATIVE_QUERIES {
+                    let sf = build_servfail_with_ede(
+                        client_query,
+                        EDE_DNSSEC_BOGUS,
+                        "nxnsattack-query-budget-exceeded",
+                    )
+                    .ok_or_else(|| "build servfail".to_owned())?;
+                    return Ok(sf);
                 }
 
-                // Проверка `rpz-nsdname` на имена NS в делегировании
-                let mut ns_hosts = Vec::new();
-                for ns_rr in referral_ns.iter().take(max_ns_per_level) {
-                    if let Some((ns_host, _)) = decode_dns_name(&ns_rr.rdata, 0) {
-                        if let Some(matched) = self.match_rpz_nsdname(&ns_host) {
-                            stats.blocked_by_rpz_ns = true;
-                            let resp = build_nxdomain_with_ede(
-                                client_query,
-                                EDE_BLOCKED,
-                                &format!("rpz-nsdname={matched}"),
-                            )
-                            .ok_or_else(|| "build nxdomain".to_owned())?;
-                            return Ok((resp, stats));
-                        }
-                        ns_hosts.push(normalize_zone_name(&ns_host));
+                // Проверка `rpz-nsip` для текущих серверов зоны
+                for srv in &current_servers {
+                    if let Some(cidr) = self.match_rpz_nsip(srv.ip()) {
+                        stats.blocked_by_rpz_ns = true;
+                        let resp = build_nxdomain_with_ede(
+                            client_query,
+                            EDE_BLOCKED,
+                            &format!("rpz-nsip={cidr}"),
+                        )
+                        .ok_or_else(|| "build nxdomain".to_owned())?;
+                        return Ok(resp);
                     }
                 }
 
-                // DNSSEC валидация `DS` делегирования в родительской зоне!
-                if chain_is_signed {
-                    let ds_rrs: Vec<ParsedDnsRr> = parsed
+                // Если зона подписана (имеет активные DS / Trust Anchor), предварительно запрашиваем и
+                // криптографически валидируем `DNSKEY` текущей зоны (`DS -> DNSKEY` + `RRSIG(DNSKEY)`).
+                if chain_is_signed && !zone_dnskeys_cache.contains_key(&current_zone) {
+                    let dnskey_res = self
+                        .fetch_and_validate_zone_dnskeys(
+                            &current_zone,
+                            &current_servers,
+                            &active_ds_set,
+                            now_unix,
+                            stats,
+                            budget,
+                        )
+                        .await;
+                    match dnskey_res {
+                        Ok(keys) => {
+                            zone_dnskeys_cache.insert(current_zone.clone(), keys);
+                        }
+                        Err(reason) => {
+                            let sf =
+                                build_servfail_with_ede(client_query, EDE_DNSSEC_BOGUS, &reason)
+                                    .ok_or_else(|| "build servfail".to_owned())?;
+                            return Ok(sf);
+                        }
+                    }
+                }
+
+                // QNAME minimisation (RFC 9156): на промежуточных серверах посылаем только следующую метку!
+                let (step_qname, step_qtype, is_final_step) = if self.cfg.qname_minimisation {
+                    match qname_minimisation_next_label(&qmin_cursor, &target_qname) {
+                        Some(next_lbl) if next_lbl != target_qname => {
+                            (next_lbl, DNS_TYPE_NS, false)
+                        }
+                        _ => (target_qname.clone(), client_q.qtype, true),
+                    }
+                } else {
+                    (target_qname.clone(), client_q.qtype, true)
+                };
+
+                let (_raw_resp, parsed) = match self
+                    .send_iterative_query(
+                        &current_servers,
+                        &step_qname,
+                        step_qtype,
+                        upstream_do,
+                        max_ns_per_level,
+                        stats,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let sf = build_servfail_with_ede(client_query, EDE_DNSSEC_BOGUS, &e)
+                            .ok_or_else(|| "build servfail".to_owned())?;
+                        return Ok(sf);
+                    }
+                };
+
+                let rcode = parsed.header.flags & 0x000F;
+                let is_aa = (parsed.header.flags & DNS_FLAG_AA) != 0;
+
+                // Обработка NXDOMAIN с обязательным NSEC/NSEC3 доказательством в подписанной зоне!
+                if rcode == DNS_RCODE_NXDOMAIN {
+                    let clean_auth: Vec<ParsedDnsRr> = parsed
                         .authorities
                         .iter()
+                        .filter(|rr| is_in_bailiwick(&rr.name, &current_zone))
+                        .cloned()
+                        .collect();
+                    let clean_add: Vec<ParsedDnsRr> = parsed
+                        .additionals
+                        .iter()
                         .filter(|rr| {
-                            rr.rtype == DNS_TYPE_DS && normalize_zone_name(&rr.name) == child_zone
+                            rr.rtype == DNS_TYPE_OPT || is_in_bailiwick(&rr.name, &current_zone)
                         })
                         .cloned()
                         .collect();
-                    let ds_rrsigs: Vec<RrsigRecord> = parsed
-                        .authorities
-                        .iter()
-                        .filter(|rr| rr.rtype == DNS_TYPE_RRSIG)
-                        .filter_map(|rr| parse_rrsig_rdata(&rr.rdata))
-                        .filter(|sig| sig.type_covered == DNS_TYPE_DS)
-                        .collect();
 
-                    if !ds_rrs.is_empty() {
+                    if chain_is_signed {
+                        let zone_keys = zone_dnskeys_cache
+                            .get(&current_zone)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if let Err(reason) = verify_signed_nxdomain_proof(
+                            &step_qname,
+                            &current_zone,
+                            &clean_auth,
+                            zone_keys,
+                            now_unix,
+                            budget,
+                        ) {
+                            let sf = build_servfail_with_ede(
+                                client_query,
+                                EDE_DNSSEC_BOGUS,
+                                &format!("nxdomain-nsec-proof-bogus:{reason}"),
+                            )
+                            .ok_or_else(|| "build servfail".to_owned())?;
+                            return Ok(sf);
+                        }
+                        stats.dnssec_validated = all_cname_hops_validated;
+                    } else {
+                        stats.dnssec_validated = false;
+                    }
+
+                    self.record_nxdomain_zone(
+                        &step_qname,
+                        &clean_auth,
+                        &current_zone,
+                        now_unix,
+                        chain_is_signed,
+                    );
+
+                    let out_cnames = filter_rrs_for_client_do(
+                        &accumulated_cname_answers,
+                        client_do,
+                        client_q.qtype,
+                    );
+                    let out_auth = filter_rrs_for_client_do(&clean_auth, client_do, client_q.qtype);
+                    let out_add = filter_rrs_for_client_do(&clean_add, client_do, client_q.qtype);
+                    let rebuilt = rebuild_dns_response(
+                        client_query,
+                        parsed.header.flags,
+                        DNS_RCODE_NXDOMAIN,
+                        stats.dnssec_validated,
+                        &out_cnames,
+                        &out_auth,
+                        &out_add,
+                    )
+                    .ok_or_else(|| "rebuild nxdomain failed".to_owned())?;
+                    return Ok(rebuilt);
+                }
+
+                // Проверяем, является ли ответ делегированием (NS в Authority без финального ответа)
+                let referral_ns: Vec<ParsedDnsRr> = parsed
+                    .authorities
+                    .iter()
+                    .filter(|rr| rr.rtype == DNS_TYPE_NS)
+                    .cloned()
+                    .collect();
+
+                if !referral_ns.is_empty()
+                    && (!is_aa || !is_final_step)
+                    && parsed.answers.is_empty()
+                {
+                    let child_zone = normalize_zone_name(&referral_ns[0].name);
+                    // Защита от зацикливания делегирования: дочерняя зона обязана быть глубже текущей
+                    if !is_strict_subdomain(&child_zone, &current_zone)
+                        || !is_subdomain_or_equal(&target_qname, &child_zone)
+                    {
+                        let sf = build_servfail_with_ede(
+                            client_query,
+                            EDE_DNSSEC_BOGUS,
+                            "invalid-delegation-loop",
+                        )
+                        .ok_or_else(|| "build servfail".to_owned())?;
+                        return Ok(sf);
+                    }
+
+                    // Проверка `rpz-nsdname` на имена NS в делегировании (строго ДО фильтрации glue!)
+                    let mut ns_hosts = Vec::new();
+                    for ns_rr in referral_ns.iter().take(max_ns_per_level) {
+                        if let Some((ns_host, _)) = decode_dns_name(&ns_rr.rdata, 0) {
+                            if let Some(matched) = self.match_rpz_nsdname(&ns_host) {
+                                stats.blocked_by_rpz_ns = true;
+                                let resp = build_nxdomain_with_ede(
+                                    client_query,
+                                    EDE_BLOCKED,
+                                    &format!("rpz-nsdname={matched}"),
+                                )
+                                .ok_or_else(|| "build nxdomain".to_owned())?;
+                                return Ok(resp);
+                            }
+                            ns_hosts.push(normalize_zone_name(&ns_host));
+                        }
+                    }
+
+                    // DNSSEC валидация `DS` делегирования в родительской зоне —
+                    // при отсутствии `DS` в подписанном родителе ТРЕБУЕТСЯ криптографическое NSEC/NSEC3 доказательство!
+                    if chain_is_signed {
                         let parent_keys = zone_dnskeys_cache
                             .get(&current_zone)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-                        if let Err(reason) =
-                            verify_rrset_with_any_rrsig(&ds_rrs, &ds_rrsigs, parent_keys, now_unix)
-                        {
-                            let sf = build_servfail_with_ede(
-                                client_query,
-                                EDE_DNSSEC_BOGUS,
-                                &format!("ds-rrsig-bogus:{reason}"),
-                            )
-                            .ok_or_else(|| "build servfail".to_owned())?;
-                            return Ok((sf, stats));
-                        }
-                        active_ds_set = ds_rrs
+                        let ds_rrs: Vec<ParsedDnsRr> = parsed
+                            .authorities
                             .iter()
-                            .filter_map(|rr| parse_ds_rdata(&rr.rdata))
-                            .collect();
-                        chain_is_signed = !active_ds_set.is_empty();
-                    } else {
-                        // Если родитель подписан, но не передал DS для дочерней зоны,
-                        // зона переходит в unsigned (если нет явного Trust Anchor для child_zone)
-                        active_ds_set = self
-                            .cfg
-                            .trust_anchors_ds
-                            .iter()
-                            .filter(|ta| normalize_zone_name(&ta.zone) == child_zone)
-                            .filter_map(trust_anchor_to_ds)
-                            .collect();
-                        chain_is_signed = !active_ds_set.is_empty();
-                    }
-                }
-
-                // Извлекаем glue A/AAAA со строгой проверкой bailiwick (`harden-glue` всегда активен!)
-                let mut next_servers = Vec::new();
-                let bailiwick_scope = if current_zone.is_empty() {
-                    child_zone.as_str()
-                } else {
-                    current_zone.as_str()
-                };
-                for add in &parsed.additionals {
-                    if add.rtype != DNS_TYPE_A && add.rtype != DNS_TYPE_AAAA {
-                        continue;
-                    }
-                    let glue_owner = normalize_zone_name(&add.name);
-                    if !ns_hosts.iter().any(|h| h == &glue_owner) {
-                        continue;
-                    }
-                    if !is_in_bailiwick(&glue_owner, bailiwick_scope) {
-                        stats.rejected_out_of_bailiwick_glue += 1;
-                        continue;
-                    }
-                    let ip_opt = match add.rtype {
-                        DNS_TYPE_A if add.rdata.len() == 4 => Some(IpAddr::V4(Ipv4Addr::new(
-                            add.rdata[0],
-                            add.rdata[1],
-                            add.rdata[2],
-                            add.rdata[3],
-                        ))),
-                        DNS_TYPE_AAAA if add.rdata.len() == 16 => {
-                            let mut arr = [0u8; 16];
-                            arr.copy_from_slice(&add.rdata);
-                            Some(IpAddr::V6(Ipv6Addr::from(arr)))
-                        }
-                        _ => None,
-                    };
-                    if let Some(ip) = ip_opt {
-                        if let Some(cidr) = self.match_rpz_nsip(ip) {
-                            stats.blocked_by_rpz_ns = true;
-                            let resp = build_nxdomain_with_ede(
-                                client_query,
-                                EDE_BLOCKED,
-                                &format!("rpz-nsip={cidr}"),
-                            )
-                            .ok_or_else(|| "build nxdomain".to_owned())?;
-                            return Ok((resp, stats));
-                        }
-                        next_servers.push(self.resolve_ns_socket(ip));
-                    }
-                }
-
-                if next_servers.is_empty() {
-                    let sf = build_servfail_with_ede(
-                        client_query,
-                        EDE_DNSSEC_BOGUS,
-                        "no-in-bailiwick-glue-for-delegation",
-                    )
-                    .ok_or_else(|| "build servfail".to_owned())?;
-                    return Ok((sf, stats));
-                }
-
-                current_zone = child_zone;
-                current_servers = next_servers;
-                continue;
-            }
-
-            // Если QNAME minimisation ещё не дошёл до финального имени, но сервер уже авторитетен
-            // для родительской зоны без подделегирования, переходим к финальному запросу к тем же серверам!
-            if !is_final_step && is_aa {
-                current_zone = step_qname;
-                continue;
-            }
-
-            // Финальный ответ получен! Проверяем DNSSEC, если зона подписана.
-            if rcode == DNS_RCODE_NOERROR && chain_is_signed {
-                let zone_keys = zone_dnskeys_cache
-                    .get(&current_zone)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let answer_rrs: Vec<ParsedDnsRr> = parsed
-                    .answers
-                    .iter()
-                    .filter(|rr| rr.rtype != DNS_TYPE_RRSIG)
-                    .cloned()
-                    .collect();
-                let answer_sigs: Vec<RrsigRecord> = parsed
-                    .answers
-                    .iter()
-                    .filter(|rr| rr.rtype == DNS_TYPE_RRSIG)
-                    .filter_map(|rr| parse_rrsig_rdata(&rr.rdata))
-                    .collect();
-
-                if !answer_rrs.is_empty() {
-                    // Группируем по (owner, rtype) и валидируем каждый RRset!
-                    let mut by_rrset: BTreeMap<(String, u16), Vec<ParsedDnsRr>> = BTreeMap::new();
-                    for rr in answer_rrs {
-                        by_rrset
-                            .entry((normalize_zone_name(&rr.name), rr.rtype))
-                            .or_default()
-                            .push(rr);
-                    }
-                    for ((_, rtype), rrset) in by_rrset {
-                        let matching_sigs: Vec<RrsigRecord> = answer_sigs
-                            .iter()
-                            .filter(|s| s.type_covered == rtype)
+                            .filter(|rr| {
+                                rr.rtype == DNS_TYPE_DS
+                                    && normalize_zone_name(&rr.name) == child_zone
+                            })
                             .cloned()
                             .collect();
-                        if let Err(reason) =
-                            verify_rrset_with_any_rrsig(&rrset, &matching_sigs, zone_keys, now_unix)
-                        {
-                            let sf = build_servfail_with_ede(
-                                client_query,
-                                EDE_DNSSEC_BOGUS,
-                                &format!("answer-rrsig-bogus:{reason}"),
-                            )
-                            .ok_or_else(|| "build servfail".to_owned())?;
-                            return Ok((sf, stats));
+                        let ds_rrsigs: Vec<RrsigRecord> = parsed
+                            .authorities
+                            .iter()
+                            .filter(|rr| {
+                                rr.rtype == DNS_TYPE_RRSIG
+                                    && normalize_zone_name(&rr.name) == child_zone
+                            })
+                            .filter_map(|rr| parse_rrsig_rdata(&rr.rdata))
+                            .filter(|sig| sig.type_covered == DNS_TYPE_DS)
+                            .collect();
+
+                        if !ds_rrs.is_empty() {
+                            if ds_rrs.len() > MAX_DS_PER_ZONE {
+                                let sf = build_servfail_with_ede(
+                                    client_query,
+                                    EDE_DNSSEC_BOGUS,
+                                    "keytrap-ds-limit-exceeded",
+                                )
+                                .ok_or_else(|| "build servfail".to_owned())?;
+                                return Ok(sf);
+                            }
+                            if let Err(reason) = verify_rrset_for_zone(
+                                &ds_rrs,
+                                &ds_rrsigs,
+                                parent_keys,
+                                &current_zone,
+                                now_unix,
+                                budget,
+                            ) {
+                                let sf = build_servfail_with_ede(
+                                    client_query,
+                                    EDE_DNSSEC_BOGUS,
+                                    &format!("ds-rrsig-bogus:{reason}"),
+                                )
+                                .ok_or_else(|| "build servfail".to_owned())?;
+                                return Ok(sf);
+                            }
+                            let parsed_ds: Vec<DsRecord> = ds_rrs
+                                .iter()
+                                .filter_map(|rr| parse_ds_rdata(&rr.rdata))
+                                .collect();
+                            let supported_ds: Vec<DsRecord> = parsed_ds
+                                .into_iter()
+                                .filter(|ds| {
+                                    is_supported_dnssec_alg(ds.algorithm)
+                                        && (ds.digest_type == DS_DIGEST_SHA256
+                                            || ds.digest_type == DS_DIGEST_SHA384)
+                                })
+                                .collect();
+                            if supported_ds.is_empty() {
+                                // RFC 6840 §5.2: валидно подписанный DS с неподдерживаемым алгоритмом/дайджестом -> insecure
+                                active_ds_set.clear();
+                                chain_is_signed = false;
+                            } else {
+                                active_ds_set = supported_ds;
+                                chain_is_signed = true;
+                            }
+                        } else {
+                            // Нет DS от подписанного родителя -> ОБЯЗАТЕЛЬНО проверяем NSEC/NSEC3 доказательство отсутствия DS!
+                            let explicit_child_ta: Vec<DsRecord> = self
+                                .cfg
+                                .trust_anchors_ds
+                                .iter()
+                                .filter(|ta| normalize_zone_name(&ta.zone) == child_zone)
+                                .filter_map(trust_anchor_to_ds)
+                                .collect();
+                            if !explicit_child_ta.is_empty() {
+                                active_ds_set = explicit_child_ta;
+                                chain_is_signed = true;
+                            } else {
+                                if let Err(reason) = verify_insecure_delegation_proof(
+                                    &child_zone,
+                                    &current_zone,
+                                    &parsed.authorities,
+                                    parent_keys,
+                                    now_unix,
+                                    budget,
+                                ) {
+                                    let sf = build_servfail_with_ede(
+                                        client_query,
+                                        EDE_DNSSEC_BOGUS,
+                                        &format!("ds-strip-downgrade-without-nsec-proof:{reason}"),
+                                    )
+                                    .ok_or_else(|| "build servfail".to_owned())?;
+                                    return Ok(sf);
+                                }
+                                active_ds_set.clear();
+                                chain_is_signed = false;
+                            }
                         }
                     }
-                    stats.dnssec_validated = true;
+
+                    // Извлекаем glue A/AAAA со строгой проверкой bailiwick (`harden-glue` всегда активен!)
+                    let mut next_servers = Vec::new();
+                    let bailiwick_scope = if current_zone.is_empty() {
+                        child_zone.as_str()
+                    } else {
+                        current_zone.as_str()
+                    };
+                    for add in &parsed.additionals {
+                        if add.rtype != DNS_TYPE_A && add.rtype != DNS_TYPE_AAAA {
+                            continue;
+                        }
+                        let glue_owner = normalize_zone_name(&add.name);
+                        if !ns_hosts.iter().any(|h| h == &glue_owner) {
+                            continue;
+                        }
+                        if !is_in_bailiwick(&glue_owner, bailiwick_scope) {
+                            stats.rejected_out_of_bailiwick_glue += 1;
+                            continue;
+                        }
+                        if let Some(ip) = parse_ip_rdata(add.rtype, &add.rdata) {
+                            if let Some(cidr) = self.match_rpz_nsip(ip) {
+                                stats.blocked_by_rpz_ns = true;
+                                let resp = build_nxdomain_with_ede(
+                                    client_query,
+                                    EDE_BLOCKED,
+                                    &format!("rpz-nsip={cidr}"),
+                                )
+                                .ok_or_else(|| "build nxdomain".to_owned())?;
+                                return Ok(resp);
+                            }
+                            next_servers.push(self.resolve_ns_socket(ip));
+                        }
+                    }
+
+                    // Если in-bailiwick glue отсутствует (glueless NS делегирование, например ns1.dns-provider.net),
+                    // разрешаем out-of-bailiwick NS отдельным итеративным подзапросом с общей квотой!
+                    if next_servers.is_empty() && glueless_depth < MAX_GLUELESS_DEPTH {
+                        let external_ns: Vec<String> = ns_hosts
+                            .iter()
+                            .filter(|h| !is_subdomain_or_equal(h, &child_zone))
+                            .take(MAX_GLUELESS_NS_RESOLVES)
+                            .cloned()
+                            .collect();
+                        for ns_host in external_ns {
+                            if stats.total_queries_sent >= MAX_TOTAL_ITERATIVE_QUERIES {
+                                break;
+                            }
+                            let ns_ips = self
+                                .resolve_glueless_ns_ips(
+                                    &ns_host,
+                                    now_unix,
+                                    glueless_depth + 1,
+                                    stats,
+                                    budget,
+                                )
+                                .await;
+                            for ip in ns_ips {
+                                if let Some(cidr) = self.match_rpz_nsip(ip) {
+                                    stats.blocked_by_rpz_ns = true;
+                                    let resp = build_nxdomain_with_ede(
+                                        client_query,
+                                        EDE_BLOCKED,
+                                        &format!("rpz-nsip={cidr}"),
+                                    )
+                                    .ok_or_else(|| "build nxdomain".to_owned())?;
+                                    return Ok(resp);
+                                }
+                                next_servers.push(self.resolve_ns_socket(ip));
+                            }
+                            if !next_servers.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+
+                    if next_servers.is_empty() {
+                        let sf = build_servfail_with_ede(
+                            client_query,
+                            EDE_DNSSEC_BOGUS,
+                            "no-in-bailiwick-glue-for-delegation",
+                        )
+                        .ok_or_else(|| "build servfail".to_owned())?;
+                        return Ok(sf);
+                    }
+
+                    current_zone = child_zone.clone();
+                    qmin_cursor = child_zone;
+                    current_servers = next_servers;
+                    continue;
                 }
+
+                // Если QNAME minimisation ещё не дошёл до финального имени, но сервер уже авторитетен
+                // для текущей зоны без подделегирования, продвигаем только курсор `qmin_cursor`, сохраняя `current_zone`!
+                if !is_final_step && is_aa {
+                    qmin_cursor = step_qname;
+                    continue;
+                }
+
+                // Очищаем секции ответа от out-of-bailiwick записей ДО валидации и возврата клиенту!
+                let mut clean_answers: Vec<ParsedDnsRr> = parsed
+                    .answers
+                    .iter()
+                    .filter(|rr| is_in_bailiwick(&rr.name, &current_zone))
+                    .cloned()
+                    .collect();
+                let clean_auth: Vec<ParsedDnsRr> = parsed
+                    .authorities
+                    .iter()
+                    .filter(|rr| is_in_bailiwick(&rr.name, &current_zone))
+                    .cloned()
+                    .collect();
+                let clean_add: Vec<ParsedDnsRr> = parsed
+                    .additionals
+                    .iter()
+                    .filter(|rr| {
+                        rr.rtype == DNS_TYPE_OPT || is_in_bailiwick(&rr.name, &current_zone)
+                    })
+                    .cloned()
+                    .collect();
+
+                // Финальный ответ получен! Проверяем связность Answer с `target_qname`/`qtype`
+                // (отбрасываем чужие/нерелевантные записи зоны, предотвращая обход signed NODATA и отравление кэша/snoop).
+                let mut hop_validated = false;
+                let mut traced_chain: Option<TracedAnswerChain> = None;
+                let mut in_zone_cname_nodata_proven = false;
+
+                if rcode == DNS_RCODE_NOERROR {
+                    let traced = match trace_relevant_answer_chain(
+                        &target_qname,
+                        client_q.qtype,
+                        &clean_answers,
+                    ) {
+                        Ok(t) => t,
+                        Err(reason) => {
+                            let sf =
+                                build_servfail_with_ede(client_query, EDE_DNSSEC_BOGUS, reason)
+                                    .ok_or_else(|| "build servfail".to_owned())?;
+                            return Ok(sf);
+                        }
+                    };
+                    clean_answers = traced.relevant_with_rrsig.clone();
+
+                    if chain_is_signed {
+                        let zone_keys = zone_dnskeys_cache
+                            .get(&current_zone)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let answer_sigs: Vec<(String, RrsigRecord)> = clean_answers
+                            .iter()
+                            .filter(|rr| rr.rtype == DNS_TYPE_RRSIG)
+                            .filter_map(|rr| {
+                                parse_rrsig_rdata(&rr.rdata)
+                                    .map(|sig| (normalize_zone_name(&rr.name), sig))
+                            })
+                            .collect();
+
+                        if !traced.relevant_non_rrsig.is_empty() {
+                            // Группируем по (owner, rtype) и валидируем каждый релевантный RRset строго со СВОИМ owner RRSIG!
+                            let mut by_rrset: BTreeMap<(String, u16), Vec<ParsedDnsRr>> =
+                                BTreeMap::new();
+                            for rr in &traced.relevant_non_rrsig {
+                                by_rrset
+                                    .entry((normalize_zone_name(&rr.name), rr.rtype))
+                                    .or_default()
+                                    .push(rr.clone());
+                            }
+                            let mut wildcard_checks: Vec<(String, String)> = Vec::new();
+                            for ((rr_owner, rtype), rrset) in by_rrset {
+                                let matching_sigs: Vec<RrsigRecord> = answer_sigs
+                                    .iter()
+                                    .filter(|(sig_owner, s)| {
+                                        sig_owner == &rr_owner && s.type_covered == rtype
+                                    })
+                                    .map(|(_, s)| s.clone())
+                                    .collect();
+                                match verify_rrset_for_zone(
+                                    &rrset,
+                                    &matching_sigs,
+                                    zone_keys,
+                                    &current_zone,
+                                    now_unix,
+                                    budget,
+                                ) {
+                                    Ok(info) => {
+                                        if let Some(wc_base) = info.wildcard_base {
+                                            wildcard_checks.push((rr_owner, wc_base));
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        let sf = build_servfail_with_ede(
+                                            client_query,
+                                            EDE_DNSSEC_BOGUS,
+                                            &format!("answer-rrsig-bogus:{reason}"),
+                                        )
+                                        .ok_or_else(|| "build servfail".to_owned())?;
+                                        return Ok(sf);
+                                    }
+                                }
+                            }
+                            // RFC 4035 §5.3.4 / RFC 5155 §7.2.6: wildcard-ответ обязан сопровождаться NSEC/NSEC3!
+                            for (rr_owner, wc_base) in wildcard_checks {
+                                if let Err(reason) = verify_wildcard_nonexistence_proof(
+                                    &rr_owner,
+                                    &wc_base,
+                                    &current_zone,
+                                    &clean_auth,
+                                    zone_keys,
+                                    now_unix,
+                                    budget,
+                                ) {
+                                    let sf = build_servfail_with_ede(
+                                        client_query,
+                                        EDE_DNSSEC_BOGUS,
+                                        &format!("wildcard-nsec-proof-bogus:{reason}"),
+                                    )
+                                    .ok_or_else(|| "build servfail".to_owned())?;
+                                    return Ok(sf);
+                                }
+                            }
+                        }
+
+                        if traced.answered_target {
+                            hop_validated = true;
+                        } else if traced.local_cname_hops == 0 {
+                            // Signed NODATA: отсутствие релевантного ответа (даже если MITM подбросил
+                            // валидно подписанную запись соседнего хоста!) обязано иметь NSEC/NSEC3 доказательство!
+                            if let Err(reason) = verify_signed_nodata_proof(
+                                &target_qname,
+                                client_q.qtype,
+                                &current_zone,
+                                &clean_auth,
+                                zone_keys,
+                                now_unix,
+                                budget,
+                            ) {
+                                let sf = build_servfail_with_ede(
+                                    client_query,
+                                    EDE_DNSSEC_BOGUS,
+                                    &format!("nodata-nsec-proof-bogus:{reason}"),
+                                )
+                                .ok_or_else(|| "build servfail".to_owned())?;
+                                return Ok(sf);
+                            }
+                            hop_validated = true;
+                        } else {
+                            // Получена валидно подписанная цепочка CNAME до `traced.final_owner` без целевого `qtype`.
+                            if is_in_bailiwick(&traced.final_owner, &current_zone)
+                                && !clean_auth.is_empty()
+                                && verify_signed_nodata_proof(
+                                    &traced.final_owner,
+                                    client_q.qtype,
+                                    &current_zone,
+                                    &clean_auth,
+                                    zone_keys,
+                                    now_unix,
+                                    budget,
+                                )
+                                .is_ok()
+                            {
+                                in_zone_cname_nodata_proven = true;
+                            }
+                            hop_validated = true;
+                        }
+                    }
+
+                    traced_chain = Some(traced);
+                }
+
+                // Преследование цепочки `CNAME`: при обрыве, цикле или превышении MAX_CNAME_CHAIN_HOPS
+                // возвращаем `SERVFAIL` (`EDE_DNSSEC_BOGUS`), НИКОГДА не оставляя `AD=1` без доказательства!
+                if rcode == DNS_RCODE_NOERROR
+                    && is_final_step
+                    && !in_zone_cname_nodata_proven
+                    && let Some(traced) = traced_chain
+                    && !traced.answered_target
+                    && traced.local_cname_hops > 0
+                {
+                    if traced.final_owner.is_empty()
+                        || cname_hops.saturating_add(traced.local_cname_hops) > MAX_CNAME_CHAIN_HOPS
+                        || !seen_cnames.insert(traced.final_owner.clone())
+                    {
+                        let sf = build_servfail_with_ede(
+                            client_query,
+                            EDE_DNSSEC_BOGUS,
+                            "cname-chain-loop-or-limit-exceeded",
+                        )
+                        .ok_or_else(|| "build servfail".to_owned())?;
+                        return Ok(sf);
+                    }
+                    accumulated_cname_answers.extend(clean_answers.iter().cloned());
+                    all_cname_hops_validated &= hop_validated;
+                    cname_hops = cname_hops.saturating_add(traced.local_cname_hops);
+                    target_qname = traced.final_owner;
+                    current_zone = String::new();
+                    qmin_cursor = String::new();
+                    current_servers = self.cfg.root_hints.clone();
+                    active_ds_set = self
+                        .cfg
+                        .trust_anchors_ds
+                        .iter()
+                        .filter(|ta| normalize_zone_name(&ta.zone) == current_zone)
+                        .filter_map(trust_anchor_to_ds)
+                        .collect();
+                    chain_is_signed = want_dnssec && !active_ds_set.is_empty();
+                    continue;
+                }
+
+                stats.dnssec_validated = all_cname_hops_validated && hop_validated;
+                let mut final_answers = accumulated_cname_answers;
+                final_answers.extend(clean_answers);
+                let out_answers =
+                    filter_rrs_for_client_do(&final_answers, client_do, client_q.qtype);
+                let out_auth = filter_rrs_for_client_do(&clean_auth, client_do, client_q.qtype);
+                let out_add = filter_rrs_for_client_do(&clean_add, client_do, client_q.qtype);
+
+                let rebuilt = rebuild_dns_response(
+                    client_query,
+                    parsed.header.flags,
+                    rcode,
+                    stats.dnssec_validated,
+                    &out_answers,
+                    &out_auth,
+                    &out_add,
+                )
+                .ok_or_else(|| "rebuild final dns response failed".to_owned())?;
+                return Ok(rebuilt);
             }
 
-            let fixed = rewrite_dns_txid_and_qname_case(&raw_resp, client_query, client_hdr.id);
-            return Ok((set_dns_ad_flag(&fixed, stats.dnssec_validated), stats));
-        }
+            let sf = build_servfail_with_ede(
+                client_query,
+                EDE_DNSSEC_BOGUS,
+                "max-delegation-depth-exceeded",
+            )
+            .ok_or_else(|| "build servfail".to_owned())?;
+            Ok(sf)
+        })
+    }
 
-        let sf = build_servfail_with_ede(
-            client_query,
-            EDE_DNSSEC_BOGUS,
-            "max-delegation-depth-exceeded",
-        )
-        .ok_or_else(|| "build servfail".to_owned())?;
-        Ok((sf, stats))
+    async fn resolve_glueless_ns_ips(
+        &self,
+        ns_host: &str,
+        now_unix: u64,
+        next_depth: usize,
+        stats: &mut RecursorStats,
+        budget: &mut ValidationBudget,
+    ) -> Vec<IpAddr> {
+        let target = normalize_zone_name(ns_host);
+        let mut ips = Vec::new();
+        for qtype in [DNS_TYPE_A, DNS_TYPE_AAAA] {
+            let sub_q = crate::dns_wire::build_test_dns_query(1, ns_host, qtype);
+            let Ok(resp) = self
+                .resolve_iterative_inner(&sub_q, now_unix, next_depth, stats, budget)
+                .await
+            else {
+                continue;
+            };
+            let Some(parsed) = parse_full_dns_packet(&resp) else {
+                continue;
+            };
+            if (parsed.header.flags & 0x000F) != DNS_RCODE_NOERROR {
+                continue;
+            }
+            for rr in &parsed.answers {
+                if (rr.rtype == DNS_TYPE_A || rr.rtype == DNS_TYPE_AAAA)
+                    && normalize_zone_name(&rr.name) == target
+                    && let Some(ip) = parse_ip_rdata(rr.rtype, &rr.rdata)
+                    && !ips.contains(&ip)
+                {
+                    ips.push(ip);
+                }
+            }
+            if !ips.is_empty() {
+                break;
+            }
+        }
+        ips
     }
 
     async fn fetch_and_validate_zone_dnskeys(
@@ -532,7 +1027,11 @@ impl SafeRustRecursor {
         expected_ds: &[DsRecord],
         now_unix: u64,
         stats: &mut RecursorStats,
+        budget: &mut ValidationBudget,
     ) -> Result<Vec<(u16, DnskeyRecord)>, String> {
+        if expected_ds.len() > MAX_DS_PER_ZONE {
+            return Err("keytrap: превышен лимит DS записей в зоне".to_owned());
+        }
         let max_ns = usize::from(self.cfg.max_ns_queries_per_level.clamp(1, 4));
         let (_, parsed) = self
             .send_iterative_query(servers, zone, DNS_TYPE_DNSKEY, true, max_ns, stats)
@@ -546,6 +1045,12 @@ impl SafeRustRecursor {
             .collect();
         if dnskey_rrs.is_empty() {
             return Err(format!("dnssec: пустой DNSKEY RRset для зоны '{zone}'"));
+        }
+        if dnskey_rrs.len() > MAX_DNSKEYS_PER_ZONE {
+            return Err(format!(
+                "keytrap: превышен лимит DNSKEY ({} > {MAX_DNSKEYS_PER_ZONE}) для зоны '{zone}'",
+                dnskey_rrs.len()
+            ));
         }
 
         let mut parsed_keys: Vec<(u16, DnskeyRecord)> = Vec::new();
@@ -571,11 +1076,11 @@ impl SafeRustRecursor {
         let sigs: Vec<RrsigRecord> = parsed
             .answers
             .iter()
-            .filter(|rr| rr.rtype == DNS_TYPE_RRSIG)
+            .filter(|rr| rr.rtype == DNS_TYPE_RRSIG && normalize_zone_name(&rr.name) == zone)
             .filter_map(|rr| parse_rrsig_rdata(&rr.rdata))
             .filter(|s| s.type_covered == DNS_TYPE_DNSKEY)
             .collect();
-        verify_rrset_with_any_rrsig(&dnskey_rrs, &sigs, &parsed_keys, now_unix)
+        verify_rrset_for_zone(&dnskey_rrs, &sigs, &parsed_keys, zone, now_unix, budget)
             .map_err(|e| format!("dnssec: RRSIG(DNSKEY) зоны '{zone}' невалиден: {e}"))?;
 
         Ok(parsed_keys)
@@ -598,8 +1103,10 @@ impl SafeRustRecursor {
             stats.total_queries_sent += 1;
 
             let mut entropy = [0u8; 32];
-            let _ = SystemRandom::new().fill(&mut entropy);
-            let txid = u16::from_be_bytes([entropy[0], entropy[1]]).max(1);
+            SystemRandom::new()
+                .fill(&mut entropy)
+                .map_err(|_| "recursor: сбой CSPRNG при генерации энтропии запроса".to_owned())?;
+            let txid = u16::from_be_bytes([entropy[0], entropy[1]]);
             let qname_cased = if self.cfg.use_0x20 {
                 randomize_qname_0x20(qname, &entropy[2..])
             } else {
@@ -623,6 +1130,30 @@ impl SafeRustRecursor {
         }
         Err(last_err)
     }
+}
+
+fn parse_ip_rdata(rtype: u16, rdata: &[u8]) -> Option<IpAddr> {
+    match rtype {
+        DNS_TYPE_A if rdata.len() == 4 => Some(IpAddr::V4(Ipv4Addr::new(
+            rdata[0], rdata[1], rdata[2], rdata[3],
+        ))),
+        DNS_TYPE_AAAA if rdata.len() == 16 => {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(rdata);
+            Some(IpAddr::V6(Ipv6Addr::from(arr)))
+        }
+        _ => None,
+    }
+}
+
+const fn is_supported_dnssec_alg(alg: u8) -> bool {
+    matches!(
+        alg,
+        DNSSEC_ALG_RSASHA256
+            | DNSSEC_ALG_ECDSAP256SHA256
+            | DNSSEC_ALG_ECDSAP384SHA384
+            | DNSSEC_ALG_ED25519
+    )
 }
 
 async fn query_single_authoritative_udp_or_tcp(
@@ -691,6 +1222,49 @@ async fn query_single_authoritative_udp_or_tcp(
 #[must_use]
 pub fn normalize_zone_name(name: &str) -> String {
     name.trim().trim_matches('.').to_ascii_lowercase()
+}
+
+/// Возвращает количество меток DNS-имени по RFC 4034 §3.1.3 (без корневой метки и без ведущей `*`).
+#[must_use]
+pub fn dnssec_label_count(name: &str) -> usize {
+    let norm = normalize_zone_name(name);
+    if norm.is_empty() {
+        return 0;
+    }
+    let mut parts = norm.split('.');
+    let first = parts.next();
+    let rest = parts.count();
+    if first == Some("*") { rest } else { rest + 1 }
+}
+
+/// Канонический порядок DNS-имён по RFC 4034 Section 6.1 (сравнение меток справа налево).
+#[must_use]
+pub fn canon_dns_cmp(a: &str, b: &str) -> Ordering {
+    let na = normalize_zone_name(a);
+    let nb = normalize_zone_name(b);
+    let la: Vec<&str> = if na.is_empty() {
+        Vec::new()
+    } else {
+        na.split('.').collect()
+    };
+    let lb: Vec<&str> = if nb.is_empty() {
+        Vec::new()
+    } else {
+        nb.split('.').collect()
+    };
+    let mut ia = la.iter().rev();
+    let mut ib = lb.iter().rev();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(sa), Some(sb)) => match sa.as_bytes().cmp(sb.as_bytes()) {
+                Ordering::Equal => {}
+                ord => return ord,
+            },
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (None, None) => return Ordering::Equal,
+        }
+    }
 }
 
 /// Проверяет, равен ли `child` зоне `parent` или является её поддоменом.
@@ -800,6 +1374,626 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Декодирует 32-символьный RFC 4648 §7 Base32Hex SHA-1 дайджест владельца записи `NSEC3`.
+#[must_use]
+pub fn decode_base32hex_sha1(label: &str) -> Option<[u8; 20]> {
+    let bytes = label.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'v' => Some(b - b'a' + 10),
+            b'A'..=b'V' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 20];
+    for (chunk_idx, chunk) in bytes.chunks_exact(8).enumerate() {
+        let mut acc = 0u64;
+        for &c in chunk {
+            acc = (acc << 5) | u64::from(val(c)?);
+        }
+        let dst = chunk_idx * 5;
+        out[dst] = ((acc >> 32) & 0xFF) as u8;
+        out[dst + 1] = ((acc >> 24) & 0xFF) as u8;
+        out[dst + 2] = ((acc >> 16) & 0xFF) as u8;
+        out[dst + 3] = ((acc >> 8) & 0xFF) as u8;
+        out[dst + 4] = (acc & 0xFF) as u8;
+    }
+    Some(out)
+}
+
+/// Кодирует 20-байтный SHA-1 дайджест `NSEC3` в 32-символьную нижнерегистровую метку Base32Hex (RFC 4648 §7).
+#[must_use]
+pub fn encode_base32hex_sha1(hash: &[u8; 20]) -> String {
+    const ALPH: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    let mut out = String::with_capacity(32);
+    for chunk in hash.chunks_exact(5) {
+        let acc = (u64::from(chunk[0]) << 32)
+            | (u64::from(chunk[1]) << 24)
+            | (u64::from(chunk[2]) << 16)
+            | (u64::from(chunk[3]) << 8)
+            | u64::from(chunk[4]);
+        for shift in [35, 30, 25, 20, 15, 10, 5, 0] {
+            let idx = ((acc >> shift) & 0x1F) as usize;
+            out.push(char::from(ALPH[idx]));
+        }
+    }
+    out
+}
+
+/// Вычисляет `NSEC3` SHA-1 хеш (RFC 5155 Section 5) с жёстким лимитом итераций `<= MAX_NSEC3_ITERATIONS`.
+pub fn compute_nsec3_hash(name: &str, salt: &[u8], iterations: u16) -> Result<[u8; 20], String> {
+    if iterations > MAX_NSEC3_ITERATIONS {
+        return Err(format!(
+            "nsec3 iterations ({iterations}) превышает лимит {MAX_NSEC3_ITERATIONS}"
+        ));
+    }
+    let wire = encode_dns_name(&normalize_zone_name(name));
+    let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(&wire);
+    ctx.update(salt);
+    let mut cur = ctx.finish();
+    for _ in 0..iterations {
+        let mut next_ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+        next_ctx.update(cur.as_ref());
+        next_ctx.update(salt);
+        cur = next_ctx.finish();
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(cur.as_ref());
+    Ok(out)
+}
+
+fn compute_nsec3_hash_budgeted(
+    name: &str,
+    salt: &[u8],
+    iterations: u16,
+    budget: &mut ValidationBudget,
+) -> Result<[u8; 20], String> {
+    let norm = normalize_zone_name(name);
+    let key = (salt.to_vec(), iterations, norm.clone());
+    if let Some(&cached) = budget.hash_cache.get(&key) {
+        return Ok(cached);
+    }
+    if budget.nsec3_hashes >= MAX_NSEC3_HASH_CALCS {
+        return Err("keytrap: превышен бюджет вычислений NSEC3-хешей".to_owned());
+    }
+    budget.nsec3_hashes += 1;
+    let h = compute_nsec3_hash(&norm, salt, iterations)?;
+    budget.hash_cache.insert(key, h);
+    Ok(h)
+}
+
+fn nsec3_owner_hash(owner: &str, zone: &str) -> Option<[u8; 20]> {
+    let o = normalize_zone_name(owner);
+    let z = normalize_zone_name(zone);
+    let label = if z.is_empty() {
+        if o.contains('.') {
+            return None;
+        }
+        o.as_str()
+    } else {
+        let suffix = format!(".{z}");
+        let prefix = o.strip_suffix(&suffix)?;
+        if prefix.contains('.') {
+            return None;
+        }
+        prefix
+    };
+    decode_base32hex_sha1(label)
+}
+
+fn nsec_covers(owner: &str, next: &str, name: &str, zone: &str) -> bool {
+    let o = normalize_zone_name(owner);
+    let n = normalize_zone_name(next);
+    let q = normalize_zone_name(name);
+    if !is_subdomain_or_equal(&o, zone)
+        || !is_subdomain_or_equal(&n, zone)
+        || !is_subdomain_or_equal(&q, zone)
+    {
+        return false;
+    }
+    match canon_dns_cmp(&o, &n) {
+        Ordering::Equal => canon_dns_cmp(&q, &o) == Ordering::Greater,
+        Ordering::Less => {
+            canon_dns_cmp(&o, &q) == Ordering::Less && canon_dns_cmp(&q, &n) == Ordering::Less
+        }
+        Ordering::Greater => {
+            canon_dns_cmp(&q, &o) == Ordering::Greater || canon_dns_cmp(&q, &n) == Ordering::Less
+        }
+    }
+}
+
+fn nsec3_covers(owner_hash: &[u8; 20], next_hash: &[u8; 20], target: &[u8; 20]) -> bool {
+    match owner_hash.cmp(next_hash) {
+        Ordering::Equal => target != owner_hash,
+        Ordering::Less => owner_hash < target && target < next_hash,
+        Ordering::Greater => target > owner_hash || target < next_hash,
+    }
+}
+
+fn wildcard_name_for(base: &str) -> String {
+    let b = normalize_zone_name(base);
+    if b.is_empty() {
+        "*".to_owned()
+    } else {
+        format!("*.{b}")
+    }
+}
+
+/// Возвращает пары `(ancestor, next_closer)` от самого глубокого строгого предка `qname` вверх до `zone`.
+fn ancestor_next_closer_pairs(qname: &str, zone: &str) -> Vec<(String, String)> {
+    let q = normalize_zone_name(qname);
+    let z = normalize_zone_name(zone);
+    if !is_strict_subdomain(&q, &z) {
+        return Vec::new();
+    }
+    let mut pairs = Vec::new();
+    let mut cur = q;
+    while cur != z {
+        let parent = match cur.find('.') {
+            Some(dot) => cur[dot + 1..].to_owned(),
+            None => String::new(),
+        };
+        pairs.push((parent.clone(), cur));
+        if parent == z {
+            break;
+        }
+        cur = parent;
+    }
+    pairs
+}
+
+fn closest_encloser_for_nsec(owner: &str, next: &str, qname: &str, zone: &str) -> String {
+    for (anc, _) in ancestor_next_closer_pairs(qname, zone) {
+        if is_subdomain_or_equal(owner, &anc) || is_subdomain_or_equal(next, &anc) {
+            return anc;
+        }
+    }
+    normalize_zone_name(zone)
+}
+
+type VerifiedNsecPair = (Vec<(String, NsecRecord)>, Vec<([u8; 20], Nsec3Record)>);
+
+fn collect_verified_nsecs(
+    authorities: &[ParsedDnsRr],
+    zone: &str,
+    zone_keys: &[(u16, DnskeyRecord)],
+    now_unix: u64,
+    budget: &mut ValidationBudget,
+) -> Result<VerifiedNsecPair, String> {
+    let zone_norm = normalize_zone_name(zone);
+    let auth_sigs: Vec<(String, RrsigRecord)> = authorities
+        .iter()
+        .filter(|rr| rr.rtype == DNS_TYPE_RRSIG)
+        .filter_map(|rr| {
+            parse_rrsig_rdata(&rr.rdata).map(|sig| (normalize_zone_name(&rr.name), sig))
+        })
+        .collect();
+
+    let mut nsec_groups: BTreeMap<String, Vec<ParsedDnsRr>> = BTreeMap::new();
+    let mut nsec3_groups: BTreeMap<String, Vec<ParsedDnsRr>> = BTreeMap::new();
+    for rr in authorities {
+        let owner = normalize_zone_name(&rr.name);
+        if !is_subdomain_or_equal(&owner, &zone_norm) {
+            continue;
+        }
+        if rr.rtype == DNS_TYPE_NSEC {
+            nsec_groups.entry(owner).or_default().push(rr.clone());
+        } else if rr.rtype == DNS_TYPE_NSEC3 {
+            nsec3_groups.entry(owner).or_default().push(rr.clone());
+        }
+    }
+
+    let mut verified_nsecs = Vec::new();
+    for (owner, rrset) in nsec_groups {
+        let sigs: Vec<RrsigRecord> = auth_sigs
+            .iter()
+            .filter(|(sig_owner, s)| sig_owner == &owner && s.type_covered == DNS_TYPE_NSEC)
+            .map(|(_, s)| s.clone())
+            .collect();
+        let info = verify_rrset_for_zone(&rrset, &sigs, zone_keys, &zone_norm, now_unix, budget)?;
+        if info.wildcard_base.is_some() {
+            return Err("NSEC не может быть синтезирован через wildcard".to_owned());
+        }
+        for rr in rrset {
+            let parsed =
+                parse_nsec_rdata(&rr.rdata).ok_or_else(|| "невалидная RDATA NSEC".to_owned())?;
+            verified_nsecs.push((owner.clone(), parsed));
+        }
+    }
+
+    let mut verified_nsec3s = Vec::new();
+    for (owner, rrset) in nsec3_groups {
+        let sigs: Vec<RrsigRecord> = auth_sigs
+            .iter()
+            .filter(|(sig_owner, s)| sig_owner == &owner && s.type_covered == DNS_TYPE_NSEC3)
+            .map(|(_, s)| s.clone())
+            .collect();
+        let info = verify_rrset_for_zone(&rrset, &sigs, zone_keys, &zone_norm, now_unix, budget)?;
+        if info.wildcard_base.is_some() {
+            return Err("NSEC3 не может быть синтезирован через wildcard".to_owned());
+        }
+        let Some(owner_hash) = nsec3_owner_hash(&owner, &zone_norm) else {
+            return Err("невалидное Base32Hex имя владельца NSEC3".to_owned());
+        };
+        for rr in rrset {
+            let parsed =
+                parse_nsec3_rdata(&rr.rdata).ok_or_else(|| "невалидная RDATA NSEC3".to_owned())?;
+            if parsed.hash_algorithm == 1 && parsed.next_hashed_owner.len() == 20 {
+                verified_nsec3s.push((owner_hash, parsed));
+            }
+        }
+    }
+
+    Ok((verified_nsecs, verified_nsec3s))
+}
+
+fn find_nsec3_closest_encloser(
+    qname: &str,
+    zone: &str,
+    nsec3s: &[([u8; 20], Nsec3Record)],
+    budget: &mut ValidationBudget,
+) -> Result<Option<(String, String, Nsec3Record)>, String> {
+    let zone_norm = normalize_zone_name(zone);
+    let pairs = ancestor_next_closer_pairs(qname, &zone_norm);
+    if pairs.is_empty() || nsec3s.is_empty() {
+        return Ok(None);
+    }
+
+    // Собираем уникальные параметры (iterations, salt) среди допустимых NSEC3
+    let mut param_sets: Vec<(u16, Vec<u8>)> = Vec::new();
+    for (_, rec) in nsec3s {
+        if rec.iterations > MAX_NSEC3_ITERATIONS {
+            return Err(format!(
+                "nsec3 iterations ({}) превышает лимит {MAX_NSEC3_ITERATIONS}",
+                rec.iterations
+            ));
+        }
+        let p = (rec.iterations, rec.salt.clone());
+        if !param_sets.contains(&p) {
+            param_sets.push(p);
+        }
+    }
+
+    for (iterations, salt) in param_sets {
+        for (ce, next_closer) in &pairs {
+            let h_ce = compute_nsec3_hash_budgeted(ce, &salt, iterations, budget)?;
+            let ce_match = nsec3s.iter().find(|(oh, rec)| {
+                oh == &h_ce
+                    && rec.iterations == iterations
+                    && rec.salt == salt
+                    && !nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_DNAME)
+                    && (*ce == zone_norm
+                        || !(nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_NS)
+                            && !nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_SOA)))
+            });
+            if ce_match.is_none() {
+                continue;
+            }
+            let h_nc = compute_nsec3_hash_budgeted(next_closer, &salt, iterations, budget)?;
+            if let Some((_, cov_rec)) = nsec3s.iter().find(|(oh, rec)| {
+                if rec.iterations != iterations || rec.salt != salt {
+                    return false;
+                }
+                let Ok(next_arr): Result<[u8; 20], _> = rec.next_hashed_owner.as_slice().try_into()
+                else {
+                    return false;
+                };
+                nsec3_covers(oh, &next_arr, &h_nc)
+            }) {
+                return Ok(Some((ce.clone(), next_closer.clone(), cov_rec.clone())));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn verify_insecure_delegation_proof(
+    child_zone: &str,
+    parent_zone: &str,
+    authorities: &[ParsedDnsRr],
+    parent_keys: &[(u16, DnskeyRecord)],
+    now_unix: u64,
+    budget: &mut ValidationBudget,
+) -> Result<(), String> {
+    let (nsecs, nsec3s) =
+        collect_verified_nsecs(authorities, parent_zone, parent_keys, now_unix, budget)?;
+    let child_norm = normalize_zone_name(child_zone);
+
+    // 1. NSEC точное совпадение в точке делегирования: NS && !DS && !SOA && !CNAME
+    for (owner, nsec) in &nsecs {
+        if owner == &child_norm
+            && nsec_bitmap_has_type(&nsec.type_bit_maps, DNS_TYPE_NS)
+            && !nsec_bitmap_has_type(&nsec.type_bit_maps, DNS_TYPE_DS)
+            && !nsec_bitmap_has_type(&nsec.type_bit_maps, DNS_TYPE_SOA)
+            && !nsec_bitmap_has_type(&nsec.type_bit_maps, DNS_TYPE_CNAME)
+        {
+            return Ok(());
+        }
+    }
+
+    // 2. NSEC3 точное совпадение H(child_zone): NS && !DS && !SOA && !CNAME
+    for (owner_hash, rec) in &nsec3s {
+        let h_child = compute_nsec3_hash_budgeted(&child_norm, &rec.salt, rec.iterations, budget)?;
+        if owner_hash == &h_child
+            && nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_NS)
+            && !nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_DS)
+            && !nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_SOA)
+            && !nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_CNAME)
+        {
+            return Ok(());
+        }
+    }
+
+    // 3. NSEC3 Opt-Out (RFC 5155 §7.2.7): Closest Encloser + покрывающий next_closer с флагом Opt-Out (0x01)
+    if let Some((_, _, covering)) =
+        find_nsec3_closest_encloser(&child_norm, parent_zone, &nsec3s, budget)?
+        && (covering.flags & 0x01) != 0
+    {
+        return Ok(());
+    }
+
+    Err(
+        "отсутствует валидное NSEC/NSEC3 доказательство отсутствия DS для insecure delegation"
+            .to_owned(),
+    )
+}
+
+fn verify_signed_nxdomain_proof(
+    qname: &str,
+    zone: &str,
+    authorities: &[ParsedDnsRr],
+    zone_keys: &[(u16, DnskeyRecord)],
+    now_unix: u64,
+    budget: &mut ValidationBudget,
+) -> Result<(), String> {
+    let zone_norm = normalize_zone_name(zone);
+    let q_norm = normalize_zone_name(qname);
+
+    // 1. В подписанной зоне NXDOMAIN обязан иметь валидную RRSIG(SOA)
+    let soa_rrs: Vec<ParsedDnsRr> = authorities
+        .iter()
+        .filter(|rr| rr.rtype == DNS_TYPE_SOA && normalize_zone_name(&rr.name) == zone_norm)
+        .cloned()
+        .collect();
+    if soa_rrs.is_empty() {
+        return Err("отсутствует SOA в Authority для подписанного NXDOMAIN".to_owned());
+    }
+    let soa_sigs: Vec<RrsigRecord> = authorities
+        .iter()
+        .filter(|rr| rr.rtype == DNS_TYPE_RRSIG && normalize_zone_name(&rr.name) == zone_norm)
+        .filter_map(|rr| parse_rrsig_rdata(&rr.rdata))
+        .filter(|s| s.type_covered == DNS_TYPE_SOA)
+        .collect();
+    verify_rrset_for_zone(&soa_rrs, &soa_sigs, zone_keys, &zone_norm, now_unix, budget)?;
+
+    // 2. Валидируем все NSEC/NSEC3 в Authority
+    let (nsecs, nsec3s) =
+        collect_verified_nsecs(authorities, &zone_norm, zone_keys, now_unix, budget)?;
+
+    // 2a. NSEC: покрывает qname + покрывает `*.<closest_encloser>`
+    // (RFC 6840 §4.1: отклоняем родительский delegation NSEC (`NS && !SOA`) для потомков делегированной зоны!)
+    for (owner, nsec) in &nsecs {
+        if nsec_covers_non_delegated(owner, nsec, &q_norm, &zone_norm) {
+            let ce = closest_encloser_for_nsec(owner, &nsec.next_domain_name, &q_norm, &zone_norm);
+            let wc = wildcard_name_for(&ce);
+            let wc_covered = nsecs
+                .iter()
+                .any(|(o2, n2)| nsec_covers_non_delegated(o2, n2, &wc, &zone_norm));
+            if wc_covered {
+                return Ok(());
+            }
+        }
+    }
+
+    // 2b. NSEC3: Closest Encloser + покрывающий next_closer + покрывающий `H(*.<ce>)`
+    if let Some((ce, _, cov_rec)) =
+        find_nsec3_closest_encloser(&q_norm, &zone_norm, &nsec3s, budget)?
+    {
+        let wc = wildcard_name_for(&ce);
+        let h_wc = compute_nsec3_hash_budgeted(&wc, &cov_rec.salt, cov_rec.iterations, budget)?;
+        let wc_covered = nsec3s.iter().any(|(oh, rec)| {
+            if rec.iterations != cov_rec.iterations || rec.salt != cov_rec.salt {
+                return false;
+            }
+            let Ok(next_arr): Result<[u8; 20], _> = rec.next_hashed_owner.as_slice().try_into()
+            else {
+                return false;
+            };
+            nsec3_covers(oh, &next_arr, &h_wc)
+        });
+        if wc_covered {
+            return Ok(());
+        }
+    }
+
+    Err(
+        "отсутствует валидное NSEC/NSEC3 доказательство NXDOMAIN (и отсутствия wildcard)"
+            .to_owned(),
+    )
+}
+
+fn verify_signed_nodata_proof(
+    qname: &str,
+    qtype: u16,
+    zone: &str,
+    authorities: &[ParsedDnsRr],
+    zone_keys: &[(u16, DnskeyRecord)],
+    now_unix: u64,
+    budget: &mut ValidationBudget,
+) -> Result<(), String> {
+    let zone_norm = normalize_zone_name(zone);
+    let q_norm = normalize_zone_name(qname);
+    let (nsecs, nsec3s) =
+        collect_verified_nsecs(authorities, &zone_norm, zone_keys, now_unix, budget)?;
+
+    // 1. NSEC: точное совпадение без qtype/CNAME, ENT, или wildcard NODATA
+    // RFC 4035 §5.4: для прямого запроса `QTYPE = DS` родительский zone-cut NSEC (`NS && !SOA && !DS`) валиден!
+    for (owner, nsec) in &nsecs {
+        if owner == &q_norm
+            && !nsec_bitmap_has_type(&nsec.type_bit_maps, qtype)
+            && !nsec_bitmap_has_type(&nsec.type_bit_maps, DNS_TYPE_CNAME)
+            && (owner == &zone_norm
+                || qtype == DNS_TYPE_DS
+                || !(nsec_bitmap_has_type(&nsec.type_bit_maps, DNS_TYPE_NS)
+                    && !nsec_bitmap_has_type(&nsec.type_bit_maps, DNS_TYPE_SOA)))
+        {
+            return Ok(());
+        }
+        // Empty Non-Terminal (RFC 4035 §5.4): owner < qname < next и next — потомок qname
+        if nsec_covers_non_delegated(owner, nsec, &q_norm, &zone_norm)
+            && is_strict_subdomain(&nsec.next_domain_name, &q_norm)
+        {
+            return Ok(());
+        }
+        // Wildcard NODATA
+        if nsec_covers_non_delegated(owner, nsec, &q_norm, &zone_norm) {
+            let ce = closest_encloser_for_nsec(owner, &nsec.next_domain_name, &q_norm, &zone_norm);
+            let wc = wildcard_name_for(&ce);
+            if nsecs.iter().any(|(o2, n2)| {
+                o2 == &wc
+                    && !nsec_bitmap_has_type(&n2.type_bit_maps, qtype)
+                    && !nsec_bitmap_has_type(&n2.type_bit_maps, DNS_TYPE_CNAME)
+            }) {
+                return Ok(());
+            }
+        }
+    }
+
+    // 2. NSEC3: точное совпадение H(qname) без qtype/CNAME, wildcard NODATA, или DS Opt-Out
+    for (oh, rec) in &nsec3s {
+        let h_q = compute_nsec3_hash_budgeted(&q_norm, &rec.salt, rec.iterations, budget)?;
+        if oh == &h_q
+            && !nsec_bitmap_has_type(&rec.type_bit_maps, qtype)
+            && !nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_CNAME)
+            && (q_norm == zone_norm
+                || qtype == DNS_TYPE_DS
+                || !(nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_NS)
+                    && !nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_SOA)))
+        {
+            return Ok(());
+        }
+    }
+    if let Some((ce, _, cov_rec)) =
+        find_nsec3_closest_encloser(&q_norm, &zone_norm, &nsec3s, budget)?
+    {
+        if qtype == DNS_TYPE_DS && (cov_rec.flags & 0x01) != 0 {
+            return Ok(());
+        }
+        let wc = wildcard_name_for(&ce);
+        let h_wc = compute_nsec3_hash_budgeted(&wc, &cov_rec.salt, cov_rec.iterations, budget)?;
+        if nsec3s.iter().any(|(oh, rec)| {
+            oh == &h_wc
+                && rec.iterations == cov_rec.iterations
+                && rec.salt == cov_rec.salt
+                && !nsec_bitmap_has_type(&rec.type_bit_maps, qtype)
+                && !nsec_bitmap_has_type(&rec.type_bit_maps, DNS_TYPE_CNAME)
+        }) {
+            return Ok(());
+        }
+    }
+
+    Err("отсутствует валидное NSEC/NSEC3 доказательство NODATA".to_owned())
+}
+
+fn verify_wildcard_nonexistence_proof(
+    rr_owner: &str,
+    wildcard_base: &str,
+    zone: &str,
+    authorities: &[ParsedDnsRr],
+    zone_keys: &[(u16, DnskeyRecord)],
+    now_unix: u64,
+    budget: &mut ValidationBudget,
+) -> Result<(), String> {
+    let zone_norm = normalize_zone_name(zone);
+    let owner_norm = normalize_zone_name(rr_owner);
+    let base_norm = normalize_zone_name(wildcard_base);
+    if !is_strict_subdomain(&owner_norm, &base_norm) {
+        return Err("некорректная база wildcard-синтеза".to_owned());
+    }
+
+    let (nsecs, nsec3s) =
+        collect_verified_nsecs(authorities, &zone_norm, zone_keys, now_unix, budget)?;
+
+    // 1. NSEC: покрывает rr_owner (не являясь ancestor delegation NSEC!) и имеет closest encloser == wildcard_base
+    if nsecs.iter().any(|(o, n)| {
+        nsec_covers_non_delegated(o, n, &owner_norm, &zone_norm)
+            && closest_encloser_for_nsec(o, &n.next_domain_name, &owner_norm, &zone_norm)
+                == base_norm
+    }) {
+        return Ok(());
+    }
+
+    // 2. NSEC3 (RFC 5155 §7.2.6): покрывает H(next_closer) — непосредственного потомка wildcard_base
+    let next_closer = ancestor_next_closer_pairs(&owner_norm, &base_norm)
+        .into_iter()
+        .find(|(anc, _)| anc == &base_norm)
+        .map(|(_, nc)| nc)
+        .ok_or_else(|| "не удалось вычислить next_closer для wildcard".to_owned())?;
+
+    for (oh, rec) in &nsec3s {
+        let h_nc = compute_nsec3_hash_budgeted(&next_closer, &rec.salt, rec.iterations, budget)?;
+        let Ok(next_arr): Result<[u8; 20], _> = rec.next_hashed_owner.as_slice().try_into() else {
+            continue;
+        };
+        if nsec3_covers(oh, &next_arr, &h_nc) {
+            return Ok(());
+        }
+    }
+
+    Err(
+        "отсутствует NSEC/NSEC3 доказательство несуществования точного имени при wildcard-синтезе"
+            .to_owned(),
+    )
+}
+
+/// RFC 6840 §4.1: возвращает `true`, если NSEC описывает родительскую точку делегирования
+/// (`owner != zone_norm`, установлен `NS` и отсутствует `SOA`), которая НЕ имеет права
+/// доказывать отсутствие имён или wildcard внутри делегированной дочерней зоны!
+fn is_parent_delegation_nsec(owner: &str, bitmap: &[u8], zone_norm: &str) -> bool {
+    owner != zone_norm
+        && nsec_bitmap_has_type(bitmap, DNS_TYPE_NS)
+        && !nsec_bitmap_has_type(bitmap, DNS_TYPE_SOA)
+}
+
+fn nsec_covers_non_delegated(
+    owner: &str,
+    nsec: &NsecRecord,
+    target: &str,
+    zone_norm: &str,
+) -> bool {
+    if is_parent_delegation_nsec(owner, &nsec.type_bit_maps, zone_norm)
+        && is_subdomain_or_equal(target, owner)
+    {
+        return false;
+    }
+    nsec_covers(owner, &nsec.next_domain_name, target, zone_norm)
+}
+
+/// Фильтрует DNSSEC-записи (`RRSIG`, `NSEC`, `NSEC3`) из ответа клиенту с `DO=0`
+/// (если только клиент явно не запросил этот конкретный `qtype`).
+fn filter_rrs_for_client_do(
+    rrs: &[ParsedDnsRr],
+    client_do: bool,
+    client_qtype: u16,
+) -> Vec<ParsedDnsRr> {
+    if client_do {
+        return rrs.to_vec();
+    }
+    rrs.iter()
+        .filter(|rr| {
+            rr.rtype == client_qtype
+                || !matches!(rr.rtype, DNS_TYPE_RRSIG | DNS_TYPE_NSEC | DNS_TYPE_NSEC3)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Вычисляет DS-дайджест `DNSKEY` по RFC 4034 Section 5.1.4 (`SHA-256` или `SHA-384`).
 #[must_use]
 pub fn compute_ds_digest(zone: &str, dnskey_rdata: &[u8], digest_type: u8) -> Option<Vec<u8>> {
@@ -830,7 +2024,8 @@ pub fn verify_ds_matches_dnskey(zone: &str, ds: &DsRecord, dnskey_rdata: &[u8]) 
     verify_slices_are_equal(&expected, &ds.digest).is_ok()
 }
 
-/// Строит канонический буфер для подписи/проверки `RRSIG` строго по RFC 4034 Section 6.2 & 6.3.
+/// Строит канонический буфер для подписи/проверки `RRSIG` строго по RFC 4034 Section 6.2 & 6.3,
+/// включая корректную реконструкцию wildcard-имени при `rrsig.labels < dnssec_label_count(owner)`.
 pub fn build_canonical_rrset_signing_bytes(
     rrset: &[ParsedDnsRr],
     rrsig: &RrsigRecord,
@@ -839,11 +2034,27 @@ pub fn build_canonical_rrset_signing_bytes(
         return Err("пустой RRset для DNSSEC верификации".to_owned());
     }
     let mut canonical_items: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rrset.len());
+    let sig_labels = usize::from(rrsig.labels);
     for rr in rrset {
         if rr.rtype != rrsig.type_covered {
             continue;
         }
-        let owner_wire = encode_dns_name(&normalize_zone_name(&rr.name));
+        let owner_norm = normalize_zone_name(&rr.name);
+        let rr_labels = dnssec_label_count(&owner_norm);
+        if sig_labels > rr_labels {
+            return Err("RRSIG labels превышает количество меток владельца RR".to_owned());
+        }
+        let owner_wire = if sig_labels < rr_labels {
+            if sig_labels == 0 {
+                encode_dns_name("*")
+            } else {
+                let parts: Vec<&str> = owner_norm.split('.').collect();
+                let tail = parts[parts.len() - sig_labels..].join(".");
+                encode_dns_name(&format!("*.{tail}"))
+            }
+        } else {
+            encode_dns_name(&owner_norm)
+        };
         let canon_rdata = canonicalize_rr_rdata(rr.rtype, &rr.rdata);
         let mut wire_rr = Vec::with_capacity(owner_wire.len() + 10 + canon_rdata.len());
         wire_rr.extend_from_slice(&owner_wire);
@@ -870,6 +2081,7 @@ pub fn build_canonical_rrset_signing_bytes(
 }
 
 fn canonicalize_rr_rdata(rtype: u16, rdata: &[u8]) -> Vec<u8> {
+    // RFC 6840 §5.1: Next Domain Name внутри NSEC НЕ переводится в нижний регистр при верификации!
     match rtype {
         DNS_TYPE_NS | DNS_TYPE_CNAME | DNS_TYPE_PTR => decode_dns_name(rdata, 0).map_or_else(
             || rdata.to_vec(),
@@ -907,18 +2119,51 @@ fn canonicalize_rr_rdata(rtype: u16, rdata: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Проверяет, что хотя бы одна `RRSIG` криптографически валидирует `rrset` одним из доверенных `DNSKEY`.
-pub fn verify_rrset_with_any_rrsig(
+fn verify_rrset_for_zone(
     rrset: &[ParsedDnsRr],
     rrsigs: &[RrsigRecord],
     dnskeys: &[(u16, DnskeyRecord)],
+    expected_zone: &str,
     now_unix: u64,
-) -> Result<(), String> {
+    budget: &mut ValidationBudget,
+) -> Result<ValidatedRrsetInfo, String> {
+    if rrset.is_empty() {
+        return Err("пустой RRset для DNSSEC верификации".to_owned());
+    }
     if rrsigs.is_empty() {
         return Err("отсутствует RRSIG для подписанной зоны".to_owned());
     }
+    let zone_norm = normalize_zone_name(expected_zone);
+    let rr_owner = normalize_zone_name(&rrset[0].name);
+    let rr_type = rrset[0].rtype;
+    if !is_subdomain_or_equal(&rr_owner, &zone_norm) {
+        return Err("владелец RRset выходит за пределы ожидаемой зоны".to_owned());
+    }
+    if rrset
+        .iter()
+        .any(|rr| normalize_zone_name(&rr.name) != rr_owner || rr.rtype != rr_type)
+    {
+        return Err("неоднородный RRset (смешанные owner/rtype)".to_owned());
+    }
+
+    let rr_labels = dnssec_label_count(&rr_owner);
+    let zone_labels = dnssec_label_count(&zone_norm);
+    let mut rrset_attempts = 0usize;
     let mut last_err = "ни одна подпись RRSIG не прошла проверку".to_owned();
+
     for sig in rrsigs {
+        if sig.type_covered != rr_type {
+            continue;
+        }
+        if normalize_zone_name(&sig.signer_name) != zone_norm {
+            last_err = "signer_name RRSIG не совпадает с текущей зоной".to_owned();
+            continue;
+        }
+        let sig_labels = usize::from(sig.labels);
+        if sig_labels < zone_labels || sig_labels > rr_labels {
+            last_err = "некорректное поле labels в RRSIG".to_owned();
+            continue;
+        }
         if now_unix < u64::from(sig.sig_inception) || now_unix > u64::from(sig.sig_expiration) {
             last_err = "срок действия RRSIG истёк или ещё не наступил".to_owned();
             continue;
@@ -934,6 +2179,14 @@ pub fn verify_rrset_with_any_rrsig(
             if (dk.flags & 0x0100) == 0 {
                 continue;
             }
+            if rrset_attempts >= MAX_SIG_VERIFICATIONS_PER_RRSET
+                || budget.crypto_ops >= MAX_CRYPTO_VALIDATIONS_PER_QUERY
+            {
+                return Err("keytrap-crypto-validation-budget-exceeded".to_owned());
+            }
+            rrset_attempts += 1;
+            budget.crypto_ops += 1;
+
             if verify_dnssec_raw_signature(
                 dk.algorithm,
                 &dk.public_key,
@@ -942,9 +2195,65 @@ pub fn verify_rrset_with_any_rrsig(
             )
             .is_ok()
             {
-                return Ok(());
+                let wildcard_base = if sig_labels < rr_labels {
+                    if sig_labels == 0 {
+                        Some(String::new())
+                    } else {
+                        let parts: Vec<&str> = rr_owner.split('.').collect();
+                        Some(parts[parts.len() - sig_labels..].join("."))
+                    }
+                } else {
+                    None
+                };
+                return Ok(ValidatedRrsetInfo { wildcard_base });
             }
             last_err = format!("криптографическая подпись RRSIG невалидна (key_tag={tag})");
+        }
+    }
+    Err(last_err)
+}
+
+/// Проверяет, что хотя бы одна `RRSIG` криптографически валидирует `rrset` одним из доверенных `DNSKEY`
+/// с защитой от KeyTrap (`MAX_SIG_VERIFICATIONS_PER_RRSET` / `MAX_CRYPTO_VALIDATIONS_PER_QUERY`) и проверкой `signer_name`/`labels`.
+pub fn verify_rrset_with_any_rrsig(
+    rrset: &[ParsedDnsRr],
+    rrsigs: &[RrsigRecord],
+    dnskeys: &[(u16, DnskeyRecord)],
+    now_unix: u64,
+) -> Result<(), String> {
+    if rrset.is_empty() {
+        return Err("пустой RRset для DNSSEC верификации".to_owned());
+    }
+    if rrsigs.is_empty() {
+        return Err("отсутствует RRSIG для подписанной зоны".to_owned());
+    }
+    let rr_owner = normalize_zone_name(&rrset[0].name);
+    let mut budget = ValidationBudget::default();
+    let mut last_err = "ни одна подпись RRSIG не прошла проверку".to_owned();
+    for sig in rrsigs {
+        if budget.crypto_ops >= MAX_SIG_VERIFICATIONS_PER_RRSET {
+            return Err("keytrap-crypto-validation-budget-exceeded".to_owned());
+        }
+        let signer = normalize_zone_name(&sig.signer_name);
+        if !is_subdomain_or_equal(&rr_owner, &signer) {
+            last_err = "signer_name RRSIG не является предком владельца RRset".to_owned();
+            continue;
+        }
+        match verify_rrset_for_zone(
+            rrset,
+            std::slice::from_ref(sig),
+            dnskeys,
+            &signer,
+            now_unix,
+            &mut budget,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                if e.contains("keytrap") {
+                    return Err(e);
+                }
+                last_err = e;
+            }
         }
     }
     Err(last_err)
@@ -1051,5 +2360,127 @@ fn encode_der_len(out: &mut Vec<u8>, len: usize) {
     } else {
         out.push(0x82);
         out.extend_from_slice(&(len as u16).to_be_bytes());
+    }
+}
+
+struct TracedAnswerChain {
+    relevant_non_rrsig: Vec<ParsedDnsRr>,
+    relevant_with_rrsig: Vec<ParsedDnsRr>,
+    answered_target: bool,
+    final_owner: String,
+    local_cname_hops: usize,
+}
+
+fn push_matching_rrsigs(
+    out: &mut Vec<ParsedDnsRr>,
+    clean_answers: &[ParsedDnsRr],
+    owner: &str,
+    covered_type: u16,
+) {
+    for rr in clean_answers {
+        if rr.rtype == DNS_TYPE_RRSIG
+            && normalize_zone_name(&rr.name) == owner
+            && parse_rrsig_rdata(&rr.rdata).is_some_and(|sig| sig.type_covered == covered_type)
+        {
+            out.push(rr.clone());
+        }
+    }
+}
+
+/// Строит строго связную цепочку ответа `start_qname -> CNAME* -> final_owner` (с целевым типом `qtype`),
+/// отбрасывая любые нерелевантные/подложенные записи соседних хостов той же зоны и обнаруживая циклы CNAME.
+fn trace_relevant_answer_chain(
+    start_qname: &str,
+    qtype: u16,
+    clean_answers: &[ParsedDnsRr],
+) -> Result<TracedAnswerChain, &'static str> {
+    let mut cur = normalize_zone_name(start_qname);
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    visited.insert(cur.clone());
+
+    let mut relevant_non_rrsig: Vec<ParsedDnsRr> = Vec::new();
+    let mut relevant_with_rrsig: Vec<ParsedDnsRr> = Vec::new();
+    let mut local_cname_hops = 0usize;
+
+    loop {
+        let target_rrs: Vec<ParsedDnsRr> = clean_answers
+            .iter()
+            .filter(|rr| {
+                rr.rtype != DNS_TYPE_RRSIG
+                    && rr.rtype == qtype
+                    && normalize_zone_name(&rr.name) == cur
+            })
+            .cloned()
+            .collect();
+        if !target_rrs.is_empty() {
+            relevant_non_rrsig.extend(target_rrs.iter().cloned());
+            relevant_with_rrsig.extend(target_rrs);
+            push_matching_rrsigs(&mut relevant_with_rrsig, clean_answers, &cur, qtype);
+            return Ok(TracedAnswerChain {
+                relevant_non_rrsig,
+                relevant_with_rrsig,
+                answered_target: true,
+                final_owner: cur,
+                local_cname_hops,
+            });
+        }
+
+        if qtype == DNS_TYPE_CNAME {
+            return Ok(TracedAnswerChain {
+                relevant_non_rrsig,
+                relevant_with_rrsig,
+                answered_target: false,
+                final_owner: cur,
+                local_cname_hops,
+            });
+        }
+
+        let cname_rrs: Vec<ParsedDnsRr> = clean_answers
+            .iter()
+            .filter(|rr| rr.rtype == DNS_TYPE_CNAME && normalize_zone_name(&rr.name) == cur)
+            .cloned()
+            .collect();
+        if cname_rrs.is_empty() {
+            return Ok(TracedAnswerChain {
+                relevant_non_rrsig,
+                relevant_with_rrsig,
+                answered_target: false,
+                final_owner: cur,
+                local_cname_hops,
+            });
+        }
+
+        let Some((first_target_raw, _)) = decode_dns_name(&cname_rrs[0].rdata, 0) else {
+            return Err("malformed-cname-rdata");
+        };
+        let next_target = normalize_zone_name(&first_target_raw);
+        if next_target.is_empty() {
+            return Err("empty-cname-target");
+        }
+        for extra in cname_rrs.iter().skip(1) {
+            let Some((t_raw, _)) = decode_dns_name(&extra.rdata, 0) else {
+                return Err("malformed-cname-rdata");
+            };
+            if normalize_zone_name(&t_raw) != next_target {
+                return Err("multiple-conflicting-cnames-at-owner");
+            }
+        }
+        if local_cname_hops >= MAX_CNAME_CHAIN_HOPS {
+            return Err("cname-chain-max-hops-exceeded");
+        }
+        if !visited.insert(next_target.clone()) {
+            return Err("cname-chain-loop-detected");
+        }
+
+        relevant_non_rrsig.extend(cname_rrs.iter().cloned());
+        relevant_with_rrsig.extend(cname_rrs);
+        push_matching_rrsigs(
+            &mut relevant_with_rrsig,
+            clean_answers,
+            &cur,
+            DNS_TYPE_CNAME,
+        );
+        cur = next_target;
+        local_cname_hops += 1;
     }
 }

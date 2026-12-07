@@ -1,340 +1,410 @@
-interface P2StatusPayload {
-  bridge_profiles?: number;
-  tenant_vrfs?: number;
-  inter_vrf_leaks?: number;
-  flowspec_rx_rules?: number;
-  dbsc_p2_mode?: "disabled" | "opportunistic" | "required";
-  dpop_p2_mode?: "disabled" | "opportunistic" | "required";
-  ctap23_mldsa65_enabled?: boolean;
-  dns_recursor_engine?: "unbound_loopback" | "hickory_recursor";
-  ebpf_xdp_enabled?: boolean;
-  ebpf_xdp_syn_cookie?: boolean;
-  ebpf_rtt_enabled?: boolean;
-  ebpf_pwru_enabled?: boolean;
-  session_dbsc_bound?: boolean;
-  session_dpop_bound?: boolean;
+import {
+  apiFetch,
+  closeEventStream,
+  completeDbscRegistration,
+  connectEventStream,
+  getCsrfToken,
+  getP2Modes,
+  performWebAuthnAssertion,
+  setSessionState,
+} from "./crypto_api.js";
+import {
+  badge,
+  bindAsyncButton,
+  byId,
+  clearEl,
+  closeModal,
+  el,
+  fieldWrap,
+  numberInput,
+  openModal,
+  selectInput,
+  setModalSubmitDisabled,
+  showModalError,
+  showToast,
+  svgIcon,
+  syncMutatingControls,
+  textInput,
+} from "./dom.js";
+import { cloneConfig, createStarterBranchConfig, normalizeConfig } from "./presets.js";
+import {
+  appState,
+  applyTheme,
+  buildDecisionsFilterAst,
+  canEmergencyPromoteHa,
+  flushStateNow,
+  getChangedSections,
+  invokeWorkspaceLiveUpdater,
+  isCandidateDirty,
+  isStandbyReadOnly,
+  isUiReadOnly,
+  notifyState,
+  resetWorkingConfigToServer,
+  setWorkspaceLiveUpdater,
+  subscribeState,
+} from "./state.js";
+import type { StateTopic } from "./state.js";
+import type {
+  ActivePolicyPayload,
+  AdminUserSummary,
+  AuditTrailPayload,
+  BootSlotsStatusPayload,
+  ConntrackQueryPayload,
+  DecisionsQueryPayload,
+  DraftSummaryDto,
+  FourEyesProposalDto,
+  HostInterfaceDto,
+  InterfacesTelemetryPayload,
+  LiveTelemetryPayload,
+  NavSectionId,
+  NftraceStatusPayload,
+  P2EnforcementMode,
+  PcapBannerPayload,
+  RevisionRingSummaryPayload,
+  RuntimeStatusPayload,
+  SecretMetadataDto,
+  SelfCheckReportPayload,
+  StatusPayload,
+  ValidationReportPayload,
+  VpnRuntimePayload,
+} from "./types.js";
+import { renderDashboardView } from "./views/dashboard.js";
+import { renderNetworkView, renderObjectsView } from "./views/network_objects.js";
+import { renderDiagView, renderMonitorView, renderSystemView } from "./views/ops_system.js";
+import { renderPolicyView, renderRoutingView } from "./views/policy_routing.js";
+import { renderSecurityView, renderVpnHaView } from "./views/security_vpn.js";
+import type { IconName } from "./dom.js";
+
+let monitorPollTimer: number | null = null;
+let countdownTimer: number | null = null;
+
+interface NavGroupSpec {
+  title: string;
+  items: Array<{ id: NavSectionId; label: string; icon: IconName; count?: () => number | null }>;
 }
 
-interface StatusPayload {
-  active_revision: number;
-  pending_commit_id: string | null;
-  pending_ttl_sec: number;
-  node_id: string;
-  username?: string;
-  csrf_token?: string;
-  ha_state?: "active" | "degraded_active" | "standby" | "fenced_standby";
-  p2?: P2StatusPayload | null;
+const NAV_GROUPS: NavGroupSpec[] = [
+  {
+    title: "Monitoring",
+    items: [
+      { id: "dashboard", label: "Overview & Health", icon: "shield" },
+      { id: "monitor", label: "Live Monitor & Audit", icon: "activity" },
+    ],
+  },
+  {
+    title: "Network & Policy",
+    items: [
+      { id: "network", label: "Network & Interfaces", icon: "network", count: () => appState.workingConfig.node_local.interfaces.length },
+      { id: "objects", label: "Objects & Groups", icon: "box", count: () => appState.workingConfig.cluster_shared.objects.addresses.length + appState.workingConfig.cluster_shared.objects.services.length + appState.workingConfig.cluster_shared.groups.length },
+      { id: "policy", label: "Firewall Policy & NAT", icon: "filter", count: () => appState.workingConfig.cluster_shared.rules.length },
+      { id: "routing", label: "Routing & QoS", icon: "route", count: () => appState.workingConfig.cluster_shared.routing.gateways.length + appState.workingConfig.cluster_shared.qos.interfaces.length },
+    ],
+  },
+  {
+    title: "Protection & Services",
+    items: [
+      { id: "security", label: "IPS, TI, DNS & eBPF", icon: "lock", count: () => appState.workingConfig.cluster_shared.ips.profiles.length + appState.workingConfig.cluster_shared.ti_and_dns.feeds.length },
+      { id: "vpn_ha", label: "VPN & HA Cluster", icon: "vpn", count: () => appState.workingConfig.cluster_shared.ipsec.tunnels.length + appState.workingConfig.node_local.interfaces.filter((i) => i.kind === "wireguard").length },
+    ],
+  },
+  {
+    title: "Administration",
+    items: [
+      { id: "diag", label: "Diagnostics & Simulator", icon: "terminal" },
+      { id: "system", label: "System, Drafts & RBAC", icon: "settings", count: () => appState.drafts.length || null },
+    ],
+  },
+];
+
+const PRODUCT_CREATED_YEAR = 2026;
+
+function syncFooterYears(): void {
+  const currentYear = Math.max(PRODUCT_CREATED_YEAR, new Date().getFullYear());
+  const label =
+    currentYear > PRODUCT_CREATED_YEAR
+      ? `${PRODUCT_CREATED_YEAR}\u2013${currentYear}`
+      : String(PRODUCT_CREATED_YEAR);
+  for (const node of document.querySelectorAll<HTMLElement>(".js-copyright-years")) {
+    node.textContent = label;
+  }
 }
 
-interface PcapBannerPayload {
-  mode: "headers_only" | "full_payload";
-  full_payload_active: boolean;
-  incident_reason: string | null;
-  authorized_by: string | null;
-  expires_at_unix: number | null;
-  used_bytes: number;
-  max_bytes: number;
-  packet_count: number;
+function syncThemeButtons(): void {
+  const isDark = appState.theme === "dark";
+  const topBtn = byId("btn-theme-toggle");
+  if (topBtn) {
+    clearEl(topBtn);
+    topBtn.appendChild(svgIcon(isDark ? "sun" : "moon"));
+    topBtn.appendChild(el("span", null, isDark ? "Light" : "Dark"));
+  }
+  const authBtn = byId("btn-auth-theme");
+  if (authBtn) {
+    clearEl(authBtn);
+    authBtn.appendChild(svgIcon(isDark ? "sun" : "moon"));
+    authBtn.appendChild(el("span", null, isDark ? "Light theme" : "Dark theme"));
+  }
 }
 
-let csrfToken = "";
-let currentUsername = "admin";
-let eventSource: EventSource | null = null;
-let lastKnownRevision = 0;
-
-interface WebAuthnAssertionPayload {
-  username: string;
-  credential_id_b64: string;
-  authenticator_data_b64: string;
-  client_data_json_b64: string;
-  signature_b64: string;
+function toggleUiTheme(): void {
+  applyTheme(appState.theme === "dark" ? "light" : "dark");
+  syncThemeButtons();
 }
 
-function bytesToBase64Url(buf: ArrayBuffer | Uint8Array): string {
-  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    bin += String.fromCharCode(bytes[i]);
-  }
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+const APP_VALID_SECTIONS = new Set<NavSectionId>([
+  "dashboard",
+  "network",
+  "objects",
+  "policy",
+  "routing",
+  "security",
+  "vpn_ha",
+  "monitor",
+  "diag",
+  "system",
+]);
+
+function appParseHash(): { section: NavSectionId; subTab?: string } | null {
+  const raw = window.location.hash.replace(/^#\/?/, "").trim();
+  if (!raw) return null;
+  const parts = raw.split("/").filter(Boolean);
+  const sec = parts[0] as NavSectionId;
+  if (!APP_VALID_SECTIONS.has(sec)) return null;
+  return { section: sec, subTab: parts[1] || undefined };
 }
 
-function base64UrlToBytes(b64u: string): Uint8Array<ArrayBuffer> {
-  const padLen = (4 - (b64u.length % 4)) % 4;
-  const b64 = b64u.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
-  const bin = atob(b64);
-  const ab = new ArrayBuffer(bin.length);
-  const out = new Uint8Array(ab);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
+function appSyncHash(): void {
+  if (!appState.authenticated) return;
+  const sub = appState.subTabs[appState.activeNav];
+  const target = sub ? `#/${appState.activeNav}/${sub}` : `#/${appState.activeNav}`;
+  if (window.location.hash !== target) {
+    window.history.replaceState(null, "", target);
   }
-  return out;
 }
 
-async function performWebAuthnAssertion(username: string): Promise<WebAuthnAssertionPayload> {
-  if (!navigator.credentials || typeof navigator.credentials.get !== "function") {
-    throw new Error("Браузер не поддерживает WebAuthn / FIDO2 (требуется HTTPS)");
+function navigate(section: NavSectionId, subTab?: string, syncUrl = true): void {
+  appState.activeNav = section;
+  if (subTab) appState.subTabs[section] = subTab;
+  if (syncUrl) appSyncHash();
+  notifyState("workspace");
+  flushStateNow();
+  if (section === "dashboard") {
+    void refreshHostInterfaces();
+    void refreshInterfaceTelemetry();
+    void refreshMetrics();
+  } else if (section === "network") {
+    void refreshHostInterfaces();
+    void refreshRuntimeStatus();
+  } else if (section === "monitor") {
+    void refreshMetrics();
+    void refreshInterfaceTelemetry();
+    if (appState.subTabs.monitor === "audit") void refreshAudit();
+    if (appState.subTabs.monitor === "decisions" && !appState.decisionsPaused) {
+      void refreshDecisions(buildDecisionsFilterAst(appState.decisionsFilter));
+    }
+    if (appState.subTabs.monitor === "conntrack" && !appState.conntrackPaused) {
+      void refreshConntrack();
+    }
+  } else if (section === "diag") {
+    if (appState.subTabs.diag === "probes_selfcheck") void refreshSelfCheck();
+    if (appState.subTabs.diag === "pwru_bundle") void refreshNftrace();
+  } else if (section === "system") {
+    void refreshDrafts();
+    void refreshUsers();
+    void refreshRevisions();
+    if (appState.subTabs.system === "node") void refreshBootSlots();
+    if (appState.subTabs.system === "backup") void refreshHostInterfaces();
+  } else if (section === "routing" || section === "security") {
+    void refreshRuntimeStatus();
+  } else if (section === "vpn_ha") {
+    void refreshRuntimeStatus();
+    void refreshVpnRuntime();
+    void refreshSecrets();
   }
-  const chRes = await apiFetch("/api/v1/auth/webauthn/challenge", "POST", { username });
-  if (!chRes.ok) {
-    throw new Error(`Ошибка получения WebAuthn challenge: ${await chRes.text()}`);
-  }
-  const chData = (await chRes.json()) as {
-    challenge: string;
-    rp_id: string;
-    timeout_ms?: number;
-  };
-  const cred = (await navigator.credentials.get({
-    publicKey: {
-      challenge: base64UrlToBytes(chData.challenge),
-      rpId: chData.rp_id,
-      timeout: chData.timeout_ms ?? 120_000,
-      userVerification: "required",
-    },
-  })) as PublicKeyCredential | null;
-  if (!cred) {
-    throw new Error("Аутентификатор FIDO2 не вернул подтверждение");
-  }
-  const resp = cred.response as AuthenticatorAssertionResponse;
-  return {
-    username,
-    credential_id_b64: bytesToBase64Url(cred.rawId),
-    authenticator_data_b64: bytesToBase64Url(resp.authenticatorData),
-    client_data_json_b64: bytesToBase64Url(resp.clientDataJSON),
-    signature_b64: bytesToBase64Url(resp.signature),
-  };
 }
 
-async function registerWebAuthnKey(username: string): Promise<string> {
-  if (!navigator.credentials || typeof navigator.credentials.create !== "function") {
-    throw new Error("Браузер не поддерживает WebAuthn registration (требуется HTTPS)");
+// ==================== SERVER SYNC FUNCTIONS ====================
+
+async function refreshActivePolicy(overwriteWorking = false): Promise<void> {
+  const res = await apiFetch("/api/v1/policy/active", "GET");
+  if (res.status === 404) {
+    if (!appState.apiLegacyNoticeShown) {
+      appState.apiLegacyNoticeShown = true;
+      showToast(
+        "firewall-api update available",
+        "Restart the firewall-api daemon to enable reading the active policy, Dry-Run validation, and audit trail.",
+        "warn",
+      );
+    }
+    return;
   }
-  const chRes = await apiFetch("/api/v1/auth/webauthn/challenge", "POST", { username });
-  if (!chRes.ok) {
-    throw new Error(`Ошибка challenge: ${await chRes.text()}`);
-  }
-  const chData = (await chRes.json()) as { challenge: string; rp_id: string; timeout_ms?: number };
-  const userIdBytes = new TextEncoder().encode(username);
-  const cred = (await navigator.credentials.create({
-    publicKey: {
-      challenge: base64UrlToBytes(chData.challenge),
-      rp: { id: chData.rp_id, name: "Rust NGFW Appliance" },
-      user: { id: userIdBytes, name: username, displayName: username },
-      pubKeyCredParams: [
-        { type: "public-key", alg: -49 },
-        { type: "public-key", alg: -7 },
-        { type: "public-key", alg: -8 },
-      ],
-      authenticatorSelection: {
-        residentKey: "discouraged",
-        userVerification: "required",
-      },
-      timeout: chData.timeout_ms ?? 120_000,
-      attestation: "none",
-    },
-  })) as PublicKeyCredential | null;
-  if (!cred) {
-    throw new Error("Регистрация FIDO2 ключа отменена");
-  }
-  const att = cred.response as AuthenticatorAttestationResponse;
-  const spkiBuf = typeof att.getPublicKey === "function" ? att.getPublicKey() : null;
-  if (!spkiBuf) {
-    throw new Error("Браузер не поддерживает getPublicKey() для извлечения COSE/SPKI ключа");
-  }
-  const spki = new Uint8Array(spkiBuf);
-  const algId = typeof att.getPublicKeyAlgorithm === "function" ? att.getPublicKeyAlgorithm() : -7;
-  let algorithm: "es256" | "ed_dsa" = "es256";
-  let rawPub: Uint8Array;
-  if (algId === -8 && spki.length >= 32) {
-    algorithm = "ed_dsa";
-    rawPub = spki.slice(spki.length - 32);
-  } else if (spki.length >= 65 && spki[spki.length - 65] === 0x04) {
-    algorithm = "es256";
-    rawPub = spki.slice(spki.length - 65);
-  } else {
-    throw new Error(`Неподдерживаемый формат открытого ключа SPKI (len=${spki.length}, alg=${algId})`);
-  }
-  const aaguid = new Array<number>(16).fill(0);
-  if (typeof att.getAuthenticatorData === "function") {
-    const ad = new Uint8Array(att.getAuthenticatorData());
-    if (ad.length >= 53 && (ad[32] & 0x40) !== 0) {
-      for (let i = 0; i < 16; i += 1) {
-        aaguid[i] = ad[37 + i];
-      }
+  if (!res.ok) return;
+  const data = (await res.json()) as ActivePolicyPayload;
+  appState.activePolicy = data;
+  appState.role = data.session_role;
+  appState.sessionHasMtls = data.session_has_mtls;
+  const normalizedServer = data.active_config ? normalizeConfig(data.active_config) : null;
+  const hadChanges = isCandidateDirty();
+  const prevWorkingJson = JSON.stringify(appState.workingConfig);
+  appState.serverBaseConfig = normalizedServer;
+
+  let workingReplaced = false;
+  if (overwriteWorking || !hadChanges) {
+    const nextCfg = normalizedServer ? cloneConfig(normalizedServer) : createStarterBranchConfig();
+    if (JSON.stringify(nextCfg) !== prevWorkingJson || overwriteWorking) {
+      appState.workingConfig = nextCfg;
+      appState.loadedDraftId = null;
+      appState.loadedDraftEtag = null;
+      workingReplaced = true;
     }
   }
-  const regRes = await apiFetch("/api/v1/auth/webauthn/register", "POST", {
-    username,
-    credential: {
-      credential_id_b64: bytesToBase64Url(cred.rawId),
-      algorithm,
-      public_key_bytes: Array.from(rawPub),
-      aaguid,
-      sign_count: 0,
-    },
-  });
-  if (!regRes.ok) {
-    throw new Error(`Ошибка регистрации ключа на сервере: ${await regRes.text()}`);
-  }
-  return await regRes.text();
+  notifyState(workingReplaced ? "workspace" : "status");
 }
 
-async function apiFetch(
-  path: string,
-  method: string,
-  body?: unknown,
-  extraHeaders?: Record<string, string>,
-): Promise<Response> {
-  const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
-  if (body !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-  if (method !== "GET" && csrfToken) {
-    headers["X-Firewall-CSRF"] = csrfToken;
-  }
-  return fetch(path, {
-    method,
-    headers,
-    credentials: "same-origin",
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-}
-
-function byId<T extends HTMLElement>(id: string): T | null {
-  return document.getElementById(id) as T | null;
-}
-
-function applyStandbyReadOnlyMode(haState: StatusPayload["ha_state"]): void {
-  const readOnly = haState === "standby" || haState === "fenced_standby";
-  const roBanner = byId("standby-ro-banner");
-  const badge = byId("ha-role-badge");
-  if (roBanner) {
-    if (readOnly) roBanner.classList.remove("hidden");
-    else roBanner.classList.add("hidden");
-  }
-  if (badge) {
-    badge.textContent = `HA: ${haState ?? "active"}`;
-  }
-  document.querySelectorAll<HTMLButtonElement>(".mutating-btn").forEach((btn) => {
-    btn.disabled = readOnly;
-  });
-}
-
-function renderLiveMonitorCanvas(samples: Array<{ label: string; value: number }>): void {
-  const canvas = byId<HTMLCanvasElement>("topk-canvas");
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = "#111827";
-  ctx.fillRect(0, 0, w, h);
-
-  const maxVal = Math.max(1, ...samples.map((s) => s.value));
-  const rowHeight = Math.floor((h - 24) / Math.max(1, samples.length));
-  ctx.font = "12px monospace";
-
-  samples.forEach((item, idx) => {
-    const y = 16 + idx * rowHeight;
-    const barW = Math.max(8, Math.floor(((w - 220) * item.value) / maxVal));
-    ctx.fillStyle = "#e5e7eb";
-    ctx.fillText(item.label, 12, y + 14);
-    ctx.fillStyle = "#2563eb";
-    ctx.fillRect(170, y + 2, barW, Math.max(12, rowHeight - 10));
-    ctx.fillStyle = "#93c5fd";
-    ctx.fillText(String(item.value), 178 + barW, y + 14);
-  });
+async function refreshRuntimeStatus(): Promise<void> {
+  const res = await apiFetch("/api/v1/runtime/status", "GET");
+  if (!res.ok) return;
+  appState.runtime = (await res.json()) as RuntimeStatusPayload;
+  notifyState("runtime");
 }
 
 async function refreshPcapBanner(): Promise<void> {
   const res = await apiFetch("/api/v1/diag/pcap/banner", "GET");
   if (!res.ok) return;
-  const data = (await res.json()) as PcapBannerPayload;
-  const banner = byId("pcap-full-banner");
-  const reasonEl = byId("pcap-banner-reason");
-  const expEl = byId("pcap-banner-exp");
-  if (banner && reasonEl && expEl) {
-    if (data.full_payload_active) {
-      banner.classList.remove("hidden");
-      reasonEl.textContent = data.incident_reason ?? "incident";
-      expEl.textContent = String(data.expires_at_unix ?? 0);
-    } else {
-      banner.classList.add("hidden");
-    }
-  }
+  appState.pcapBanner = (await res.json()) as PcapBannerPayload;
+  notifyState("pcap");
+}
+
+async function refreshMetrics(): Promise<void> {
+  const [mRes, lRes] = await Promise.all([
+    apiFetch("/api/v1/metrics", "GET"),
+    apiFetch("/api/v1/telemetry/live", "GET"),
+  ]);
+  if (mRes.ok) appState.metricsText = await mRes.text();
+  if (lRes.ok) appState.liveTelemetry = (await lRes.json()) as LiveTelemetryPayload;
+  notifyState("telemetry");
 }
 
 async function refreshDrafts(): Promise<void> {
-  const out = byId<HTMLPreElement>("drafts-list-out");
   const res = await apiFetch("/api/v1/drafts", "GET");
-  if (out) out.textContent = await res.text();
+  if (!res.ok) return;
+  const data = (await res.json()) as { drafts?: DraftSummaryDto[]; proposals?: FourEyesProposalDto[] };
+  appState.drafts = data.drafts ?? [];
+  appState.proposals = data.proposals ?? [];
+  notifyState("drafts");
 }
 
-async function refreshMetricsAndMonitor(): Promise<void> {
-  const out = byId<HTMLPreElement>("monitor-metrics-out");
-  const res = await apiFetch("/api/v1/metrics", "GET");
-  const text = res.ok ? await res.text() : "";
-  if (out) out.textContent = text;
-  renderLiveMonitorCanvas([
-    { label: "active_rev", value: Math.max(1, lastKnownRevision) },
-    { label: "softirq_cpu0_%", value: 6 },
-    { label: "softirq_cpu1_%", value: 4 },
-    { label: "diode_204_ok", value: 100 },
-    { label: "hk_ram_mb_cap", value: 48 },
-  ]);
-}
-
-function closeEventStream(): void {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
-  const sseStatus = byId("sse-status");
-  if (sseStatus) sseStatus.textContent = "Отключён";
-}
-
-function connectEventStream(): void {
-  closeEventStream();
-  const sseStatus = byId("sse-status");
-  const sseLog = byId<HTMLPreElement>("sse-log");
-  if (typeof EventSource === "undefined") {
-    return;
-  }
-  const es = new EventSource("/api/v1/events/stream", { withCredentials: true });
-  eventSource = es;
-  es.onopen = () => {
-    if (sseStatus) sseStatus.textContent = "Подключён (/api/v1/events/stream)";
+async function refreshUsers(): Promise<void> {
+  const res = await apiFetch("/api/v1/auth/users", "GET");
+  if (!res.ok) return;
+  const data = (await res.json()) as {
+    users: AdminUserSummary[];
+    authenticatable_approvers: number;
+    four_eyes_active: boolean;
   };
-  es.onmessage = (ev: MessageEvent<string>) => {
-    if (sseLog) {
-      const lines = (sseLog.textContent ?? "").split("\n").filter((l) => l.length > 0);
-      lines.push(ev.data);
-      sseLog.textContent = lines.slice(-20).join("\n");
-    }
-    void refreshStatus();
-  };
-  es.onerror = () => {
-    if (sseStatus) sseStatus.textContent = "Соединение SSE прервано (переподключение или отзыв)";
-    void refreshStatus();
-  };
+  appState.users = data.users ?? [];
+  appState.fourEyesApprovers = data.authenticatable_approvers ?? 1;
+  appState.fourEyesActive = Boolean(data.four_eyes_active);
+  notifyState("users");
 }
 
-function hideConsole(): void {
-  closeEventStream();
-  csrfToken = "";
-  byId("console-panel")?.classList.add("hidden");
-  byId("auth-panel")?.classList.remove("hidden");
-  byId("btn-logout")?.classList.add("hidden");
-  byId("commit-confirm-banner")?.classList.add("hidden");
-  byId("standby-ro-banner")?.classList.add("hidden");
-  byId("pcap-full-banner")?.classList.add("hidden");
-  const badge = byId("auth-status");
-  if (badge) badge.textContent = "Не авторизован";
+async function refreshAudit(): Promise<void> {
+  const res = await apiFetch("/api/v1/audit", "GET");
+  if (!res.ok) return;
+  appState.auditTrail = (await res.json()) as AuditTrailPayload;
+  notifyState("audit");
 }
 
-async function refreshStatus(): Promise<boolean> {
+async function refreshRevisions(): Promise<void> {
+  const res = await apiFetch("/api/v1/revisions", "GET");
+  if (!res.ok) return;
+  appState.revisions = (await res.json()) as RevisionRingSummaryPayload;
+  notifyState("revisions");
+}
+
+async function refreshHostInterfaces(): Promise<void> {
+  const res = await apiFetch("/api/v1/network/host-interfaces", "GET");
+  if (!res.ok) return;
+  const data = (await res.json()) as { interfaces?: HostInterfaceDto[] };
+  appState.hostInterfaces = data.interfaces ?? [];
+  notifyState("host_ifaces");
+}
+
+async function refreshInterfaceTelemetry(): Promise<void> {
+  const res = await apiFetch("/api/v1/telemetry/interfaces", "GET");
+  if (!res.ok) return;
+  appState.interfaceTelemetry = (await res.json()) as InterfacesTelemetryPayload;
+  notifyState("iface_telemetry");
+}
+
+async function refreshSelfCheck(): Promise<void> {
+  const res = await apiFetch("/api/v1/diag/self-check", "GET");
+  if (!res.ok) return;
+  appState.selfCheck = (await res.json()) as SelfCheckReportPayload;
+  notifyState("selfcheck");
+}
+
+async function refreshDecisions(filter?: unknown): Promise<void> {
+  const res = await apiFetch("/api/v1/logs/decisions", "POST", {
+    filter: filter !== undefined ? filter : buildDecisionsFilterAst(appState.decisionsFilter),
+    limit: 150,
+  });
+  if (!res.ok) return;
+  const data = (await res.json()) as DecisionsQueryPayload;
+  appState.decisions = data.events ?? [];
+  appState.decisionsTotal = data.total_events ?? 0;
+  appState.decisionsMatched = data.matched ?? 0;
+  notifyState("decisions");
+}
+
+async function refreshConntrack(): Promise<void> {
+  const f = appState.conntrackFilter;
+  const params = new URLSearchParams();
+  if (f.srcCidr.trim()) params.set("src_cidr", f.srcCidr.trim());
+  if (f.dstCidr.trim()) params.set("dst_cidr", f.dstCidr.trim());
+  if (f.proto.trim()) params.set("proto", f.proto.trim());
+  if (f.srcPort.trim()) params.set("src_port", f.srcPort.trim());
+  if (f.dstPort.trim()) params.set("dst_port", f.dstPort.trim());
+  if (f.mark.trim()) params.set("mark", f.mark.trim());
+  params.set("limit", String(Math.max(1, Math.min(2000, f.limit || 200))));
+  const qs = params.toString();
+  const res = await apiFetch(`/api/v1/runtime/conntrack${qs ? `?${qs}` : ""}`, "GET");
+  if (!res.ok) return;
+  const data = (await res.json()) as ConntrackQueryPayload;
+  appState.conntrackSessions = data.sessions ?? [];
+  appState.conntrackTotal = data.total_matched ?? 0;
+  notifyState("conntrack");
+}
+
+async function refreshBootSlots(): Promise<void> {
+  const res = await apiFetch("/api/v1/system/update/status", "GET");
+  if (!res.ok) return;
+  appState.bootSlotsStatus = (await res.json()) as BootSlotsStatusPayload;
+  notifyState("boot_slots");
+}
+
+async function refreshVpnRuntime(): Promise<void> {
+  const res = await apiFetch("/api/v1/runtime/vpn", "GET");
+  if (!res.ok) return;
+  appState.vpnRuntime = (await res.json()) as VpnRuntimePayload;
+  notifyState("vpn_runtime");
+}
+
+async function refreshSecrets(): Promise<void> {
+  const res = await apiFetch("/api/v1/secrets", "GET");
+  if (!res.ok) return;
+  const data = (await res.json()) as { secrets?: SecretMetadataDto[] };
+  appState.secretsList = data.secrets ?? [];
+  notifyState("secrets");
+}
+
+async function refreshNftrace(): Promise<void> {
+  const res = await apiFetch("/api/v1/diag/nftrace", "GET");
+  if (!res.ok) return;
+  appState.nftraceStatus = (await res.json()) as NftraceStatusPayload;
+  notifyState("nftrace");
+}
+
+async function refreshStatus(syncPolicy = false): Promise<boolean> {
   const res = await apiFetch("/api/v1/status", "GET");
   if (res.status === 401) {
     hideConsole();
@@ -342,482 +412,1410 @@ async function refreshStatus(): Promise<boolean> {
   }
   if (!res.ok) return false;
   const data = (await res.json()) as StatusPayload;
-  if (data.csrf_token) {
-    csrfToken = data.csrf_token;
-  }
-  lastKnownRevision = data.active_revision;
-  applyStandbyReadOnlyMode(data.ha_state);
+  const prevRev = appState.status?.active_revision ?? -1;
+  appState.status = data;
+  appState.pendingCountdownSec = data.pending_ttl_sec ?? 0;
+  if (data.username) appState.username = data.username;
+  if (data.role) appState.role = data.role;
+  if (data.session_mtls_bound !== undefined) appState.sessionHasMtls = data.session_mtls_bound;
+  const modes = getP2Modes();
+  setSessionState(
+    data.csrf_token ?? getCsrfToken(),
+    data.p2?.dpop_p2_mode ?? modes.dpop,
+    data.p2?.dbsc_p2_mode ?? modes.dbsc,
+  );
 
-  const out = byId<HTMLPreElement>("status-json");
-  if (out) out.textContent = JSON.stringify(data, null, 2);
-
-  const routingSum = byId<HTMLPreElement>("routing-summary");
-  if (routingSum) {
-    routingSum.textContent = JSON.stringify(
-      {
-        rpdb_tiers: [0, 100, 105, 200, 300, 400, 500],
-        rtprot_firewall: 186,
-        vrf_telemetry_table: 251,
-        bird2_rfc8212_9234: "enforced",
-        qos_profiles: ["fair_aqm (sch_cake)", "sla_hierarchical (HTB+fq_codel)"],
-      },
-      null,
-      2,
-    );
-  }
-  const secSum = byId<HTMLPreElement>("security-summary");
-  if (secSum) {
-    secSum.textContent = JSON.stringify(
-      {
-        ips_layer1: "firewall-l7-guard (0 caps SCM_RIGHTS, TLS/QUIC v1+v2, JA4/JA4S/JA4X)",
-        ips_stream_bypass: "bilateral_alpn_only (no byte-depth)",
-        protective_dns: "UDP/53 + TCP/53 + DoT/853, Raw L1, NXDOMAIN + RFC 8914 EDE 15/17",
-        ti_guardrails: "Anti-SSRF <= 3 redirects, never_block subtraction, LKG delta guard",
-      },
-      null,
-      2,
-    );
-  }
-  const haSum = byId<HTMLPreElement>("ha-summary");
-  if (haSum) {
-    haSum.textContent = JSON.stringify(
-      {
-        node_id: data.node_id,
-        ha_state: data.ha_state ?? "active",
-        preempt: false,
-        vrrp_keepalived: false,
-        sync_frame_max_bytes: 1360,
-        conntrack_cache: "external_userspace_with_promote_filter",
-      },
-      null,
-      2,
-    );
-  }
-
-  const p2 = data.p2 ?? {};
-  const p2Bridge = byId<HTMLPreElement>("p2-bridge-summary");
-  if (p2Bridge) {
-    p2Bridge.textContent = JSON.stringify(
-      {
-        bridge_profiles: p2.bridge_profiles ?? 0,
-        nft_family: "bridge (NFPROTO_BRIDGE=7)",
-        br_netfilter_disabled: true,
-        ipv6_frag_drop_rule1: "ip6 nexthdr 44 drop (RFC 6980/7113)",
-        dai_sources: ["static_config", "kea_uds", "nflog_group_21_passive_dhcp"],
-        mstpd_control: "/var/run/mstpd.sock (Zero-Shell)",
-      },
-      null,
-      2,
-    );
-  }
-  const p2Vrf = byId<HTMLPreElement>("p2-vrf-summary");
-  if (p2Vrf) {
-    p2Vrf.textContent = JSON.stringify(
-      {
-        tenant_vrfs: p2.tenant_vrfs ?? 0,
-        tenant_table_range: "1001..2000",
-        rpdb_l3mdev_pref: 150,
-        rpdb_local_pref: 160,
-        inter_vrf_leaks: p2.inter_vrf_leaks ?? 0,
-        flowspec_rx_rules: p2.flowspec_rx_rules ?? 0,
-        ct_zone_map: "@vrf_iface_to_zone",
-        bird2_protocol_pipe: false,
-      },
-      null,
-      2,
-    );
-  }
-  const p2AuthDns = byId<HTMLPreElement>("p2-auth-dns-summary");
-  if (p2AuthDns) {
-    p2AuthDns.textContent = JSON.stringify(
-      {
-        dbsc_p2_mode: p2.dbsc_p2_mode ?? "disabled",
-        dpop_p2_mode: p2.dpop_p2_mode ?? "disabled",
-        ctap23_mldsa65_enabled: p2.ctap23_mldsa65_enabled ?? false,
-        session_dbsc_bound: p2.session_dbsc_bound ?? false,
-        session_dpop_bound: p2.session_dpop_bound ?? false,
-        dns_recursor_engine: p2.dns_recursor_engine ?? "unbound_loopback",
-        dnssec_crypto: "aws-lc-rs (alg 8/13/14/15, ZERO ring)",
-      },
-      null,
-      2,
-    );
-  }
-  const p2Ebpf = byId<HTMLPreElement>("p2-ebpf-summary");
-  if (p2Ebpf) {
-    p2Ebpf.textContent = JSON.stringify(
-      {
-        xdp_enabled: p2.ebpf_xdp_enabled ?? false,
-        xdp_syn_cookie: p2.ebpf_xdp_syn_cookie ?? false,
-        xdp_fragments_policy: "mandatory_xdp_pass (L3 nf_conntrack reassembly)",
-        xdp_generation_switch: "atomic_2gen_lpm_with_intersection_barrier",
-        tc_edt_qdisc: "sch_fq + bpf_skb_set_tstamp(DELIVERY_MONO)",
-        tc_rtt_enabled: p2.ebpf_rtt_enabled ?? false,
-        tc_rtt_priority: 250,
-        pwru_enabled: p2.ebpf_pwru_enabled ?? false,
-        pwru_max_ttl_secs: 30,
-      },
-      null,
-      2,
-    );
-  }
-
-  const banner = byId<HTMLDivElement>("commit-confirm-banner");
-  const pid = byId<HTMLElement>("pending-id");
-  const pttl = byId<HTMLElement>("pending-ttl");
-  if (banner && pid && pttl) {
-    if (data.pending_commit_id) {
-      banner.classList.remove("hidden");
-      pid.textContent = data.pending_commit_id;
-      pttl.textContent = String(data.pending_ttl_sec);
-    } else {
-      banner.classList.add("hidden");
-    }
-  }
-  await refreshPcapBanner();
+  await Promise.all([
+    refreshRuntimeStatus(),
+    refreshPcapBanner(),
+    syncPolicy || prevRev !== data.active_revision ? refreshActivePolicy(syncPolicy) : Promise.resolve(),
+  ]);
+  notifyState("status");
   return true;
 }
 
+async function refreshAll(): Promise<void> {
+  await refreshStatus(false);
+  await Promise.all([
+    refreshMetrics(),
+    refreshInterfaceTelemetry(),
+    refreshDrafts(),
+    refreshUsers(),
+    refreshHostInterfaces(),
+    refreshRevisions(),
+  ]);
+}
+
+// ==================== GLOBAL ACTION MODALS ====================
+
+async function runValidateWorking(): Promise<ValidationReportPayload | null> {
+  const res = await apiFetch("/api/v1/policy/validate", "POST", { config: appState.workingConfig });
+  if (res.status === 404) {
+    showToast("Dry-Run validation unavailable", "Restart firewall-api to support /api/v1/policy/validate", "warn");
+    return null;
+  }
+  if (!res.ok) {
+    showToast("Policy validation error", await res.text(), "error");
+    return null;
+  }
+  const rep = (await res.json()) as ValidationReportPayload;
+  appState.lastValidation = rep;
+  notifyState("chrome");
+  return rep;
+}
+
+function openSaveDraftModal(): void {
+  const idIn = textInput(appState.loadedDraftId ?? `draft-${Date.now().toString(36).slice(-5)}`, "d-change-1");
+  const nameIn = textInput("Configuration update from Web UI");
+  openModal({
+    title: "Save to Server Draft (Multi-Draft Staging)",
+    subtitle: "Stored server-side with base_rev_id and ETag binding (zero data in localStorage)",
+    renderBody: (box) => {
+      box.appendChild(el("div", { className: "form-stack" }, fieldWrap("Draft ID *", idIn), fieldWrap("Draft Name *", nameIn)));
+    },
+    onSubmit: async () => {
+      const draft_id = idIn.value.trim();
+      const name = nameIn.value.trim();
+      if (!draft_id || !name) {
+        showModalError("Enter both Draft ID and Draft Name.");
+        return false;
+      }
+      const extra: Record<string, string> = {};
+      if (appState.loadedDraftId === draft_id && appState.loadedDraftEtag) {
+        extra["If-Match"] = appState.loadedDraftEtag;
+      }
+      const res = await apiFetch(
+        "/api/v1/drafts",
+        "POST",
+        {
+          draft_id,
+          name,
+          base_rev_id: appState.status?.active_revision ?? 0,
+          config: appState.workingConfig,
+        },
+        extra,
+      );
+      if (!res.ok) {
+        showToast("Failed to save draft", await res.text(), "error");
+        return false;
+      }
+      const summary = (await res.json()) as DraftSummaryDto;
+      appState.loadedDraftId = summary.draft_id;
+      appState.loadedDraftEtag = summary.etag;
+      showToast(`Draft "${summary.draft_id}" saved`, `ETag: ${summary.etag}`, "success");
+      await refreshDrafts();
+    },
+  });
+}
+
+function openReviewApplyModal(): void {
+  const ttlSel = selectInput(
+    [
+      { value: "60", label: "60 seconds" },
+      { value: "120", label: "120 seconds (recommended)" },
+      { value: "180", label: "180 seconds" },
+      { value: "300", label: "300 seconds" },
+    ],
+    String(appState.workingConfig.cluster_shared.web_gui.commit_confirm_default_ttl_sec || 120),
+  );
+  const reportHost = el("div", { className: "form-stack" }, el("p", { className: "muted" }, "Compiling PolicyIr and checking invariants…"));
+  const needFourEyes =
+    (appState.fourEyesActive || Boolean(appState.activePolicy?.four_eyes_required)) &&
+    appState.role !== "break_glass";
+  const proposalTitleIn = textInput(
+    appState.loadedDraftId ? `proposal-${appState.loadedDraftId}` : `fe-proposal-${Date.now().toString(36)}`,
+    "Draft ID for Four-Eyes proposal",
+  );
+
+  openModal({
+    title: needFourEyes ? "Review & Submit for Four-Eyes (2-of-N)" : "Review & Apply (Commit-Confirm)",
+    subtitle: "Changes undergo policy-ir compilation, self-lockout checks (ERR_SELF_LOCKOUT_CIDR), and automatic rollback protection",
+    wide: true,
+    submitLabel: needFourEyes ? "Submit for Four-Eyes Approval" : "Apply with Commit-Confirm",
+    renderBody: (box) => {
+      box.appendChild(fieldWrap("Commit-Confirm Window", ttlSel));
+      if (needFourEyes) {
+        box.appendChild(
+          fieldWrap(
+            "Four-Eyes Proposal Draft ID (MultiDraftStore)",
+            proposalTitleIn,
+            "Saved as a named server draft and frozen in the Four-Eyes approval queue for a second independent administrator.",
+          ),
+        );
+      }
+      box.appendChild(reportHost);
+      void (async () => {
+        setModalSubmitDisabled(true);
+        const rep = await runValidateWorking();
+        clearEl(reportHost);
+        if (!rep) {
+          setModalSubmitDisabled(false);
+          reportHost.appendChild(el("div", { className: "alert-row alert-row-warn" }, "Pre-check unavailable (older firewall-api version). Validation will run directly during Stage."));
+          return;
+        }
+        if (!rep.valid) {
+          setModalSubmitDisabled(true);
+          reportHost.appendChild(
+            el(
+              "div",
+              { className: "alert-row alert-row-danger" },
+              el("strong", null, rep.parse_error ? `JSON schema error: ${rep.parse_error}` : `Validation errors detected: ${rep.errors.length}`),
+            ),
+          );
+          for (const err of rep.errors) {
+            reportHost.appendChild(
+              el(
+                "div",
+                { className: "trace-step" },
+                `[${err.code}] (${err.path}): ${err.message}`,
+              ),
+            );
+          }
+          return;
+        }
+        setModalSubmitDisabled(false);
+        reportHost.appendChild(
+          el(
+            "div",
+            { className: "alert-row alert-row-ok" },
+            el("strong", null, "PolicyIr validation succeeded (0 errors)"),
+            rep.summary
+              ? badge(
+                  `IF: ${rep.summary.interfaces} · Zones: ${rep.summary.zones} · ACL: ${rep.summary.rules} · NAT: ${rep.summary.dnat_rules + rep.summary.snat_rules}`,
+                  "mono",
+                )
+              : null,
+          ),
+        );
+        if (rep.shadowed_warnings.length > 0) {
+          reportHost.appendChild(
+            el(
+              "div",
+              { className: "alert-row alert-row-warn" },
+              `Warning: ${rep.shadowed_warnings.length} shadowed rule(s) (${rep.shadowed_warnings.map((w) => w.shadowed_rule_id).join(", ")})`,
+            ),
+          );
+        }
+        if (rep.host_warnings && rep.host_warnings.length > 0) {
+          for (const hw of rep.host_warnings) {
+            reportHost.appendChild(
+              el(
+                "div",
+                { className: "alert-row alert-row-warn" },
+                `Host NIC warning (${hw.interface}): ${hw.message}`,
+              ),
+            );
+          }
+        }
+        if (appState.runtime?.dataplane_mode === "dev_mock") {
+          reportHost.appendChild(
+            el(
+              "div",
+              { className: "alert-row alert-row-info" },
+              "Sandbox dataplane (FW_DEV_MOCK_DATAPLANE=1): Candidate will be validated, signed, and stored in the revision ring without modifying Linux kernel interfaces or routes.",
+            ),
+          );
+        }
+        if (rep.diff) {
+          reportHost.appendChild(
+            el(
+              "div",
+              { className: "diff-grid" },
+              el("div", { className: "diff-box" }, el("div", { className: "kpi-label" }, "Added Rules"), el("div", { className: "mono" }, rep.diff.added_rules.join(", ") || "—")),
+              el("div", { className: "diff-box" }, el("div", { className: "kpi-label" }, "Modified Rules"), el("div", { className: "mono" }, rep.diff.modified_rules.join(", ") || "—")),
+              el("div", { className: "diff-box" }, el("div", { className: "kpi-label" }, "Removed Rules"), el("div", { className: "mono" }, rep.diff.removed_rules.join(", ") || "—")),
+              el("div", { className: "diff-box" }, el("div", { className: "kpi-label" }, "Revoked ct labels"), el("div", { className: "mono" }, String(rep.diff.revoked_ct_labels_count))),
+            ),
+          );
+        }
+      })();
+    },
+    onSubmit: async () => {
+      const confirm_ttl_secs = Number.parseInt(ttlSel.value, 10) || 120;
+      if (needFourEyes) {
+        const draftId = proposalTitleIn.value.trim() || `fe-proposal-${Date.now().toString(36)}`;
+        const baseRev = appState.status?.active_revision ?? appState.activePolicy?.active_revision ?? 0;
+        const upsertRes = await apiFetch("/api/v1/drafts", "POST", {
+          draft_id: draftId,
+          name: `Four-Eyes proposal by ${appState.username}`,
+          base_rev_id: baseRev,
+          config: appState.workingConfig,
+        });
+        if (!upsertRes.ok) {
+          showModalError(`Failed to save Four-Eyes draft: ${await upsertRes.text()}`);
+          return false;
+        }
+        const summary = (await upsertRes.json()) as DraftSummaryDto;
+        appState.loadedDraftId = summary.draft_id;
+        appState.loadedDraftEtag = summary.etag;
+        const propRes = await apiFetch("/api/v1/drafts/propose", "POST", {
+          draft_id: summary.draft_id,
+          confirm_ttl_secs,
+        });
+        const propTxt = await propRes.text();
+        if (!propRes.ok) {
+          showModalError(`Failed to create Four-Eyes proposal: ${propTxt}`);
+          return false;
+        }
+        showToast("Four-Eyes proposal created (24h queue)", `Draft "${summary.draft_id}" frozen for second-admin approval`, "success");
+        await refreshDrafts();
+        navigate("system", "drafts_json");
+        return true;
+      }
+      const res = await apiFetch("/api/v1/policy/stage", "POST", {
+        config: appState.workingConfig,
+        expected_base_rev_id: appState.status?.active_revision ?? 0,
+        confirm_ttl_secs,
+      });
+      const txt = await res.text();
+      if (!res.ok) {
+        showModalError(`Apply rejected by server: ${txt}`);
+        return false;
+      }
+      showToast("Candidate applied (Commit-Confirm)", "Click \"Confirm Commit\" in the top banner to lock in changes", "success");
+      await refreshStatus(false);
+      return true;
+    },
+  });
+}
+
+function openEmergencyRevokeModal(prefillCidr?: string): void {
+  const uidIn = numberInput(null, 0, 4294967295, "rule_uid (opt.)");
+  const genIn = numberInput(null, 1, 4294967295, "rule_gen (opt.)");
+  const cidrIn = textInput(prefillCidr ?? "", "203.0.113.5/32 (emergency IP block)");
+  const ttlSel = selectInput(
+    [
+      { value: "0", label: "Permanent (no expiry)" },
+      { value: "900", label: "15 minutes" },
+      { value: "3600", label: "1 hour" },
+      { value: "86400", label: "24 hours" },
+      { value: "604800", label: "7 days" },
+    ],
+    "0",
+  );
+  const reasonIn = textInput("ui-emergency-revoke", "Revocation reason");
+  const subjIn = textInput("", "Admin username / ZTNA subject");
+  const certIn = textInput("", "Client cert x5t#S256 base64url thumbprint");
+  const keyIdIn = textInput("", "SSH / FIDO2 key ID or fingerprint");
+
+  const activeListHost = el("div", { className: "form-stack" });
+  const renderActiveRevocations = () => {
+    clearEl(activeListHost);
+    const ov = appState.activePolicy?.revocation_overlay;
+    if (!ov) return;
+    const rows: HTMLElement[] = [];
+    const doUnrevoke = async (label: string, payload: Record<string, unknown>) => {
+      const res = await apiFetch("/api/v1/policy/unrevoke", "POST", payload);
+      if (!res.ok) {
+        showToast(`Failed to un-revoke ${label}`, await res.text(), "error");
+        return;
+      }
+      showToast(`Removed revocation: ${label}`, "Overlay epoch incremented and dataplane updated.", "success");
+      await refreshActivePolicy(false);
+      await refreshStatus(false);
+      renderActiveRevocations();
+    };
+    for (const c of ov.revoked_cidrs ?? []) {
+      const expText = c.expires_at_unix
+        ? `expires ${new Date(c.expires_at_unix * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC`
+        : "permanent";
+      rows.push(
+        el(
+          "tr",
+          null,
+          el("td", null, badge("CIDR", "danger")),
+          el("td", { className: "mono" }, c.cidr),
+          el("td", { className: "cell-sub" }, `${c.reason || "—"} · ${expText}`),
+          el(
+            "td",
+            null,
+            bindAsyncButton(
+              el("button", { type: "button", className: "btn btn-xs btn-secondary mutating-btn" }, "Un-Revoke"),
+              () => doUnrevoke(c.cidr, { cidr: c.cidr }),
+            ),
+          ),
+        ),
+      );
+    }
+    for (const sub of ov.revoked_subjects ?? []) {
+      rows.push(
+        el(
+          "tr",
+          null,
+          el("td", null, badge("SUBJECT", "warn")),
+          el("td", { className: "mono" }, sub),
+          el("td", { className: "cell-sub" }, "Admin / ZTNA subject"),
+          el(
+            "td",
+            null,
+            bindAsyncButton(
+              el("button", { type: "button", className: "btn btn-xs btn-secondary mutating-btn" }, "Un-Revoke"),
+              () => doUnrevoke(sub, { subject: sub }),
+            ),
+          ),
+        ),
+      );
+    }
+    for (const x5t of ov.revoked_cert_x5t_s256 ?? []) {
+      rows.push(
+        el(
+          "tr",
+          null,
+          el("td", null, badge("CERT x5t", "purple")),
+          el("td", { className: "mono" }, x5t),
+          el("td", { className: "cell-sub" }, "mTLS client certificate"),
+          el(
+            "td",
+            null,
+            bindAsyncButton(
+              el("button", { type: "button", className: "btn btn-xs btn-secondary mutating-btn" }, "Un-Revoke"),
+              () => doUnrevoke(x5t, { cert_x5t_s256: x5t }),
+            ),
+          ),
+        ),
+      );
+    }
+    for (const kid of ov.revoked_key_ids ?? []) {
+      rows.push(
+        el(
+          "tr",
+          null,
+          el("td", null, badge("KEY ID", "primary")),
+          el("td", { className: "mono" }, kid),
+          el("td", { className: "cell-sub" }, "SSH / credential key"),
+          el(
+            "td",
+            null,
+            bindAsyncButton(
+              el("button", { type: "button", className: "btn btn-xs btn-secondary mutating-btn" }, "Un-Revoke"),
+              () => doUnrevoke(kid, { key_id: kid }),
+            ),
+          ),
+        ),
+      );
+    }
+    for (const [ruid, rgen] of ov.revoked_ct_labels ?? []) {
+      rows.push(
+        el(
+          "tr",
+          null,
+          el("td", null, badge("CT LABEL", "neutral")),
+          el("td", { className: "mono" }, `uid=${ruid}, gen=${rgen}`),
+          el("td", { className: "cell-sub" }, "Revoked conntrack rule label"),
+          el(
+            "td",
+            null,
+            bindAsyncButton(
+              el("button", { type: "button", className: "btn btn-xs btn-secondary mutating-btn" }, "Un-Revoke"),
+              () => doUnrevoke(`uid=${ruid}/gen=${rgen}`, { rule_uid: ruid, rule_gen: rgen }),
+            ),
+          ),
+        ),
+      );
+    }
+    activeListHost.appendChild(
+      el(
+        "div",
+        { className: "card" },
+        el("div", { className: "card-title" }, `Active RevocationOverlay Entries (Epoch #${ov.security_epoch ?? 0})`),
+        rows.length === 0
+          ? el("p", { className: "muted" }, "No active revocations in the overlay.")
+          : el(
+              "div",
+              { className: "table-wrap" },
+              el(
+                "table",
+                { className: "data-table" },
+                el("thead", null, el("tr", null, el("th", null, "Type"), el("th", null, "Target"), el("th", null, "Details"), el("th", null, "Action"))),
+                el("tbody", null, ...rows),
+              ),
+            ),
+      ),
+    );
+    syncMutatingControls(isUiReadOnly(), canEmergencyPromoteHa());
+  };
+
+  openModal({
+    title: "Emergency Revocation (RevocationOverlayV1)",
+    subtitle: "Applied immediately on top of active policy and NOT rolled back if Commit-Confirm fails",
+    wide: true,
+    danger: true,
+    submitLabel: "Revoke Immediately",
+    renderBody: (box) => {
+      box.appendChild(
+        el(
+          "div",
+          { className: "form-grid-2" },
+          fieldWrap("CIDR to Block", cidrIn),
+          fieldWrap("CIDR Block TTL", ttlSel),
+          fieldWrap("Reason (for audit)", reasonIn),
+          fieldWrap("Revoke Subject (username)", subjIn),
+          fieldWrap("Client Cert Thumbprint (x5t#S256)", certIn),
+          fieldWrap("Key ID / SSH Fingerprint", keyIdIn),
+          fieldWrap("CtRuleLabel (uid + gen)", el("div", { className: "form-grid-2" }, uidIn, genIn)),
+        ),
+      );
+      renderActiveRevocations();
+      box.appendChild(activeListHost);
+    },
+    onSubmit: async () => {
+      const payload: Record<string, unknown> = {};
+      if (uidIn.value.trim() || genIn.value.trim()) {
+        const uid = Number.parseInt(uidIn.value, 10);
+        const gen = Number.parseInt(genIn.value, 10);
+        if (!Number.isFinite(uid) || !Number.isFinite(gen)) {
+          showModalError("Enter both numeric rule_uid and rule_gen values.");
+          return false;
+        }
+        payload.rule_uid = uid;
+        payload.rule_gen = gen;
+      }
+      if (cidrIn.value.trim()) {
+        const ttlSec = Number.parseInt(ttlSel.value, 10) || 0;
+        const expiresAt = ttlSec > 0 ? Math.floor(Date.now() / 1000) + ttlSec : null;
+        payload.cidr = {
+          cidr: cidrIn.value.trim(),
+          reason: reasonIn.value.trim() || "ui-emergency-revoke",
+          expires_at_unix: expiresAt,
+        };
+      }
+      if (subjIn.value.trim()) payload.subject = subjIn.value.trim();
+      if (certIn.value.trim()) payload.cert_x5t_s256 = certIn.value.trim();
+      if (keyIdIn.value.trim()) payload.key_id = keyIdIn.value.trim();
+      if (Object.keys(payload).length === 0) {
+        showModalError("Specify at least one revocation target (CIDR, Subject, Client Cert, Key ID, or CtRuleLabel).");
+        return false;
+      }
+      const res = await apiFetch("/api/v1/policy/revoke", "POST", payload);
+      const txt = await res.text();
+      if (!res.ok) {
+        showModalError(`Emergency revocation failed: ${txt}`);
+        return false;
+      }
+      showToast("Emergency revocation applied", "Overlay epoch incremented and active dataplane updated.", "success");
+      await refreshActivePolicy(false);
+      await refreshStatus(false);
+    },
+  });
+}
+
+function openCommandPalette(): void {
+  const searchIn = textInput("", "Jump to section, interface, rule, zone, or object…");
+  const listEl = el("div", { className: "cmd-results" });
+
+  const renderMatches = () => {
+    clearEl(listEl);
+    const q = searchIn.value.trim().toLowerCase();
+    const cfg = appState.workingConfig;
+    const items: Array<{ label: string; tag: string; run: () => void }> = [];
+
+    for (const grp of NAV_GROUPS) {
+      for (const it of grp.items) {
+        items.push({ label: it.label, tag: "Section", run: () => navigate(it.id) });
+      }
+    }
+    items.push({ label: "Validate & apply configuration (Commit-Confirm)", tag: "Action", run: () => openReviewApplyModal() });
+    items.push({ label: "Emergency revocation (CIDR / Subject / CtRuleLabel)", tag: "Action", run: () => openEmergencyRevokeModal() });
+    items.push({ label: "Save current edits to a server draft", tag: "Action", run: () => openSaveDraftModal() });
+    items.push({ label: "Revision ring, LKG & Golden", tag: "System", run: () => navigate("system", "revisions") });
+    items.push({ label: "Ping / TCPing probes & Sysctl Self-Check", tag: "Diagnostics", run: () => navigate("diag", "probes_selfcheck") });
+    items.push({ label: "Policy simulator (Before / After)", tag: "Diagnostics", run: () => navigate("diag", "simulator") });
+    items.push({ label: "Firewall decisions (Live Decisions)", tag: "Monitoring", run: () => navigate("monitor", "decisions") });
+    items.push({ label: "Active sessions (Conntrack Explorer & Kill)", tag: "Monitoring", run: () => navigate("monitor", "conntrack") });
+    items.push({ label: "Live nftrace rule tracer & Support Bundle", tag: "Diagnostics", run: () => navigate("diag", "pwru_bundle") });
+    items.push({ label: "Firmware UKI A/B slots & Crypto-Shred", tag: "System", run: () => navigate("system", "node") });
+    items.push({ label: "DR Backup verify, RMA NIC remap & restore", tag: "System", run: () => navigate("system", "backup") });
+    items.push({ label: "Kea DHCP leases (static IP/MAC reservations)", tag: "Network", run: () => navigate("network", "dhcp_leases") });
+    items.push({ label: "Toggle theme (Light / Dark)", tag: "View", run: () => toggleUiTheme() });
+
+    for (const iface of cfg.node_local.interfaces) {
+      items.push({ label: `Interface ${iface.name} (${iface.kind})`, tag: "Network", run: () => navigate("network", "interfaces") });
+    }
+    for (const z of cfg.cluster_shared.zones) {
+      items.push({ label: `Zone ${z.name} (${z.role})`, tag: "Zone", run: () => navigate("network", "zones") });
+    }
+    for (const r of cfg.cluster_shared.rules) {
+      items.push({ label: `Rule ${r.id} (${r.ingress_zone} → ${r.egress_zone} ${r.action.toUpperCase()})`, tag: "ACL", run: () => navigate("policy", "rules") });
+    }
+    for (const a of cfg.cluster_shared.objects.addresses) {
+      items.push({ label: `Address object @${a.id} (${a.cidrs.join(", ")})`, tag: "Object", run: () => navigate("objects", "addresses") });
+    }
+    for (const s of cfg.cluster_shared.objects.services) {
+      items.push({ label: `Service @${s.id} (${s.protocol})`, tag: "Object", run: () => navigate("objects", "services") });
+    }
+
+    const filtered = q ? items.filter((it) => `${it.label} ${it.tag}`.toLowerCase().includes(q)) : items.slice(0, 14);
+    for (const it of filtered.slice(0, 20)) {
+      listEl.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            className: "cmd-item",
+            onClick: () => {
+              closeModal();
+              it.run();
+            },
+          },
+          el("span", null, it.label),
+          badge(it.tag, "neutral"),
+        ),
+      );
+    }
+  };
+
+  searchIn.addEventListener("input", renderMatches);
+  renderMatches();
+
+  openModal({
+    title: "Quick Jump (Command Palette)",
+    subtitle: "Search sections, interfaces, zones, rules, and actions",
+    hideFooter: true,
+    renderBody: (box) => {
+      box.appendChild(searchIn);
+      box.appendChild(listEl);
+      window.setTimeout(() => searchIn.focus(), 20);
+    },
+  });
+}
+
+// ==================== RENDER SHELL & WORKSPACE ====================
+
+function renderShellChrome(): void {
+  if (!appState.authenticated) return;
+
+  const st = appState.status;
+  const cfg = appState.workingConfig;
+  const changed = getChangedSections();
+  const standbyRo = isStandbyReadOnly();
+  const uiReadOnly = isUiReadOnly();
+
+  // Safety Chrome Banners
+  byId("standby-ro-banner")?.classList.toggle("hidden", !standbyRo);
+  const pcapBanner = byId("pcap-full-banner");
+  if (pcapBanner) {
+    const active = Boolean(appState.pcapBanner?.full_payload_active);
+    pcapBanner.classList.toggle("hidden", !active);
+    if (active && appState.pcapBanner) {
+      const rEl = byId("pcap-banner-reason");
+      const eEl = byId("pcap-banner-exp");
+      if (rEl) rEl.textContent = appState.pcapBanner.incident_reason ?? "incident";
+      if (eEl) {
+        const exp = appState.pcapBanner.expires_at_unix;
+        eEl.textContent = exp ? `${new Date(exp * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC` : "—";
+      }
+    }
+  }
+  const ccBanner = byId("commit-confirm-banner");
+  if (ccBanner) {
+    const pending = Boolean(st?.pending_commit_id);
+    ccBanner.classList.toggle("hidden", !pending);
+    if (pending && st) {
+      const pid = byId("pending-id");
+      const pttl = byId("pending-ttl");
+      if (pid) pid.textContent = st.pending_commit_id ?? "";
+      if (pttl) pttl.textContent = String(Math.max(0, appState.pendingCountdownSec));
+    }
+  }
+
+  // Topbar metadata (reflect committed active policy rather than unapplied starter template)
+  const activeCfg = appState.activePolicy?.has_active_config ? appState.activePolicy.active_config : null;
+  const sideNode = byId("sidebar-node-id");
+  if (sideNode) sideNode.textContent = activeCfg?.node_local.node_id || st?.node_id || "unconfigured";
+  const revEl = byId("top-rev-badge");
+  if (revEl) revEl.textContent = `Rev #${st?.active_revision ?? 0}`;
+  const slotEl = byId("top-slot-badge");
+  if (slotEl) slotEl.textContent = String(st?.slot_state?.active_slot ?? "slot-a");
+  const haEl = byId("top-ha-badge");
+  if (haEl) {
+    const haEnabled = Boolean(activeCfg?.node_local.ha_enabled || appState.runtime?.ha_status);
+    const haState = haEnabled ? (appState.runtime?.ha_status?.state ?? st?.ha_state ?? "active") : "standalone";
+    haEl.textContent = `HA: ${haState}`;
+    haEl.className = standbyRo ? "pill pill-warn" : haEnabled ? "pill pill-success" : "pill pill-neutral";
+  }
+  const profEl = byId("top-profile-badge");
+  if (profEl) profEl.textContent = activeCfg ? activeCfg.profile : `${cfg.profile} (draft)`;
+  const mockEl = byId("top-mock-badge");
+  if (mockEl) mockEl.classList.toggle("hidden", appState.runtime?.dataplane_mode !== "dev_mock");
+  const uName = byId("top-user-name");
+  if (uName) uName.textContent = appState.username;
+  const uRole = byId("top-user-role");
+  if (uRole) uRole.textContent = uiReadOnly && !standbyRo ? `${appState.role} (RO)` : appState.role;
+
+  // Candidate Bar
+  const candBar = byId("candidate-bar");
+  const candStatus = byId("candidate-status");
+  const resetBtn = byId("btn-top-reset");
+  const isDirty = changed.length > 0;
+  if (candBar) candBar.classList.toggle("is-dirty", isDirty);
+  if (candStatus) {
+    candStatus.textContent = appState.loadedDraftId
+      ? `Draft: ${appState.loadedDraftId} (${changed.length} changed)`
+      : isDirty
+        ? appState.serverBaseConfig
+          ? `Unsaved sections: ${changed.length}`
+          : `Unapplied edits on Rev #0: ${changed.length}`
+        : appState.serverBaseConfig
+          ? `Synced with Rev #${st?.active_revision ?? 0}`
+          : "Starter template (Rev #0, unapplied)";
+  }
+  if (resetBtn) resetBtn.classList.toggle("hidden", !isDirty);
+
+  // SSE status in sidebar
+  const sseDot = byId("sse-dot");
+  const sseLbl = byId("sse-status-label");
+  if (sseDot) {
+    sseDot.className =
+      appState.sseStatus === "connected"
+        ? "status-dot dot-ok"
+        : appState.sseStatus === "reconnecting"
+          ? "status-dot dot-warn"
+          : "status-dot dot-offline";
+  }
+  if (sseLbl) sseLbl.textContent = appState.lowBandwidth ? "Low-BW (SSE paused)" : appState.sseStatusText;
+  const bwBtn = byId("btn-low-bw");
+  if (bwBtn) bwBtn.textContent = `Low-BW Mode: ${appState.lowBandwidth ? "On" : "Off"}`;
+
+  // Sidebar Navigation
+  const navHost = byId("sidebar-nav");
+  if (navHost) {
+    clearEl(navHost);
+    for (const grp of NAV_GROUPS) {
+      const grpEl = el("div", { className: "nav-group" }, el("div", { className: "nav-group-label" }, grp.title));
+      for (const item of grp.items) {
+        const cnt = item.count ? item.count() : null;
+        const dirty = changed.includes(item.id);
+        grpEl.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              className: appState.activeNav === item.id ? "nav-item active" : "nav-item",
+              onClick: () => navigate(item.id),
+            },
+            svgIcon(item.icon),
+            el("span", { className: "nav-item-label" }, item.label),
+            dirty ? el("span", { className: "nav-dirty-dot", title: "Has unapplied changes" }) : null,
+            cnt !== null ? el("span", { className: "nav-badge" }, String(cnt)) : null,
+          ),
+        );
+      }
+      navHost.appendChild(grpEl);
+    }
+  }
+}
+
+function renderActiveWorkspace(): void {
+  if (!appState.authenticated) return;
+  const root = byId("workspace-root");
+  if (!root) return;
+  setWorkspaceLiveUpdater(null);
+
+  if (!appState.initialSyncDone) {
+    clearEl(root);
+    root.appendChild(
+      el(
+        "section",
+        { className: "card" },
+        el("div", { className: "card-title" }, "Synchronizing appliance state…"),
+        el("p", { className: "muted" }, "Loading active policy, runtime telemetry, and cluster status from control plane."),
+      ),
+    );
+    return;
+  }
+
+  const opsActions = {
+    navigate,
+    refreshStatus: () => refreshStatus(false),
+    refreshMetrics,
+    refreshDrafts,
+    refreshUsers,
+    refreshAudit,
+    refreshRevisions,
+    refreshSelfCheck,
+    refreshDecisions,
+    refreshPcapBanner,
+    refreshConntrack,
+    refreshBootSlots,
+    refreshNftrace,
+    refreshHostInterfaces,
+    openSaveDraftModal,
+    openEmergencyRevoke: (prefillCidr?: string) => openEmergencyRevokeModal(prefillCidr),
+  };
+  switch (appState.activeNav) {
+    case "dashboard":
+      renderDashboardView(root, {
+        navigate,
+        refreshAll,
+        openReviewApply: openReviewApplyModal,
+        openEmergencyRevoke: openEmergencyRevokeModal,
+      });
+      break;
+    case "network":
+      renderNetworkView(root, { refreshHostInterfaces });
+      break;
+    case "objects":
+      renderObjectsView(root);
+      break;
+    case "policy":
+      renderPolicyView(root);
+      break;
+    case "routing":
+      renderRoutingView(root);
+      break;
+    case "security":
+      renderSecurityView(root);
+      break;
+    case "vpn_ha":
+      renderVpnHaView(root, {
+        refreshStatus: async () => {
+          await refreshStatus(false);
+        },
+        refreshVpnRuntime,
+        refreshSecrets,
+      });
+      break;
+    case "monitor":
+      renderMonitorView(root, opsActions);
+      break;
+    case "diag":
+      renderDiagView(root, opsActions);
+      break;
+    case "system":
+      renderSystemView(root, opsActions);
+      break;
+  }
+}
+
+function handleStateUpdate(topics: ReadonlySet<StateTopic>): void {
+  if (!appState.authenticated) return;
+  renderShellChrome();
+  if (topics.has("workspace")) {
+    renderActiveWorkspace();
+  } else {
+    invokeWorkspaceLiveUpdater(topics);
+  }
+  syncMutatingControls(isUiReadOnly(), canEmergencyPromoteHa());
+}
+
+// ==================== SESSION LIFECYCLE ====================
+
+function stopTimers(): void {
+  if (monitorPollTimer !== null) {
+    window.clearInterval(monitorPollTimer);
+    monitorPollTimer = null;
+  }
+  if (countdownTimer !== null) {
+    window.clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+}
+
+function startLiveStreams(): void {
+  closeEventStream();
+  if (appState.lowBandwidth || !appState.authenticated) {
+    appState.sseStatus = "offline";
+    appState.sseStatusText = "Offline";
+    notifyState("sse");
+    return;
+  }
+  connectEventStream(
+    (st, text) => {
+      appState.sseStatus = st;
+      appState.sseStatusText = text;
+      notifyState("sse");
+    },
+    (payload) => {
+      if (!appState.ssePaused) {
+        appState.sseEvents.push({ ts: new Date().toLocaleTimeString("en-US", { hour12: false }), raw: payload });
+        if (appState.sseEvents.length > 100) appState.sseEvents.shift();
+        notifyState("sse");
+      }
+      void refreshStatus(false);
+    },
+    () => {
+      void refreshStatus(false);
+    },
+  );
+}
+
+function startTimers(): void {
+  stopTimers();
+  monitorPollTimer = window.setInterval(() => {
+    if (!appState.authenticated || appState.lowBandwidth) return;
+    if (appState.activeNav === "monitor" || appState.activeNav === "dashboard") {
+      void refreshMetrics();
+      void refreshInterfaceTelemetry();
+    }
+    if (appState.activeNav === "dashboard") {
+      void refreshHostInterfaces();
+    }
+    if (
+      appState.activeNav === "monitor" &&
+      appState.subTabs.monitor === "decisions" &&
+      !appState.decisionsPaused
+    ) {
+      void refreshDecisions(buildDecisionsFilterAst(appState.decisionsFilter));
+    }
+    if (
+      appState.activeNav === "monitor" &&
+      appState.subTabs.monitor === "conntrack" &&
+      !appState.conntrackPaused
+    ) {
+      void refreshConntrack();
+    }
+    if (
+      appState.activeNav === "diag" &&
+      appState.subTabs.diag === "pwru_bundle" &&
+      appState.nftraceStatus?.active
+    ) {
+      void refreshNftrace();
+    }
+    if (appState.activeNav === "vpn_ha") {
+      void refreshRuntimeStatus();
+      void refreshVpnRuntime();
+    }
+  }, 5000);
+  countdownTimer = window.setInterval(() => {
+    if (appState.status?.pending_commit_id && appState.pendingCountdownSec > 0) {
+      appState.pendingCountdownSec -= 1;
+      const pttl = byId("pending-ttl");
+      if (pttl) pttl.textContent = String(appState.pendingCountdownSec);
+      if (appState.pendingCountdownSec === 0) void refreshStatus(true);
+    }
+  }, 1000);
+}
+
+function resetAndHideOobeSection(): void {
+  const details = byId<HTMLDetailsElement>("oobe-details");
+  if (details) {
+    details.open = false;
+    details.classList.add("hidden");
+  }
+  const bootToken = byId<HTMLInputElement>("boot-token");
+  if (bootToken) bootToken.value = "";
+  const bootPass = byId<HTMLInputElement>("boot-pass");
+  if (bootPass) bootPass.value = "";
+  byId("bootstrap-form")?.classList.remove("hidden");
+  byId("oobe-intro-hint")?.classList.remove("hidden");
+  const box = byId("oobe-result");
+  if (box) {
+    clearEl(box);
+    box.classList.add("hidden");
+  }
+}
+
+async function syncOobeVisibility(): Promise<void> {
+  try {
+    const res = await apiFetch("/api/v1/auth/bootstrap/status", "GET");
+    if (!res.ok || appState.authenticated) return;
+    const data = (await res.json()) as { bootstrap_required?: boolean };
+    if (appState.authenticated) return;
+    if (data.bootstrap_required === true) {
+      const details = byId<HTMLDetailsElement>("oobe-details");
+      if (details) {
+        details.classList.remove("hidden");
+        details.open = true;
+      }
+      byId("bootstrap-form")?.classList.remove("hidden");
+      byId("oobe-intro-hint")?.classList.remove("hidden");
+    } else {
+      resetAndHideOobeSection();
+    }
+  } catch {
+    // Keep OOBE hidden on transient network errors
+  }
+}
+
+function clearLoginFields(): void {
+  const passEl = byId<HTMLInputElement>("login-pass");
+  if (passEl) passEl.value = "";
+  const totpEl = byId<HTMLInputElement>("login-totp");
+  if (totpEl) totpEl.value = "";
+  const msgEl = byId("auth-msg");
+  if (msgEl) {
+    msgEl.textContent = "";
+    msgEl.className = "auth-notice";
+  }
+}
+
 function showConsole(username: string): void {
-  currentUsername = username;
-  byId("auth-panel")?.classList.add("hidden");
-  byId("console-panel")?.classList.remove("hidden");
-  byId("btn-logout")?.classList.remove("hidden");
-  const badge = byId("auth-status");
-  if (badge) badge.textContent = `Администратор: ${username}`;
-  void refreshStatus();
-  void refreshDrafts();
-  void refreshMetricsAndMonitor();
-  connectEventStream();
+  appState.authenticated = true;
+  appState.username = username;
+  appState.initialSyncDone = false;
+  clearLoginFields();
+  resetAndHideOobeSection();
+  const parsedHash = appParseHash();
+  if (parsedHash) {
+    appState.activeNav = parsedHash.section;
+    if (parsedHash.subTab) appState.subTabs[parsedHash.section] = parsedHash.subTab;
+  }
+  appSyncHash();
+  byId("auth-screen")?.classList.add("hidden");
+  byId("console-shell")?.classList.remove("hidden");
+  notifyState("workspace");
+  flushStateNow();
+  void (async () => {
+    const ok = await refreshStatus(true);
+    if (!ok || !appState.authenticated) return;
+    appState.initialSyncDone = true;
+    notifyState("workspace");
+    flushStateNow();
+    void refreshDrafts();
+    void refreshUsers();
+    void refreshMetrics();
+    void refreshInterfaceTelemetry();
+    void refreshHostInterfaces();
+    void refreshRevisions();
+    if (appState.activeNav === "monitor" && appState.subTabs.monitor === "audit") {
+      void refreshAudit();
+    }
+    if (appState.activeNav === "monitor" && appState.subTabs.monitor === "decisions" && !appState.decisionsPaused) {
+      void refreshDecisions(buildDecisionsFilterAst(appState.decisionsFilter));
+    }
+    if (appState.activeNav === "monitor" && appState.subTabs.monitor === "conntrack" && !appState.conntrackPaused) {
+      void refreshConntrack();
+    }
+    if (appState.activeNav === "diag" && appState.subTabs.diag === "probes_selfcheck") {
+      void refreshSelfCheck();
+    }
+    if (appState.activeNav === "diag" && appState.subTabs.diag === "pwru_bundle") {
+      void refreshNftrace();
+    }
+    if (appState.activeNav === "system" && appState.subTabs.system === "node") {
+      void refreshBootSlots();
+    }
+    if (appState.activeNav === "vpn_ha") {
+      void refreshVpnRuntime();
+      void refreshSecrets();
+    }
+  })();
+  startLiveStreams();
+  startTimers();
+}
+
+function hideConsole(): void {
+  closeEventStream();
+  stopTimers();
+  closeModal();
+  setWorkspaceLiveUpdater(null);
+  setSessionState("", "disabled", "disabled");
+  appState.authenticated = false;
+  appState.initialSyncDone = false;
+  appState.status = null;
+  appState.activePolicy = null;
+  appState.interfaceTelemetry = null;
+  appState.serverBaseConfig = null;
+  appState.workingConfig = createStarterBranchConfig();
+  appState.loadedDraftId = null;
+  appState.loadedDraftEtag = null;
+  appState.lastValidation = null;
+  appState.drafts = [];
+  appState.proposals = [];
+  appState.users = [];
+  appState.decisions = [];
+  appState.decisionsTotal = 0;
+  appState.decisionsMatched = 0;
+  appState.conntrackSessions = [];
+  appState.conntrackTotal = 0;
+  appState.conntrackPaused = false;
+  appState.bootSlotsStatus = null;
+  appState.vpnRuntime = null;
+  appState.secretsList = [];
+  appState.nftraceStatus = null;
+  appState.lastDraftDiffText = "";
+  appState.lastHaPromoteText = "";
+  clearLoginFields();
+  resetAndHideOobeSection();
+  byId("console-shell")?.classList.add("hidden");
+  byId("auth-screen")?.classList.remove("hidden");
+  void syncOobeVisibility();
+}
+
+function setAuthNotice(text: string, kind: "error" | "success" = "error"): void {
+  const elMsg = byId("auth-msg");
+  if (!elMsg) return;
+  elMsg.textContent = text;
+  elMsg.className = `auth-notice notice-${kind}`;
+}
+
+async function postLoginSetup(
+  username: string,
+  loginRes: Response,
+  loginData: {
+    csrf_token: string;
+    username?: string;
+    dpop_mode?: P2EnforcementMode;
+    dbsc_mode?: P2EnforcementMode;
+  },
+): Promise<void> {
+  setSessionState(
+    loginData.csrf_token,
+    loginData.dpop_mode ?? "disabled",
+    loginData.dbsc_mode ?? "disabled",
+  );
+  const headerChallenge = loginRes.headers.get("Sec-Session-Challenge");
+  if ((headerChallenge || getP2Modes().dbsc !== "disabled") && crypto?.subtle) {
+    try {
+      await completeDbscRegistration(headerChallenge);
+    } catch (err) {
+      showToast("DBSC binding warning", String(err), "warn");
+    }
+  }
+  showConsole(loginData.username ?? username);
 }
 
 async function restoreSessionOnLoad(): Promise<void> {
   const res = await apiFetch("/api/v1/status", "GET");
-  if (!res.ok) return;
-  const data = (await res.json()) as StatusPayload;
-  if (data.csrf_token) {
-    csrfToken = data.csrf_token;
+  if (!res.ok) {
+    await syncOobeVisibility();
+    return;
   }
-  lastKnownRevision = data.active_revision;
+  const data = (await res.json()) as StatusPayload;
+  const modes = getP2Modes();
+  setSessionState(
+    data.csrf_token ?? getCsrfToken(),
+    data.p2?.dpop_p2_mode ?? modes.dpop,
+    data.p2?.dbsc_p2_mode ?? modes.dbsc,
+  );
+  appState.status = data;
+  if (data.role) appState.role = data.role;
   showConsole(data.username ?? "admin");
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+function extractServerError(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "empty server response";
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown };
+    if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // Plain text response
+  }
+  return trimmed;
+}
+
+// ==================== BOOTSTRAP DOM WIRING ====================
+
+let uiBooted = false;
+
+function bootUi(): void {
+  if (uiBooted) return;
+  uiBooted = true;
+
+  applyTheme(appState.theme);
+  syncThemeButtons();
+  syncFooterYears();
+  subscribeState(handleStateUpdate);
+  window.addEventListener("hashchange", () => {
+    if (!appState.authenticated) return;
+    const parsed = appParseHash();
+    if (!parsed) return;
+    if (
+      parsed.section !== appState.activeNav ||
+      (parsed.subTab && parsed.subTab !== appState.subTabs[parsed.section])
+    ) {
+      navigate(parsed.section, parsed.subTab, false);
+    }
+  });
+  window.addEventListener("beforeunload", (ev) => {
+    if (appState.authenticated && isCandidateDirty()) {
+      ev.preventDefault();
+      ev.returnValue = "";
+    }
+  });
   void restoreSessionOnLoad();
 
-  byId<HTMLFormElement>("bootstrap-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const token = byId<HTMLInputElement>("boot-token")?.value ?? "";
+  byId("btn-theme-toggle")?.addEventListener("click", () => toggleUiTheme());
+  byId("btn-auth-theme")?.addEventListener("click", () => toggleUiTheme());
+
+  // Ctrl+K Command Palette
+  document.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k" && appState.authenticated) {
+      ev.preventDefault();
+      openCommandPalette();
+    }
+  });
+
+  // OOBE Bootstrap Form (button click + Enter + submit — immune to CSP form-action 'none')
+  let bootstrapInFlight = false;
+  const handleBootstrapSubmit = async (): Promise<void> => {
+    if (bootstrapInFlight) return;
+    const token = (byId<HTMLInputElement>("boot-token")?.value ?? "").trim();
     const new_password = byId<HTMLInputElement>("boot-pass")?.value ?? "";
-    const res = await apiFetch("/api/v1/auth/bootstrap", "POST", { token, new_password });
-    const msg = byId("auth-msg");
-    if (res.ok) {
-      const data = (await res.json()) as { totp_secret_base32: string };
-      if (msg) msg.textContent = `OOBE завершён. Сохраните TOTP секрет: ${data.totp_secret_base32}`;
-    } else {
-      if (msg) msg.textContent = `Ошибка OOBE: ${await res.text()}`;
+    if (!token) {
+      setAuthNotice("Enter the one-time bootstrap token from bootstrap.token.", "error");
+      return;
     }
-  });
-
-  byId<HTMLFormElement>("login-form")?.addEventListener("submit", async (e) => {
+    if (new_password.length < 12) {
+      setAuthNotice("Administrator password must be at least 12 characters.", "error");
+      return;
+    }
+    const submitBtn = byId<HTMLButtonElement>("btn-bootstrap-submit");
+    bootstrapInFlight = true;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Initializing…";
+    }
+    try {
+      const res = await apiFetch("/api/v1/auth/bootstrap", "POST", { token, new_password });
+      const box = byId("oobe-result");
+      if (res.ok && box) {
+        const data = (await res.json()) as { totp_secret_base32: string; otpauth_uri?: string };
+        const bootTokenInput = byId<HTMLInputElement>("boot-token");
+        if (bootTokenInput) bootTokenInput.value = "";
+        const bootPassInput = byId<HTMLInputElement>("boot-pass");
+        if (bootPassInput) bootPassInput.value = "";
+        byId("bootstrap-form")?.classList.add("hidden");
+        byId("oobe-intro-hint")?.classList.add("hidden");
+        const details = byId<HTMLDetailsElement>("oobe-details");
+        if (details) {
+          details.classList.remove("hidden");
+          details.open = true;
+        }
+        clearEl(box);
+        box.classList.remove("hidden");
+        box.appendChild(el("strong", null, "Node initialized successfully! Save your TOTP secret:"));
+        box.appendChild(el("code", { className: "mono" }, data.totp_secret_base32));
+        if (data.otpauth_uri) {
+          box.appendChild(el("div", { className: "cell-sub mono" }, data.otpauth_uri));
+        }
+        box.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-xs btn-secondary",
+              onClick: () => {
+                void navigator.clipboard?.writeText(data.totp_secret_base32);
+                showToast("TOTP secret copied", "", "success");
+              },
+            },
+            "Copy Base32 Secret",
+          ),
+        );
+        setAuthNotice("OOBE completed. Add the TOTP secret to your authenticator app and sign in above.", "success");
+      } else {
+        setAuthNotice(`OOBE error: ${extractServerError(await res.text())}`, "error");
+      }
+    } catch (err) {
+      setAuthNotice(`OOBE network error: ${String(err)}`, "error");
+    } finally {
+      bootstrapInFlight = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Initialize Node & Generate TOTP";
+      }
+    }
+  };
+  const bootstrapForm = byId<HTMLFormElement>("bootstrap-form");
+  bootstrapForm?.addEventListener("submit", (e) => {
     e.preventDefault();
-    const username = byId<HTMLInputElement>("login-user")?.value ?? "";
-    const password = byId<HTMLInputElement>("login-pass")?.value ?? "";
-    const totp_code = byId<HTMLInputElement>("login-totp")?.value ?? "";
-    const res = await apiFetch("/api/v1/auth/login", "POST", { username, password, totp_code });
-    if (res.ok) {
-      const data = (await res.json()) as { csrf_token: string; username?: string };
-      csrfToken = data.csrf_token;
-      showConsole(data.username ?? username);
-    } else {
-      const msg = byId("auth-msg");
-      if (msg) msg.textContent = `Вход отклонён: ${await res.text()}`;
+    void handleBootstrapSubmit();
+  });
+  bootstrapForm?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void handleBootstrapSubmit();
     }
   });
+  byId("btn-bootstrap-submit")?.addEventListener("click", () => {
+    void handleBootstrapSubmit();
+  });
 
+  // Login Form (button click + Enter + submit — immune to CSP form-action 'none')
+  let loginInFlight = false;
+  const handleLoginSubmit = async (): Promise<void> => {
+    if (loginInFlight) return;
+    const username = (byId<HTMLInputElement>("login-user")?.value ?? "").trim();
+    const password = byId<HTMLInputElement>("login-pass")?.value ?? "";
+    const totpRaw = byId<HTMLInputElement>("login-totp")?.value ?? "";
+    const totp_code = totpRaw.replace(/[\s-]+/g, "");
+    if (!username) {
+      setAuthNotice("Enter administrator username.", "error");
+      byId<HTMLInputElement>("login-user")?.focus();
+      return;
+    }
+    if (!password) {
+      setAuthNotice("Enter your password.", "error");
+      byId<HTMLInputElement>("login-pass")?.focus();
+      return;
+    }
+    if (!/^[0-9]{6}$/.test(totp_code)) {
+      setAuthNotice("Enter a valid 6-digit TOTP code from your authenticator app.", "error");
+      byId<HTMLInputElement>("login-totp")?.focus();
+      return;
+    }
+    const submitBtn = byId<HTMLButtonElement>("btn-login-submit");
+    loginInFlight = true;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Signing in…";
+    }
+    try {
+      const res = await apiFetch("/api/v1/auth/login", "POST", { username, password, totp_code });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          csrf_token: string;
+          username?: string;
+          dpop_mode?: P2EnforcementMode;
+          dbsc_mode?: P2EnforcementMode;
+        };
+        await postLoginSetup(username, res, data);
+      } else {
+        setAuthNotice(`Sign-in rejected: ${extractServerError(await res.text())}`, "error");
+      }
+    } catch (err) {
+      setAuthNotice(`Sign-in request failed: ${String(err)}`, "error");
+    } finally {
+      loginInFlight = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Sign In";
+      }
+    }
+  };
+  const loginForm = byId<HTMLFormElement>("login-form");
+  loginForm?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    void handleLoginSubmit();
+  });
+  loginForm?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void handleLoginSubmit();
+    }
+  });
+  byId("btn-login-submit")?.addEventListener("click", () => {
+    void handleLoginSubmit();
+  });
+
+  // WebAuthn Login
   byId("btn-webauthn-login")?.addEventListener("click", async () => {
-    const msg = byId("auth-msg");
     const username = (byId<HTMLInputElement>("login-user")?.value ?? "admin").trim();
     try {
       const assertion = await performWebAuthnAssertion(username);
       const res = await apiFetch("/api/v1/auth/webauthn/login", "POST", assertion);
       if (res.ok) {
-        const data = (await res.json()) as { csrf_token: string; username?: string };
-        csrfToken = data.csrf_token;
-        showConsole(data.username ?? username);
-      } else if (msg) {
-        msg.textContent = `FIDO2 вход отклонён: ${await res.text()}`;
+        const data = (await res.json()) as {
+          csrf_token: string;
+          username?: string;
+          dpop_mode?: P2EnforcementMode;
+          dbsc_mode?: P2EnforcementMode;
+        };
+        await postLoginSetup(username, res, data);
+      } else {
+        setAuthNotice(`FIDO2 sign-in rejected: ${await res.text()}`, "error");
       }
     } catch (err) {
-      if (msg) msg.textContent = `Ошибка WebAuthn: ${String(err)}`;
+      setAuthNotice(`WebAuthn error: ${String(err)}`, "error");
     }
   });
 
-  byId("btn-webauthn-register")?.addEventListener("click", async () => {
-    const msg = byId("webauthn-reg-msg");
-    try {
-      const outText = await registerWebAuthnKey(currentUsername);
-      if (msg) msg.textContent = `Ключ FIDO2 зарегистрирован: ${outText}`;
-    } catch (err) {
-      if (msg) msg.textContent = `Ошибка регистрации FIDO2: ${String(err)}`;
-    }
-  });
-
-  byId<HTMLFormElement>("ha-force-promote-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const out = byId("ha-promote-out");
-    const incident_reason = (byId<HTMLInputElement>("ha-promote-reason")?.value ?? "").trim();
-    try {
-      const step_up_assertion = await performWebAuthnAssertion(currentUsername);
-      const res = await apiFetch("/api/v1/ha/force-promote", "POST", {
-        incident_reason,
-        fido2_step_up_verified: true,
-        step_up_assertion,
-      });
-      if (out) out.textContent = await res.text();
-      await refreshStatus();
-    } catch (err) {
-      if (out) out.textContent = `Step-Up FIDO2 обязателен для Force-Promote: ${String(err)}`;
-    }
-  });
-
-  byId("btn-logout")?.addEventListener("click", async () => {
-    await apiFetch("/api/v1/auth/logout", "POST", {});
-    hideConsole();
-  });
-
-  document.querySelectorAll<HTMLButtonElement>(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-content").forEach((c) => c.classList.add("hidden"));
-      btn.classList.add("active");
-      const target = btn.dataset.tab;
-      if (target) byId(`tab-${target}`)?.classList.remove("hidden");
-      if (target === "monitor") void refreshMetricsAndMonitor();
-      if (target === "drafts") void refreshDrafts();
-    });
-  });
-
-  byId("btn-refresh")?.addEventListener("click", () => void refreshStatus());
-  byId("btn-p2-refresh")?.addEventListener("click", () => void refreshStatus());
-  byId("btn-p2-dbsc-challenge")?.addEventListener("click", async () => {
-    const out = byId("p2-action-out");
-    const res = await apiFetch("/api/v1/auth/dbsc/challenge", "POST", {});
-    if (out) out.textContent = await res.text();
-  });
-  byId("btn-drafts-refresh")?.addEventListener("click", () => void refreshDrafts());
-  byId("btn-redraw-monitor")?.addEventListener("click", () => void refreshMetricsAndMonitor());
-
-  byId("btn-confirm")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/v1/policy/confirm", "POST", {});
-    const out = byId("policy-msg");
-    if (out) out.textContent = await res.text();
-    await refreshStatus();
-  });
-
-  byId("btn-rollback")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/v1/policy/rollback", "POST", {});
-    const out = byId("policy-msg");
-    if (out) out.textContent = await res.text();
-    await refreshStatus();
-  });
-
-  byId<HTMLFormElement>("stage-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const out = byId("policy-msg");
-    const rawJson = byId<HTMLTextAreaElement>("stage-json")?.value ?? "";
-    const ttlRaw = byId<HTMLInputElement>("stage-ttl")?.value ?? "120";
-    let parsedConfig: unknown;
-    try {
-      parsedConfig = JSON.parse(rawJson);
-    } catch (err) {
-      if (out) out.textContent = `Некорректный JSON конфигурации: ${String(err)}`;
-      return;
-    }
-    const confirm_ttl_secs = Number.parseInt(ttlRaw, 10) || 120;
-    const res = await apiFetch("/api/v1/policy/stage", "POST", {
-      config: parsedConfig,
-      expected_base_rev_id: lastKnownRevision,
-      confirm_ttl_secs,
-    });
-    if (out) out.textContent = await res.text();
-    await refreshStatus();
-  });
-
-  byId<HTMLFormElement>("draft-save-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const out = byId("drafts-out");
-    const draft_id = (byId<HTMLInputElement>("draft-id")?.value ?? "").trim();
-    const name = (byId<HTMLInputElement>("draft-name")?.value ?? "").trim();
-    const etag = (byId<HTMLInputElement>("draft-etag")?.value ?? "").trim();
-    const raw = byId<HTMLTextAreaElement>("draft-json")?.value ?? "";
-    let config: unknown;
-    try {
-      config = JSON.parse(raw);
-    } catch (err) {
-      if (out) out.textContent = `Некорректный JSON черновика: ${String(err)}`;
-      return;
-    }
-    const extra: Record<string, string> = {};
-    if (etag.length > 0) extra["If-Match"] = etag;
-    const res = await apiFetch(
-      "/api/v1/drafts",
-      "POST",
-      { draft_id, name, base_rev_id: lastKnownRevision, config },
-      extra,
-    );
-    if (out) out.textContent = await res.text();
-    await refreshDrafts();
-  });
-
-  byId("btn-draft-diff")?.addEventListener("click", async () => {
-    const draft_id = (byId<HTMLInputElement>("draft-id")?.value ?? "").trim();
-    const res = await apiFetch("/api/v1/drafts/diff", "POST", { draft_id });
-    const out = byId("drafts-out");
-    if (out) out.textContent = await res.text();
-  });
-
-  byId("btn-draft-propose")?.addEventListener("click", async () => {
-    const draft_id = (byId<HTMLInputElement>("draft-id")?.value ?? "").trim();
-    const res = await apiFetch("/api/v1/drafts/propose", "POST", { draft_id, confirm_ttl_secs: 120 });
-    const out = byId("drafts-out");
-    if (out) out.textContent = await res.text();
-    await refreshDrafts();
-  });
-
-  byId<HTMLFormElement>("draft-approve-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const proposal_id = (byId<HTMLInputElement>("fe-proposal-id")?.value ?? "").trim();
-    const action_hash_hex = (byId<HTMLInputElement>("fe-action-hash")?.value ?? "").trim();
-    const res = await apiFetch("/api/v1/drafts/approve", "POST", { proposal_id, action_hash_hex });
-    const out = byId("drafts-out");
-    if (out) out.textContent = await res.text();
-    await refreshStatus();
-  });
-
-  byId<HTMLFormElement>("revoke-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const out = byId("policy-msg");
-    const uidRaw = (byId<HTMLInputElement>("revoke-uid")?.value ?? "").trim();
-    const genRaw = (byId<HTMLInputElement>("revoke-gen")?.value ?? "").trim();
-    const cidrRaw = (byId<HTMLInputElement>("revoke-cidr")?.value ?? "").trim();
-    const subjectRaw = (byId<HTMLInputElement>("revoke-subject")?.value ?? "").trim();
-
-    const payload: Record<string, unknown> = {};
-    if (uidRaw.length > 0 || genRaw.length > 0) {
-      const rule_uid = Number.parseInt(uidRaw, 10);
-      const rule_gen = Number.parseInt(genRaw, 10);
-      if (!Number.isFinite(rule_uid) || !Number.isFinite(rule_gen)) {
-        if (out) out.textContent = "Укажите оба числовых поля rule_uid и rule_gen";
-        return;
-      }
-      payload.rule_uid = rule_uid;
-      payload.rule_gen = rule_gen;
-    }
-    if (cidrRaw.length > 0) {
-      payload.cidr = { cidr: cidrRaw, reason: "ui-emergency-revoke", expires_at_unix: null };
-    }
-    if (subjectRaw.length > 0) payload.subject = subjectRaw;
-    if (Object.keys(payload).length === 0) {
-      if (out) out.textContent = "Укажите хотя бы одну цель отзыва: rule_uid+rule_gen, CIDR или subject";
-      return;
-    }
-    const res = await apiFetch("/api/v1/policy/revoke", "POST", payload);
-    if (out) out.textContent = await res.text();
-    await refreshStatus();
-  });
-
-  byId<HTMLFormElement>("sim-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const out = byId("sim-out");
-    const src_ip = (byId<HTMLInputElement>("sim-src")?.value ?? "").trim();
-    const dst_ip = (byId<HTMLInputElement>("sim-dst")?.value ?? "").trim();
-    const dportRaw = (byId<HTMLInputElement>("sim-dport")?.value ?? "").trim();
-    const ingress_iface = (byId<HTMLInputElement>("sim-iif")?.value ?? "").trim();
-    const dst_port = dportRaw.length > 0 ? Number.parseInt(dportRaw, 10) : null;
-    const res = await apiFetch("/api/v1/policy/simulate", "POST", {
-      src_ip,
-      dst_ip,
-      dst_port,
-      ingress_iface,
-    });
-    if (out) out.textContent = await res.text();
-  });
-
-  byId("btn-diag")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/v1/diag/bundle", "GET");
-    const out = byId("diag-out");
-    if (out) out.textContent = await res.text();
-  });
-
-  byId("btn-pcap-banner")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/v1/diag/pcap/banner", "GET");
-    const out = byId("diag-out");
-    if (out) out.textContent = await res.text();
-    await refreshPcapBanner();
-  });
-
-  byId<HTMLFormElement>("full-pcap-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const out = byId("diag-out");
-    const incident_reason = (byId<HTMLInputElement>("pcap-reason")?.value ?? "").trim();
-    const fido2_step_up_verified = byId<HTMLInputElement>("pcap-fido2")?.checked ?? false;
-    let step_up_assertion: WebAuthnAssertionPayload | undefined;
-    if (navigator.credentials && typeof navigator.credentials.get === "function") {
+  // Topbar & Safety Banner Buttons
+  const logoutBtn = byId<HTMLButtonElement>("btn-logout");
+  if (logoutBtn) {
+    bindAsyncButton(logoutBtn, async () => {
       try {
-        step_up_assertion = await performWebAuthnAssertion(currentUsername);
-      } catch (err) {
-        if (!fido2_step_up_verified) {
-          if (out) out.textContent = `Ошибка Step-Up FIDO2: ${String(err)}`;
-          return;
-        }
+        await apiFetch("/api/v1/auth/logout", "POST", {});
+      } finally {
+        hideConsole();
       }
-    }
-    const res = await apiFetch("/api/v1/diag/pcap/full-payload", "POST", {
-      incident_reason,
-      fido2_step_up_verified: step_up_assertion !== undefined || fido2_step_up_verified,
-      step_up_assertion,
-      ttl_secs: 300,
     });
-    if (out) out.textContent = await res.text();
-    await refreshPcapBanner();
-  });
+  }
 
-  byId("btn-stop-full-pcap")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/v1/diag/pcap/full-payload", "DELETE");
-    const out = byId("diag-out");
-    if (out) out.textContent = await res.text();
-    await refreshPcapBanner();
+  byId("btn-jump-ha")?.addEventListener("click", () => navigate("vpn_ha", "ha"));
+  byId("btn-cmd-palette")?.addEventListener("click", () => openCommandPalette());
+  byId("btn-emergency-revoke")?.addEventListener("click", () => openEmergencyRevokeModal());
+  byId("btn-top-save-draft")?.addEventListener("click", () => openSaveDraftModal());
+  byId("btn-top-apply")?.addEventListener("click", () => openReviewApplyModal());
+  byId("btn-top-reset")?.addEventListener("click", () => {
+    resetWorkingConfigToServer();
+    showToast("Unsaved edits discarded", "", "info");
   });
-
-  byId<HTMLFormElement>("ast-form")?.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const srcCidr = (byId<HTMLInputElement>("ast-src-cidr")?.value ?? "").trim();
-    const dstPort = Number.parseInt(byId<HTMLInputElement>("ast-dst-port")?.value ?? "443", 10) || 443;
-    const sni = (byId<HTMLInputElement>("ast-sni")?.value ?? "").trim();
-    const ast = {
-      op: "and",
-      items: [
-        { op: "src_cidr", cidr: srcCidr },
-        { op: "dst_port", min: dstPort, max: dstPort },
-        ...(sni.length > 0 ? [{ op: "sni_suffix", suffix: sni }] : []),
-      ],
-    };
-    const out = byId("diag-out");
-    if (out) out.textContent = JSON.stringify(ast, null, 2);
-  });
-
-  byId<HTMLFormElement>("backup-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const out = byId("backup-out");
-    const recipient = (byId<HTMLInputElement>("backup-recipient")?.value ?? "").trim();
-    if (!recipient.startsWith("age1pq1")) {
-      if (out) out.textContent = "Укажите постквантовый публичный ключ получателя age1pq1...";
-      return;
-    }
-    const res = await apiFetch("/api/v1/backup/export", "POST", {
-      recipients_age1pq: [recipient],
+  const topValidateBtn = byId<HTMLButtonElement>("btn-top-validate");
+  if (topValidateBtn) {
+    bindAsyncButton(topValidateBtn, async () => {
+      const rep = await runValidateWorking();
+      if (!rep) return;
+      if (rep.valid) {
+        showToast(
+          "Policy is valid (0 errors)",
+          rep.shadowed_warnings.length > 0 ? `Shadowed rules: ${rep.shadowed_warnings.length}` : "Ready to save as draft or apply",
+          "success",
+        );
+      } else {
+        showToast(
+          `Validation errors: ${rep.errors.length || 1}`,
+          rep.parse_error ?? rep.errors[0]?.message ?? "",
+          "error",
+        );
+      }
     });
-    if (out) out.textContent = await res.text();
+  }
+
+  byId("btn-low-bw")?.addEventListener("click", () => {
+    appState.lowBandwidth = !appState.lowBandwidth;
+    startLiveStreams();
+    notifyState("chrome");
+    showToast(
+      appState.lowBandwidth ? "Low-Bandwidth mode enabled" : "Low-Bandwidth mode disabled",
+      appState.lowBandwidth ? "SSE stream and automatic chart polling paused" : "Live streams resumed",
+      "info",
+    );
   });
-});
+
+  const confirmBtn = byId<HTMLButtonElement>("btn-confirm");
+  if (confirmBtn) {
+    bindAsyncButton(confirmBtn, async () => {
+      const res = await apiFetch("/api/v1/policy/confirm", "POST", {});
+      const txt = await res.text();
+      showToast(res.ok ? "Commit confirmed and locked in!" : "Confirm failed", txt, res.ok ? "success" : "error");
+      await refreshStatus(true);
+      await refreshRevisions();
+    });
+  }
+
+  const confirmGoldenBtn = byId<HTMLButtonElement>("btn-confirm-golden");
+  if (confirmGoldenBtn) {
+    bindAsyncButton(confirmGoldenBtn, async () => {
+      const res = await apiFetch("/api/v1/policy/confirm", "POST", { mark_as_golden: true });
+      const txt = await res.text();
+      showToast(
+        res.ok ? "Commit confirmed and pinned as Golden (LKG)!" : "Golden confirm failed",
+        txt,
+        res.ok ? "success" : "error",
+      );
+      await refreshStatus(true);
+      await refreshRevisions();
+    });
+  }
+
+  const rollbackBtn = byId<HTMLButtonElement>("btn-rollback");
+  if (rollbackBtn) {
+    bindAsyncButton(rollbackBtn, async () => {
+      const res = await apiFetch("/api/v1/policy/rollback", "POST", {});
+      const txt = await res.text();
+      showToast(res.ok ? "Commit rolled back to previous revision" : "Rollback failed", txt, res.ok ? "warn" : "error");
+      await refreshStatus(true);
+      await refreshRevisions();
+    });
+  }
+
+  const stopPcapBtn = byId<HTMLButtonElement>("btn-stop-full-pcap");
+  if (stopPcapBtn) {
+    bindAsyncButton(stopPcapBtn, async () => {
+      const res = await apiFetch("/api/v1/diag/pcap/full-payload", "DELETE");
+      showToast(res.ok ? "Full-Payload PCAP stopped" : "Error", await res.text(), res.ok ? "info" : "error");
+      await refreshPcapBanner();
+    });
+  }
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", bootUi, { once: true });
+} else {
+  bootUi();
+}

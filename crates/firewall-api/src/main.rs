@@ -1,7 +1,7 @@
 //! Точка входа HTTP/mTLS Control Plane (`firewall-api`).
 //! Работает строго непривилегированно без доступа к `/dev/tpmrm0`, `/var/lib/firewall/keystore`
 //! и `/run/firewall/privileged.sock`: единственной точкой взаимодействия с TPM, политикой
-//! и mTLS CA является `firewall-agent` через `/run/firewall/agent.sock` (`ControlPlaneBackend::AgentRpc`).
+//! и mTLS CA является `firewall-agent` через `/run/firewall/agent.sock` (`AgentRpcBackend`).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -13,15 +13,17 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use firewall_agent::{AgentRequest, AgentResponse, current_unix_sec, send_agent_rpc_async};
 use firewall_api::{
-    ApiServerState, AuthManager, ControlPlaneBackend, DualBindListenerManager,
-    NoopDataplaneExecutor, StreamRevocationRegistry, SubnetRateLimiter, UnreachableHsm,
-    bind_mtls_uds, build_api_tls_acceptor, load_or_generate_tls_identity, serve_http_with_listener,
-    serve_mtls_uds_with_listener, serve_tls_with_listener,
+    AgentRpcBackend, ApiServerState, AuthManager, DualBindListenerManager,
+    StreamRevocationRegistry, SubnetRateLimiter, bind_mtls_uds, build_api_tls_acceptor,
+    ensure_secondary_for_state, ingest_captured_diag_frame, load_or_generate_tls_identity,
+    rebind_primary_for_state, serve_managed_listener, serve_mtls_uds_with_listener,
 };
 use firewall_crypto::CryptoPan;
 use firewall_diag::HeadersOnlyPcapRing;
 use firewall_privileged::resolve_allowed_uids;
-use firewall_telemetry::{AuditRing, sd_notify};
+use firewall_telemetry::{
+    AuditRing, InterfaceRateTracker, collect_sysfs_interface_counters, sd_notify,
+};
 use firewall_update::SlotManager;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast};
@@ -63,38 +65,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pcap_cpan = CryptoPan::from_seed(cpan_seed.clone())?;
     let diag_cpan = CryptoPan::from_seed(cpan_seed)?;
 
-    let listen = std::env::var("FW_API_LISTEN").unwrap_or_else(|_| "127.0.0.1:8443".to_owned());
+    let initial_snapshot = match send_agent_rpc_async(&agent_sock, &AgentRequest::GetSnapshot).await
+    {
+        Ok(AgentResponse::Ok {
+            snapshot: Some(snap),
+            ..
+        }) => Some(*snap),
+        _ => None,
+    };
+    let listen = std::env::var("FW_API_LISTEN").unwrap_or_else(|_| {
+        let port = initial_snapshot
+            .as_ref()
+            .and_then(|s| s.active_web_port)
+            .unwrap_or(8443);
+        format!("127.0.0.1:{port}")
+    });
     let primary_bind_ip = listen
         .parse::<SocketAddr>()
         .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |sa| sa.ip());
 
     let (sse_tx, _) = broadcast::channel(256);
     let audit_log_path = api_state_path.join(format!("audit-epoch-{boot_epoch:08}.jsonl"));
+    let mut audit_ring = AuditRing::new(4096, boot_epoch, audit_key, Some(audit_log_path));
+    let _historical_audit_loaded = audit_ring.load_historical_dir(&api_state_path, boot_epoch);
 
-    let st: Arc<Mutex<ApiServerState<NoopDataplaneExecutor, UnreachableHsm>>> =
-        Arc::new(Mutex::new(ApiServerState {
-            backend: ControlPlaneBackend::AgentRpc {
-                agent_sock: agent_sock.clone(),
-            },
-            auth,
-            auth_store_path: Some(auth_store_path),
-            rate_limiter: SubnetRateLimiter::new(60, 5),
-            audit: AuditRing::new(4096, boot_epoch, audit_key, Some(audit_log_path)),
-            pcap_ring: HeadersOnlyPcapRing::new_anonymized(32 * 1024 * 1024, 900, pcap_cpan),
-            crypto_pan: Some(diag_cpan),
-            slot_manager: SlotManager::new(&slot_state_dir),
-            ui_dist_dir: PathBuf::from(
-                std::env::var("FW_UI_DIST_DIR")
-                    .unwrap_or_else(|_| "/usr/share/firewall/gateway-ui/dist".to_owned()),
-            ),
-            bootstrap_token_file: Some(token_path),
-            dropped_events_total: 0,
-            stream_registry: StreamRevocationRegistry::default(),
-            sse_tx,
-            dual_bind: DualBindListenerManager::new(primary_bind_ip),
-        }));
+    let st: Arc<Mutex<ApiServerState<AgentRpcBackend>>> = Arc::new(Mutex::new(ApiServerState {
+        backend: AgentRpcBackend::new(agent_sock.clone()),
+        auth,
+        auth_store_path: Some(auth_store_path),
+        rate_limiter: SubnetRateLimiter::new(60, 5),
+        challenge_limiter: SubnetRateLimiter::new(60, 16),
+        audit: audit_ring,
+        pcap_ring: HeadersOnlyPcapRing::new_anonymized(32 * 1024 * 1024, 900, pcap_cpan),
+        crypto_pan: Some(diag_cpan),
+        slot_manager: SlotManager::new(&slot_state_dir),
+        ui_dist_dir: PathBuf::from(
+            std::env::var("FW_UI_DIST_DIR")
+                .unwrap_or_else(|_| "/usr/share/firewall/gateway-ui/dist".to_owned()),
+        ),
+        bootstrap_token_file: Some(token_path),
+        dropped_events_total: 0,
+        stream_registry: StreamRevocationRegistry::default(),
+        sse_tx,
+        dual_bind: DualBindListenerManager::new(primary_bind_ip),
+        iface_rates: InterfaceRateTracker::new(),
+    }));
 
-    // 4. Фоновый тикер: синхронизация остановки Dual-Bind при автооткате в firewall-agent и WATCHDOG=1
+    // 4. Фоновый тикер: синхронизация Dual-Bind (открытие при pending_web_port, повышение до primary
+    //    при confirm или остановка при автооткате в firewall-agent) и WATCHDOG=1
     let sweep_state = Arc::clone(&st);
     let sweep_sock = agent_sock.clone();
     tokio::spawn(async move {
@@ -102,21 +120,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut wd_counter: u64 = 0;
         loop {
             tick.tick().await;
-            let has_secondary = {
-                let guard = sweep_state.lock().await;
-                guard.dual_bind.active_secondary_port().is_some()
-            };
-            if has_secondary
-                && let Ok(AgentResponse::Ok {
-                    pending_commit_id: None,
-                    ..
-                }) = send_agent_rpc_async(&sweep_sock, &AgentRequest::GetStatus).await
+            if let Ok(AgentResponse::Ok {
+                pending_commit_id,
+                active_web_port,
+                pending_web_port,
+                pending_dual_bind,
+                ..
+            }) = send_agent_rpc_async(&sweep_sock, &AgentRequest::GetStatus).await
             {
-                let mut guard = sweep_state.lock().await;
-                guard.dual_bind.stop_secondary();
+                if let Some(p_port) = pending_web_port {
+                    if pending_dual_bind {
+                        let _ = ensure_secondary_for_state(Arc::clone(&sweep_state), p_port).await;
+                    } else {
+                        let _ = rebind_primary_for_state(Arc::clone(&sweep_state), p_port).await;
+                    }
+                } else if pending_commit_id.is_none() {
+                    let rebind_target = {
+                        let mut guard = sweep_state.lock().await;
+                        if let Some(sec_port) = guard.dual_bind.active_secondary_port() {
+                            if active_web_port == Some(sec_port) {
+                                guard.dual_bind.promote_secondary_to_primary();
+                                None
+                            } else {
+                                guard.dual_bind.stop_secondary();
+                                let want = active_web_port
+                                    .or_else(|| guard.dual_bind.initial_primary_port());
+                                match (guard.dual_bind.active_primary_port(), want) {
+                                    (Some(cur), Some(w)) if cur != w => Some(w),
+                                    _ => None,
+                                }
+                            }
+                        } else {
+                            let want =
+                                active_web_port.or_else(|| guard.dual_bind.initial_primary_port());
+                            match (guard.dual_bind.active_primary_port(), want) {
+                                (Some(cur), Some(w)) if cur != w => Some(w),
+                                _ => None,
+                            }
+                        }
+                    };
+                    if let Some(target_port) = rebind_target {
+                        let _ =
+                            rebind_primary_for_state(Arc::clone(&sweep_state), target_port).await;
+                    }
+                }
             }
             wd_counter = wd_counter.wrapping_add(1);
             if wd_counter % 5 == 0 {
+                if let Ok(AgentResponse::Ok {
+                    diag_telemetry: Some(dto),
+                    ..
+                }) = send_agent_rpc_async(&sweep_sock, &AgentRequest::DrainPcapFrames).await
+                    && !dto.captured_frames.is_empty()
+                {
+                    let mut guard = sweep_state.lock().await;
+                    for (ts_us, frame) in dto.captured_frames {
+                        ingest_captured_diag_frame(&mut guard.pcap_ring, ts_us, &frame);
+                    }
+                }
+                if let Ok(counters) = tokio::task::spawn_blocking(|| {
+                    collect_sysfs_interface_counters(Path::new("/sys/class/net"))
+                })
+                .await
+                {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    let mut guard = sweep_state.lock().await;
+                    let _ = guard.iface_rates.ingest_snapshot(now_ms, counters);
+                }
                 let _ = sd_notify("WATCHDOG=1");
             }
         }
@@ -145,14 +217,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|_| api_state_path.join("tls.key.der"));
         let (cert_der, key_der) =
             load_or_generate_tls_identity(&cert_path, &key_path, current_unix_sec())?;
-        let client_ca_der =
-            match send_agent_rpc_async(&agent_sock, &AgentRequest::GetSnapshot).await {
-                Ok(AgentResponse::Ok {
-                    snapshot: Some(snap),
-                    ..
-                }) if !snap.client_ca_cert_der.is_empty() => Some(snap.client_ca_cert_der),
-                _ => None,
-            };
+        let client_ca_der = initial_snapshot.and_then(|snap| {
+            (!snap.client_ca_cert_der.is_empty()).then_some(snap.client_ca_cert_der)
+        });
         Some(build_api_tls_acceptor(
             cert_der,
             &key_der,
@@ -170,11 +237,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    if let Some(acceptor) = tls_acceptor {
-        serve_tls_with_listener(tcp_listener, acceptor, st).await?;
-    } else {
-        serve_http_with_listener(tcp_listener, st).await?;
-    }
+    serve_managed_listener(tcp_listener, tls_acceptor, st).await?;
     Ok(())
 }
 
@@ -222,6 +285,7 @@ async fn fetch_boot_audit_key_with_retry(
 }
 
 fn parse_allowed_uids() -> Vec<u32> {
+    #[cfg(not(feature = "appliance-release"))]
     if let Ok(raw) = std::env::var("FW_API_ALLOWED_UIDS") {
         let parsed: Vec<u32> = raw
             .split(',')

@@ -3,7 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Error, ErrorKind, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
@@ -169,8 +169,9 @@ impl SlotManager {
             .create(true)
             .write(true)
             .truncate(true)
-            .mode(0o600)
+            .mode(0o644)
             .open(&tmp)?;
+        f.set_permissions(fs::Permissions::from_mode(0o644))?;
         f.write_all(&data)?;
         f.sync_all()?;
         drop(f);
@@ -234,13 +235,68 @@ impl SlotManager {
             state_sha256_hex: None,
         };
         next.state_sha256_hex = Some(compute_slot_state_sha256_hex(&next));
-        self.save(&next)?;
-        self.sync_boot_counting_entry(
+        // Сначала проверяем наличие подписанного Type #2 UKI и переименовываем его (+tries) + loader.conf,
+        // и только затем фиксируем ab_slot_state.json (при отсутствии UKI состояние остаётся неизменным!).
+        self.sync_boot_counting_uki(
             next.active_slot,
             &next.active_version,
             Some(next.tries_remaining),
+            true,
         )?;
+        self.save(&next)?;
         Ok(next)
+    }
+
+    /// Устанавливает подписанный Type #2 UKI-образ (`PE/COFF` `MZ...`) в `<esp>/EFI/Linux/`
+    /// без симлинков и с полным `fsync` файла и каталога.
+    pub fn install_signed_uki(
+        &self,
+        slot: SystemSlot,
+        version: &str,
+        signed_uki_bytes: &[u8],
+    ) -> Result<PathBuf, Error> {
+        validate_slot_version(version)?;
+        if signed_uki_bytes.len() < 64 || &signed_uki_bytes[..2] != b"MZ" {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "подписанный UKI-образ обязан иметь валидный заголовок PE/COFF (MZ, >= 64 байт)",
+            ));
+        }
+        let esp_root = self.resolve_esp_root().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "каталог ESP не настроен для установки подписанного UKI",
+            )
+        })?;
+        let uki_dir = esp_root.join("EFI").join("Linux");
+        fs::create_dir_all(&uki_dir)?;
+
+        let slot_name = slot.dir_name();
+        let target = uki_dir.join(format!("firewall-{slot_name}-{version}.efi"));
+        let tmp = uki_dir.join(format!(".firewall-{slot_name}-{version}.efi.tmp"));
+        for p in [&tmp, &target] {
+            if let Ok(meta) = fs::symlink_metadata(p)
+                && meta.file_type().is_symlink()
+            {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("запрещена запись UKI поверх симлинка {}", p.display()),
+                ));
+            }
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(signed_uki_bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &target)?;
+        let dir_fd = fs::File::open(&uki_dir)?;
+        dir_fd.sync_all()?;
+        Ok(target)
     }
 
     /// Проверяет состояние при старте или по итогам health-check (`boot-complete`).
@@ -255,126 +311,276 @@ impl SlotManager {
             st.pending_upgrade = false;
             st.tries_remaining = MAX_PENDING_BOOT_ATTEMPTS;
             self.save(&st)?;
-            // Убираем суффикс +tries в systemd-boot -> слот признан здоровым (boot-complete).
-            self.sync_boot_counting_entry(slot, &ver, None)?;
+            // Убираем суффикс +tries в имени Type #2 UKI `.efi` -> слот признан здоровым (boot-complete).
+            self.sync_boot_counting_uki(slot, &ver, None, true)?;
             return Ok(BootHealthAction::HealthyConfirmed);
         }
         if st.tries_remaining <= 1 {
             let failed_slot = st.active_slot;
             let failed_ver = st.active_version.clone();
             let target_fb = st.fallback_slot;
+            let fb_ver = st.fallback_version.clone();
             let mut rolled = BootSlotState {
                 active_slot: target_fb,
                 fallback_slot: failed_slot,
                 pending_upgrade: false,
                 tries_remaining: MAX_PENDING_BOOT_ATTEMPTS,
-                active_version: st.fallback_version,
+                active_version: fb_ver.clone(),
                 fallback_version: failed_ver.clone(),
                 state_sha256_hex: None,
             };
             rolled.state_sha256_hex = Some(compute_slot_state_sha256_hex(&rolled));
             self.save(&rolled)?;
-            self.remove_slot_boot_entries(failed_slot, &failed_ver)?;
+            self.remove_slot_uki_entries(failed_slot, &failed_ver)?;
+            self.write_loader_conf_default(target_fb, &fb_ver)?;
             return Ok(BootHealthAction::RollbackToFallback(target_fb));
         }
         st.tries_remaining -= 1;
         self.save(&st)?;
-        self.sync_boot_counting_entry(
+        self.sync_boot_counting_uki(
             st.active_slot,
             &st.active_version,
             Some(st.tries_remaining),
+            false,
         )?;
         Ok(BootHealthAction::WaitForHealthCheck)
     }
 
-    fn sync_boot_counting_entry(
+    /// Немедленно отменяет/откатывает неподтверждённое A/B обновление (`pending_upgrade == true`),
+    /// возвращая предыдущий рабочий fallback-слот и удаляя `+tries` UKI-записи.
+    pub fn rollback_pending_upgrade(&self) -> Result<BootSlotState, Error> {
+        let cur = self.load()?;
+        if !cur.pending_upgrade {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "нет неподтверждённого A/B обновления для отката (pending_upgrade = false)",
+            ));
+        }
+        let failed_slot = cur.active_slot;
+        let failed_ver = cur.active_version.clone();
+        let target_fb = cur.fallback_slot;
+        let fb_ver = cur.fallback_version.clone();
+        let mut rolled = BootSlotState {
+            active_slot: target_fb,
+            fallback_slot: failed_slot,
+            pending_upgrade: false,
+            tries_remaining: MAX_PENDING_BOOT_ATTEMPTS,
+            active_version: fb_ver.clone(),
+            fallback_version: failed_ver.clone(),
+            state_sha256_hex: None,
+        };
+        rolled.state_sha256_hex = Some(compute_slot_state_sha256_hex(&rolled));
+        self.save(&rolled)?;
+        self.remove_slot_uki_entries(failed_slot, &failed_ver)?;
+        self.write_loader_conf_default(target_fb, &fb_ver)?;
+        Ok(rolled)
+    }
+
+    /// Возвращает список установленных не-симлинк `.efi` UKI-образов в `<esp>/EFI/Linux/`.
+    #[must_use]
+    pub fn list_installed_uki_artifacts(&self) -> Vec<(String, u64)> {
+        let Some(esp_root) = self.resolve_esp_root() else {
+            return Vec::new();
+        };
+        let uki_dir = esp_root.join("EFI").join("Linux");
+        let Ok(entries) = fs::read_dir(&uki_dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && name.ends_with(".efi")
+                && !name.starts_with('.')
+            {
+                out.push((name.to_owned(), meta.len()));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn resolve_esp_root(&self) -> Option<PathBuf> {
+        let raw = self.esp_loader_dir.as_ref()?;
+        // Поддерживаем как новый путь ESP-корня `/efi`, так и старый `/efi/loader/entries`
+        if raw.file_name().and_then(|n| n.to_str()) == Some("entries")
+            && raw
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("loader")
+            && let Some(root) = raw.parent().and_then(Path::parent)
+        {
+            return Some(root.to_path_buf());
+        }
+        Some(raw.clone())
+    }
+
+    /// Управляет исключительно Type #2 UKI `.efi` файлами в `<esp>/EFI/Linux/` через атомарный `rename`
+    /// (0 изменений подписанного PE-образа и 0 неподписанных Type #1 `.conf` записей с `options`).
+    fn sync_boot_counting_uki(
         &self,
         slot: SystemSlot,
         version: &str,
         tries_left: Option<u32>,
+        update_loader_default: bool,
     ) -> Result<(), Error> {
         validate_slot_version(version)?;
-        let Some(loader_dir) = &self.esp_loader_dir else {
+        let Some(esp_root) = self.resolve_esp_root() else {
             return Ok(());
         };
-        fs::create_dir_all(loader_dir)?;
+        let uki_dir = esp_root.join("EFI").join("Linux");
+        if !uki_dir.exists() {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!(
+                    "отсутствует каталог подписанных Type #2 UKI {}",
+                    uki_dir.display()
+                ),
+            ));
+        }
 
         let slot_name = slot.dir_name();
-        let slot_param = match slot {
-            SystemSlot::SlotA => "a",
-            SystemSlot::SlotB => "b",
-        };
+        let ver_prefix = format!("firewall-{slot_name}-{version}");
         let target_file_name = match tries_left {
-            Some(tries) => format!("firewall-{slot_name}-{version}+{tries}.conf"),
-            None => format!("firewall-{slot_name}-{version}.conf"),
+            Some(tries) => format!("{ver_prefix}+{tries}.efi"),
+            None => format!("{ver_prefix}.efi"),
         };
-        let target_path = loader_dir.join(&target_file_name);
-        let tmp_path = loader_dir.join(".firewall-entry.tmp");
-        for p in [&tmp_path, &target_path] {
+        let target_path = uki_dir.join(&target_file_name);
+
+        // Находим текущий подписанный UKI данной версии (либо `.efi`, либо `+<tries>.efi`)
+        let mut current_source: Option<PathBuf> = None;
+        for entry in fs::read_dir(&uki_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s.ends_with(".efi")
+                && (s == format!("{ver_prefix}.efi") || s.starts_with(&format!("{ver_prefix}+")))
+            {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("запрещён симлинк UKI в ESP: {}", p.display()),
+                    ));
+                }
+                current_source = Some(p);
+                break;
+            }
+        }
+        let source_path = current_source.ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                format!(
+                    "подписанный UKI-файл {ver_prefix}*.efi не установлен в {} (вызовите install_signed_uki)",
+                    uki_dir.display()
+                ),
+            )
+        })?;
+
+        if source_path != target_path {
+            if let Ok(meta) = fs::symlink_metadata(&target_path)
+                && meta.file_type().is_symlink()
+            {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("запрещён rename поверх симлинка {}", target_path.display()),
+                ));
+            }
+            fs::rename(&source_path, &target_path)?;
+        }
+
+        // При подтверждении здоровья (`tries_left == None`) подчищаем старые версии того же слота
+        if tries_left.is_none() {
+            let slot_prefix = format!("firewall-{slot_name}-");
+            for entry in fs::read_dir(&uki_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if let Some(s) = name.to_str()
+                    && s != target_file_name
+                    && s.starts_with(&slot_prefix)
+                    && s.ends_with(".efi")
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        let dir_fd = fs::File::open(&uki_dir)?;
+        dir_fd.sync_all()?;
+
+        if update_loader_default {
+            self.write_loader_conf_default(slot, version)?;
+        }
+        Ok(())
+    }
+
+    fn write_loader_conf_default(&self, slot: SystemSlot, version: &str) -> Result<(), Error> {
+        validate_slot_version(version)?;
+        let Some(esp_root) = self.resolve_esp_root() else {
+            return Ok(());
+        };
+        let loader_dir = esp_root.join("loader");
+        fs::create_dir_all(&loader_dir)?;
+
+        let loader_conf = loader_dir.join("loader.conf");
+        let tmp_conf = loader_dir.join(".loader.conf.tmp");
+        for p in [&tmp_conf, &loader_conf] {
             if let Ok(meta) = fs::symlink_metadata(p)
                 && meta.file_type().is_symlink()
             {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
-                    format!(
-                        "запрещена запись поверх симлинка boot entry: {}",
-                        p.display()
-                    ),
+                    format!("запрещена запись поверх симлинка {}", p.display()),
                 ));
             }
         }
-
-        let content = format!(
-            "title Rust Firewall ({slot_name} {version})\nefi /EFI/Linux/firewall-{slot_name}-{version}.efi\noptions fw.slot={slot_param}\n"
-        );
+        let slot_name = slot.dir_name();
+        let content = format!("default firewall-{slot_name}-{version}*\ntimeout 0\neditor no\n");
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
-            .open(&tmp_path)?;
+            .open(&tmp_conf)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         drop(f);
-
-        // Краш-безопасный порядок: сначала атомарно публикуем новую запись, затем удаляем устаревшие!
-        fs::rename(&tmp_path, &target_path)?;
-
-        let slot_prefix = format!("firewall-{slot_name}-");
-        for entry in fs::read_dir(loader_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(s) = name.to_str()
-                && s != target_file_name
-                && s.starts_with(&slot_prefix)
-                && s.ends_with(".conf")
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        let dir_fd = fs::File::open(loader_dir)?;
+        fs::rename(&tmp_conf, &loader_conf)?;
+        let dir_fd = fs::File::open(&loader_dir)?;
         dir_fd.sync_all()?;
         Ok(())
     }
 
-    fn remove_slot_boot_entries(&self, slot: SystemSlot, version: &str) -> Result<(), Error> {
-        let Some(loader_dir) = &self.esp_loader_dir else {
+    fn remove_slot_uki_entries(&self, slot: SystemSlot, version: &str) -> Result<(), Error> {
+        let Some(esp_root) = self.resolve_esp_root() else {
             return Ok(());
         };
-        if !loader_dir.exists() {
+        let uki_dir = esp_root.join("EFI").join("Linux");
+        if !uki_dir.exists() {
             return Ok(());
         }
         let prefix = format!("firewall-{}-{version}", slot.dir_name());
-        for entry in fs::read_dir(loader_dir)? {
+        for entry in fs::read_dir(&uki_dir)? {
             let entry = entry?;
             let name = entry.file_name();
             if let Some(s) = name.to_str()
-                && s.starts_with(&prefix)
-                && s.ends_with(".conf")
+                && s.ends_with(".efi")
+                && (s == format!("{prefix}.efi") || s.starts_with(&format!("{prefix}+")))
             {
                 let _ = fs::remove_file(entry.path());
             }
         }
+        let dir_fd = fs::File::open(&uki_dir)?;
+        dir_fd.sync_all()?;
         Ok(())
     }
 }

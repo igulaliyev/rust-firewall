@@ -1,0 +1,30 @@
+[Unit]
+Description=Rust Firewall Rosenpass Post-Quantum Key Exchange (%i)
+After=network-online.target firewall-agent.service
+Wants=network-online.target
+ConditionPathExists=/run/firewall-config/rosenpass-%i.toml
+
+[Service]
+Type=simple
+User=_fwrosenpass
+Group=_fwrosenpass
+UMask=0027
+ExecStart=/usr/bin/rosenpass exchange-config /run/firewall-config/rosenpass-%i.toml
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/run/firewall-config -/run/firewall-secrets
+ReadWritePaths=/run/rosenpass
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service @network-io
+SystemCallArchitectures=native
+MemoryMax=64M
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

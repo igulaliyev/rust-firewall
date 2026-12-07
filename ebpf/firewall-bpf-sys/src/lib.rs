@@ -5,11 +5,13 @@
 //! лицензией `MIT OR Apache-2.0`, чтобы все 18 крейтов в `crates/*` сохраняли 100%
 //! `#![deny(unsafe_code)]` и проходили статический аудит `scripts/check_zero_shell.py`.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 // ---- Linux 6.12 BPF UAPI constants ----
 pub const BPF_MAP_CREATE: u32 = 0;
@@ -18,13 +20,21 @@ pub const BPF_MAP_UPDATE_ELEM: u32 = 2;
 pub const BPF_MAP_DELETE_ELEM: u32 = 3;
 pub const BPF_PROG_LOAD: u32 = 5;
 pub const BPF_PROG_TEST_RUN: u32 = 10;
+pub const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
 pub const BPF_RAW_TRACEPOINT_OPEN: u32 = 17;
+pub const BPF_MAP_LOOKUP_BATCH: u32 = 24;
+pub const BPF_MAP_LOOKUP_AND_DELETE_BATCH: u32 = 25;
+pub const BPF_MAP_UPDATE_BATCH: u32 = 26;
+pub const BPF_MAP_DELETE_BATCH: u32 = 27;
 
 pub const BPF_MAP_TYPE_HASH: u32 = 1;
 pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
+pub const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
 pub const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+pub const BPF_MAP_TYPE_LRU_PERCPU_HASH: u32 = 10;
 pub const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
+pub const BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE: u32 = 21;
 pub const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 
 pub const BPF_F_NO_PREALLOC: u32 = 1;
@@ -56,6 +66,18 @@ struct BpfAttrMapElem {
     _pad: u32,
     key: u64,
     value: u64,
+    flags: u64,
+}
+
+#[repr(C)]
+struct BpfAttrMapBatch {
+    in_batch: u64,
+    out_batch: u64,
+    keys: u64,
+    values: u64,
+    count: u32,
+    map_fd: u32,
+    elem_flags: u64,
     flags: u64,
 }
 
@@ -95,6 +117,28 @@ struct BpfAttrRawTracepointOpen {
     prog_fd: u32,
     _pad: u32,
 }
+
+#[repr(C)]
+struct BpfAttrInfoByFd {
+    bpf_fd: u32,
+    info_len: u32,
+    info: u64,
+}
+
+/// Минимальный префикс `struct bpf_map_info` из Linux UAPI (`BPF_OBJ_GET_INFO_BY_FD`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BpfMapInfo {
+    pub map_type: u32,
+    pub id: u32,
+    pub key_size: u32,
+    pub value_size: u32,
+    pub max_entries: u32,
+    pub map_flags: u32,
+    pub name: [u8; 16],
+}
+
+static ATTACHED_RINGBUF_IDS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 /// Результат выполнения `BPF_PROG_TEST_RUN` в реальном ядре Linux 6.12.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,25 +195,212 @@ fn copy_obj_name(name: &str) -> [u8; 16] {
     out
 }
 
-/// Возвращает количество возможных CPU в ядре (`/sys/devices/system/cpu/possible`) для `PERCPU_ARRAY`.
-#[must_use]
-pub fn num_possible_cpus() -> usize {
-    if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/possible") {
-        let mut max_cpu = 0usize;
-        for part in raw.trim().split(',') {
-            if let Some((_, hi)) = part.split_once('-') {
-                if let Ok(v) = hi.trim().parse::<usize>() {
-                    max_cpu = max_cpu.max(v);
-                }
-            } else if let Ok(v) = part.trim().parse::<usize>() {
-                max_cpu = max_cpu.max(v);
-            }
-        }
-        return max_cpu.saturating_add(1).max(1);
+/// Максимально допустимое число возможных CPU при разборе `/sys/devices/system/cpu/possible`.
+const MAX_POSSIBLE_CPUS: usize = 65_536;
+
+/// Вычисляет точный `cpumask_weight` (число уникальных возможных CPU), совпадающий с
+/// `for_each_possible_cpu()` в ядре Linux и `libbpf_num_possible_cpus()` даже на разреженных топологиях (`0-3,8-11`).
+fn parse_cpu_possible_str(raw: &str) -> Result<usize, BpfSysError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BpfSysError {
+            op: "read_cpu_possible",
+            errno: libc::EINVAL,
+            message: "пустой список CPU в /sys/devices/system/cpu/possible".to_owned(),
+            verifier_log: None,
+        });
     }
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
+    let mut cpus: BTreeSet<usize> = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(BpfSysError {
+                op: "read_cpu_possible",
+                errno: libc::EINVAL,
+                message: format!("пустой элемент в списке CPU: '{trimmed}'"),
+                verifier_log: None,
+            });
+        }
+        if let Some((lo_s, hi_s)) = token.split_once('-') {
+            let lo = lo_s.trim().parse::<usize>().map_err(|_| BpfSysError {
+                op: "read_cpu_possible",
+                errno: libc::EINVAL,
+                message: format!("невалидная нижняя граница диапазона CPU: '{token}'"),
+                verifier_log: None,
+            })?;
+            let hi = hi_s.trim().parse::<usize>().map_err(|_| BpfSysError {
+                op: "read_cpu_possible",
+                errno: libc::EINVAL,
+                message: format!("невалидная верхняя граница диапазона CPU: '{token}'"),
+                verifier_log: None,
+            })?;
+            if lo > hi {
+                return Err(BpfSysError {
+                    op: "read_cpu_possible",
+                    errno: libc::EINVAL,
+                    message: format!("инвертированный диапазон CPU: '{token}'"),
+                    verifier_log: None,
+                });
+            }
+            if hi >= MAX_POSSIBLE_CPUS {
+                return Err(BpfSysError {
+                    op: "read_cpu_possible",
+                    errno: libc::EOVERFLOW,
+                    message: format!(
+                        "диапазон CPU превышает допустимый предел ({MAX_POSSIBLE_CPUS}): '{token}'"
+                    ),
+                    verifier_log: None,
+                });
+            }
+            for cpu in lo..=hi {
+                cpus.insert(cpu);
+            }
+        } else {
+            let v = token.parse::<usize>().map_err(|_| BpfSysError {
+                op: "read_cpu_possible",
+                errno: libc::EINVAL,
+                message: format!("невалидный индекс CPU: '{token}'"),
+                verifier_log: None,
+            })?;
+            if v >= MAX_POSSIBLE_CPUS {
+                return Err(BpfSysError {
+                    op: "read_cpu_possible",
+                    errno: libc::EOVERFLOW,
+                    message: format!(
+                        "индекс CPU превышает допустимый предел ({MAX_POSSIBLE_CPUS}): '{token}'"
+                    ),
+                    verifier_log: None,
+                });
+            }
+            cpus.insert(v);
+        }
+    }
+    if cpus.is_empty() {
+        return Err(BpfSysError {
+            op: "read_cpu_possible",
+            errno: libc::EINVAL,
+            message: "не удалось определить число возможных CPU".to_owned(),
+            verifier_log: None,
+        });
+    }
+    Ok(cpus.len())
+}
+
+/// Возвращает точное количество возможных CPU в ядре (`/sys/devices/system/cpu/possible`) для `PERCPU`-карт.
+/// Fail-closed: никогда не откатывается на `available_parallelism()` (cgroup/affinity), чтобы исключить переполнение кучи.
+pub fn num_possible_cpus() -> Result<usize, BpfSysError> {
+    let raw =
+        std::fs::read_to_string("/sys/devices/system/cpu/possible").map_err(|err| BpfSysError {
+            op: "read_cpu_possible",
+            errno: err.raw_os_error().unwrap_or(libc::ENOENT),
+            message: format!("не удалось прочитать /sys/devices/system/cpu/possible: {err}"),
+            verifier_log: None,
+        })?;
+    parse_cpu_possible_str(&raw)
+}
+
+fn is_percpu_map_type(map_type: u32) -> bool {
+    matches!(
+        map_type,
+        BPF_MAP_TYPE_PERCPU_HASH
+            | BPF_MAP_TYPE_PERCPU_ARRAY
+            | BPF_MAP_TYPE_LRU_PERCPU_HASH
+            | BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE
+    )
+}
+
+/// Запрашивает у ядра метаданные eBPF-карты (`BPF_OBJ_GET_INFO_BY_FD`) с проверкой, что FD является именно BPF-картой.
+pub fn get_map_info_by_fd(fd: BorrowedFd<'_>) -> Result<BpfMapInfo, BpfSysError> {
+    let raw_fd = fd.as_raw_fd();
+    if raw_fd < 0 {
+        return Err(BpfSysError {
+            op: "BPF_OBJ_GET_INFO_BY_FD",
+            errno: libc::EBADF,
+            message: "отрицательный файловый дескриптор".to_owned(),
+            verifier_log: None,
+        });
+    }
+
+    // Если смонтирован /proc/self/fdinfo, проверяем, что FD принадлежит именно bpf-map (а не bpf-prog / regular file).
+    let fdinfo_path = format!("/proc/self/fdinfo/{raw_fd}");
+    if let Ok(fdinfo) = std::fs::read_to_string(&fdinfo_path)
+        && !fdinfo.lines().any(|line| line.starts_with("map_type:"))
+    {
+        return Err(BpfSysError {
+            op: "BPF_OBJ_GET_INFO_BY_FD",
+            errno: libc::EINVAL,
+            message: "файловый дескриптор не является eBPF-картой (отсутствует map_type в fdinfo)"
+                .to_owned(),
+            verifier_log: None,
+        });
+    }
+
+    let mut info = BpfMapInfo::default();
+    let mut attr = BpfAttrInfoByFd {
+        bpf_fd: u32::from_ne_bytes(raw_fd.to_ne_bytes()),
+        info_len: std::mem::size_of::<BpfMapInfo>() as u32,
+        info: (&raw mut info) as usize as u64,
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_OBJ_GET_INFO_BY_FD as libc::c_long,
+            (&raw mut attr).cast::<libc::c_void>(),
+            std::mem::size_of::<BpfAttrInfoByFd>() as libc::c_uint,
+        )
+    };
+    if ret < 0 {
+        return Err(last_err("BPF_OBJ_GET_INFO_BY_FD", None));
+    }
+    if (attr.info_len as usize) < 24 {
+        return Err(BpfSysError {
+            op: "BPF_OBJ_GET_INFO_BY_FD",
+            errno: libc::EINVAL,
+            message: format!(
+                "ядро вернуло усечённый bpf_map_info ({} байт)",
+                attr.info_len
+            ),
+            verifier_log: None,
+        });
+    }
+    Ok(info)
+}
+
+fn expected_map_kv_sizes(
+    op: &'static str,
+    map_fd: BorrowedFd<'_>,
+) -> Result<(usize, usize), BpfSysError> {
+    let info = get_map_info_by_fd(map_fd)?;
+    if info.map_type == BPF_MAP_TYPE_RINGBUF {
+        return Err(BpfSysError {
+            op,
+            errno: libc::EINVAL,
+            message: "операция lookup/update/delete неприменима к BPF_MAP_TYPE_RINGBUF".to_owned(),
+            verifier_log: None,
+        });
+    }
+    let key_bytes = info.key_size as usize;
+    let val_bytes = if is_percpu_map_type(info.map_type) {
+        let stride = (info.value_size as usize)
+            .checked_add(7)
+            .ok_or_else(|| BpfSysError {
+                op,
+                errno: libc::EOVERFLOW,
+                message: "переполнение выравнивания value_size PERCPU-карты".to_owned(),
+                verifier_log: None,
+            })?
+            & !7;
+        let cpus = num_possible_cpus()?;
+        stride.checked_mul(cpus).ok_or_else(|| BpfSysError {
+            op,
+            errno: libc::EOVERFLOW,
+            message: "переполнение размера буфера PERCPU-карты".to_owned(),
+            verifier_log: None,
+        })?
+    } else {
+        info.value_size as usize
+    };
+    Ok((key_bytes, val_bytes))
 }
 
 /// Создаёт карту eBPF (`BPF_MAP_CREATE`) и возвращает безопасный `OwnedFd`.
@@ -207,13 +438,37 @@ pub fn create_bpf_map(
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Обновляет элемент eBPF-карты (`BPF_MAP_UPDATE_ELEM`).
+/// Обновляет элемент eBPF-карты (`BPF_MAP_UPDATE_ELEM`) после проверки размеров ключа и значения через `BPF_OBJ_GET_INFO_BY_FD`.
 pub fn map_update_elem(
     map_fd: BorrowedFd<'_>,
     key: &[u8],
     value: &[u8],
     flags: u64,
 ) -> Result<(), BpfSysError> {
+    let (expected_key_len, expected_val_len) =
+        expected_map_kv_sizes("BPF_MAP_UPDATE_ELEM", map_fd)?;
+    if key.len() != expected_key_len {
+        return Err(BpfSysError {
+            op: "BPF_MAP_UPDATE_ELEM",
+            errno: libc::EINVAL,
+            message: format!(
+                "размер ключа ({}) не совпадает с key_size карты ({expected_key_len})",
+                key.len()
+            ),
+            verifier_log: None,
+        });
+    }
+    if value.len() < expected_val_len {
+        return Err(BpfSysError {
+            op: "BPF_MAP_UPDATE_ELEM",
+            errno: libc::EINVAL,
+            message: format!(
+                "размер буфера значения ({}) меньше требуемого ({expected_val_len})",
+                value.len()
+            ),
+            verifier_log: None,
+        });
+    }
     let attr = BpfAttrMapElem {
         map_fd: u32::from_ne_bytes(map_fd.as_raw_fd().to_ne_bytes()),
         _pad: 0,
@@ -235,12 +490,285 @@ pub fn map_update_elem(
     Ok(())
 }
 
-/// Читает элемент eBPF-карты (`BPF_MAP_LOOKUP_ELEM`) в `value_out`.
+fn raw_map_update_elem_checked(
+    raw_fd: u32,
+    key: &[u8],
+    value: &[u8],
+    flags: u64,
+) -> Result<(), BpfSysError> {
+    let attr = BpfAttrMapElem {
+        map_fd: raw_fd,
+        _pad: 0,
+        key: key.as_ptr() as usize as u64,
+        value: value.as_ptr() as usize as u64,
+        flags,
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_UPDATE_ELEM as libc::c_long,
+            (&raw const attr).cast::<libc::c_void>(),
+            std::mem::size_of::<BpfAttrMapElem>() as libc::c_uint,
+        )
+    };
+    if ret < 0 {
+        return Err(last_err("BPF_MAP_UPDATE_ELEM", None));
+    }
+    Ok(())
+}
+
+fn raw_map_delete_elem_checked(raw_fd: u32, key: &[u8]) -> Result<bool, BpfSysError> {
+    let attr = BpfAttrMapElem {
+        map_fd: raw_fd,
+        _pad: 0,
+        key: key.as_ptr() as usize as u64,
+        value: 0,
+        flags: 0,
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_DELETE_ELEM as libc::c_long,
+            (&raw const attr).cast::<libc::c_void>(),
+            std::mem::size_of::<BpfAttrMapElem>() as libc::c_uint,
+        )
+    };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(false);
+        }
+        return Err(last_err("BPF_MAP_DELETE_ELEM", None));
+    }
+    Ok(true)
+}
+
+fn is_batch_fallback_errno(errno: i32) -> bool {
+    matches!(errno, libc::ENOSYS | libc::EOPNOTSUPP | 524 | libc::EINVAL)
+}
+
+/// Пакетно обновляет `count` элементов eBPF-карты (`BPF_MAP_UPDATE_BATCH`) с однократной проверкой
+/// размеров ключа/значения через `BPF_OBJ_GET_INFO_BY_FD` и прозрачным откатом на поштучное обновление,
+/// если тип карты/ядро не поддерживает batch-операцию.
+pub fn map_update_batch(
+    map_fd: BorrowedFd<'_>,
+    keys_packed: &[u8],
+    values_packed: &[u8],
+    count: u32,
+    elem_flags: u64,
+) -> Result<u32, BpfSysError> {
+    if count == 0 {
+        return Ok(0);
+    }
+    let (expected_key_len, expected_val_len) =
+        expected_map_kv_sizes("BPF_MAP_UPDATE_BATCH", map_fd)?;
+    let count_usize = count as usize;
+    let required_keys_bytes =
+        count_usize
+            .checked_mul(expected_key_len)
+            .ok_or_else(|| BpfSysError {
+                op: "BPF_MAP_UPDATE_BATCH",
+                errno: libc::EOVERFLOW,
+                message: "переполнение размера буфера ключей для BPF_MAP_UPDATE_BATCH".to_owned(),
+                verifier_log: None,
+            })?;
+    let required_vals_bytes =
+        count_usize
+            .checked_mul(expected_val_len)
+            .ok_or_else(|| BpfSysError {
+                op: "BPF_MAP_UPDATE_BATCH",
+                errno: libc::EOVERFLOW,
+                message: "переполнение размера буфера значений для BPF_MAP_UPDATE_BATCH".to_owned(),
+                verifier_log: None,
+            })?;
+    if keys_packed.len() != required_keys_bytes {
+        return Err(BpfSysError {
+            op: "BPF_MAP_UPDATE_BATCH",
+            errno: libc::EINVAL,
+            message: format!(
+                "размер keys_packed ({}) не равен count*key_size ({required_keys_bytes})",
+                keys_packed.len()
+            ),
+            verifier_log: None,
+        });
+    }
+    if values_packed.len() < required_vals_bytes {
+        return Err(BpfSysError {
+            op: "BPF_MAP_UPDATE_BATCH",
+            errno: libc::EINVAL,
+            message: format!(
+                "размер values_packed ({}) меньше count*value_size ({required_vals_bytes})",
+                values_packed.len()
+            ),
+            verifier_log: None,
+        });
+    }
+
+    let raw_fd = u32::from_ne_bytes(map_fd.as_raw_fd().to_ne_bytes());
+    let mut attr = BpfAttrMapBatch {
+        in_batch: 0,
+        out_batch: 0,
+        keys: keys_packed.as_ptr() as usize as u64,
+        values: values_packed.as_ptr() as usize as u64,
+        count,
+        map_fd: raw_fd,
+        elem_flags,
+        flags: 0,
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_UPDATE_BATCH as libc::c_long,
+            (&raw mut attr).cast::<libc::c_void>(),
+            std::mem::size_of::<BpfAttrMapBatch>() as libc::c_uint,
+        )
+    };
+    if ret == 0 {
+        return Ok(attr.count);
+    }
+    let err = last_err("BPF_MAP_UPDATE_BATCH", None);
+    if !is_batch_fallback_errno(err.errno) {
+        return Err(err);
+    }
+
+    let start_idx = (attr.count as usize).min(count_usize);
+    let mut updated = start_idx;
+    for idx in start_idx..count_usize {
+        let k_off = idx * expected_key_len;
+        let v_off = idx * expected_val_len;
+        raw_map_update_elem_checked(
+            raw_fd,
+            &keys_packed[k_off..k_off + expected_key_len],
+            &values_packed[v_off..v_off + expected_val_len],
+            elem_flags,
+        )?;
+        updated += 1;
+    }
+    Ok(u32::try_from(updated).unwrap_or(u32::MAX))
+}
+
+/// Пакетно удаляет `count` элементов eBPF-карты (`BPF_MAP_DELETE_BATCH`) с однократной проверкой
+/// `key_size` через `BPF_OBJ_GET_INFO_BY_FD`, корректным пропуском `ENOENT` в `LPM_TRIE`
+/// и прозрачным откатом на поштучное удаление.
+pub fn map_delete_batch(
+    map_fd: BorrowedFd<'_>,
+    keys_packed: &[u8],
+    count: u32,
+) -> Result<u32, BpfSysError> {
+    if count == 0 {
+        return Ok(0);
+    }
+    let (expected_key_len, _) = expected_map_kv_sizes("BPF_MAP_DELETE_BATCH", map_fd)?;
+    let count_usize = count as usize;
+    let required_keys_bytes =
+        count_usize
+            .checked_mul(expected_key_len)
+            .ok_or_else(|| BpfSysError {
+                op: "BPF_MAP_DELETE_BATCH",
+                errno: libc::EOVERFLOW,
+                message: "переполнение размера буфера ключей для BPF_MAP_DELETE_BATCH".to_owned(),
+                verifier_log: None,
+            })?;
+    if keys_packed.len() != required_keys_bytes {
+        return Err(BpfSysError {
+            op: "BPF_MAP_DELETE_BATCH",
+            errno: libc::EINVAL,
+            message: format!(
+                "размер keys_packed ({}) не равен count*key_size ({required_keys_bytes})",
+                keys_packed.len()
+            ),
+            verifier_log: None,
+        });
+    }
+
+    let raw_fd = u32::from_ne_bytes(map_fd.as_raw_fd().to_ne_bytes());
+    let mut offset = 0usize;
+    let mut deleted = 0usize;
+
+    while offset < count_usize {
+        let rem = count_usize - offset;
+        let rem_u32 = u32::try_from(rem).unwrap_or(u32::MAX);
+        let key_slice = &keys_packed[offset * expected_key_len..];
+        let mut attr = BpfAttrMapBatch {
+            in_batch: 0,
+            out_batch: 0,
+            keys: key_slice.as_ptr() as usize as u64,
+            values: 0,
+            count: rem_u32,
+            map_fd: raw_fd,
+            elem_flags: 0,
+            flags: 0,
+        };
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                BPF_MAP_DELETE_BATCH as libc::c_long,
+                (&raw mut attr).cast::<libc::c_void>(),
+                std::mem::size_of::<BpfAttrMapBatch>() as libc::c_uint,
+            )
+        };
+        if ret == 0 {
+            deleted = deleted.saturating_add(attr.count as usize);
+            break;
+        }
+        let err = last_err("BPF_MAP_DELETE_BATCH", None);
+        let processed = (attr.count as usize).min(rem);
+        deleted = deleted.saturating_add(processed);
+        if err.errno == libc::ENOENT {
+            // `generic_map_delete_batch` останавливается на отсутствующем ключе `offset + processed`;
+            // пропускаем этот ключ и продолжаем пакетное удаление оставшегося хвоста.
+            offset = offset.saturating_add(processed).saturating_add(1);
+            continue;
+        }
+        if is_batch_fallback_errno(err.errno) {
+            let start_idx = offset.saturating_add(processed);
+            for idx in start_idx..count_usize {
+                let k_off = idx * expected_key_len;
+                if raw_map_delete_elem_checked(
+                    raw_fd,
+                    &keys_packed[k_off..k_off + expected_key_len],
+                )? {
+                    deleted = deleted.saturating_add(1);
+                }
+            }
+            break;
+        }
+        return Err(err);
+    }
+
+    Ok(u32::try_from(deleted).unwrap_or(u32::MAX))
+}
+
+/// Читает элемент eBPF-карты (`BPF_MAP_LOOKUP_ELEM`) в `value_out` после проверки размеров через `BPF_OBJ_GET_INFO_BY_FD`.
 pub fn map_lookup_elem(
     map_fd: BorrowedFd<'_>,
     key: &[u8],
     value_out: &mut [u8],
 ) -> Result<bool, BpfSysError> {
+    let (expected_key_len, expected_val_len) =
+        expected_map_kv_sizes("BPF_MAP_LOOKUP_ELEM", map_fd)?;
+    if key.len() != expected_key_len {
+        return Err(BpfSysError {
+            op: "BPF_MAP_LOOKUP_ELEM",
+            errno: libc::EINVAL,
+            message: format!(
+                "размер ключа ({}) не совпадает с key_size карты ({expected_key_len})",
+                key.len()
+            ),
+            verifier_log: None,
+        });
+    }
+    if value_out.len() < expected_val_len {
+        return Err(BpfSysError {
+            op: "BPF_MAP_LOOKUP_ELEM",
+            errno: libc::EINVAL,
+            message: format!(
+                "размер буфера value_out ({}) меньше требуемого ({expected_val_len})",
+                value_out.len()
+            ),
+            verifier_log: None,
+        });
+    }
     let attr = BpfAttrMapElem {
         map_fd: u32::from_ne_bytes(map_fd.as_raw_fd().to_ne_bytes()),
         _pad: 0,
@@ -266,8 +794,29 @@ pub fn map_lookup_elem(
     Ok(true)
 }
 
-/// Удаляет элемент из eBPF-карты (`BPF_MAP_DELETE_ELEM`).
+/// Удаляет элемент из eBPF-карты (`BPF_MAP_DELETE_ELEM`) после проверки `key_size` через `BPF_OBJ_GET_INFO_BY_FD`.
 pub fn map_delete_elem(map_fd: BorrowedFd<'_>, key: &[u8]) -> Result<bool, BpfSysError> {
+    let info = get_map_info_by_fd(map_fd)?;
+    if info.map_type == BPF_MAP_TYPE_RINGBUF {
+        return Err(BpfSysError {
+            op: "BPF_MAP_DELETE_ELEM",
+            errno: libc::EINVAL,
+            message: "BPF_MAP_DELETE_ELEM неприменим к BPF_MAP_TYPE_RINGBUF".to_owned(),
+            verifier_log: None,
+        });
+    }
+    if key.len() != info.key_size as usize {
+        return Err(BpfSysError {
+            op: "BPF_MAP_DELETE_ELEM",
+            errno: libc::EINVAL,
+            message: format!(
+                "размер ключа ({}) не совпадает с key_size карты ({})",
+                key.len(),
+                info.key_size
+            ),
+            verifier_log: None,
+        });
+    }
     let attr = BpfAttrMapElem {
         map_fd: u32::from_ne_bytes(map_fd.as_raw_fd().to_ne_bytes()),
         _pad: 0,
@@ -450,21 +999,29 @@ pub fn open_raw_tracepoint(tp_name: &str, prog_fd: BorrowedFd<'_>) -> Result<Own
 }
 
 /// Безопасный userspace-потребитель `BPF_MAP_TYPE_RINGBUF` через `libc::mmap`/`munmap`
-/// (без сторонних крейтов, строгий `Acquire`/`Release` протокол `kernel/bpf/ringbuf.c`).
+/// с проверкой `BPF_OBJ_GET_INFO_BY_FD`, эксклюзивным владением по `map_id`
+/// и строгим `Acquire`/`Release` протоколом `kernel/bpf/ringbuf.c`.
 pub struct RingBufConsumer {
     consumer_ptr: *mut libc::c_void,
     producer_ptr: *mut libc::c_void,
     page_size: usize,
     ring_bytes: usize,
-    mask: u64,
+    mask: usize,
+    map_id: u32,
+    /// Эксклюзивно удерживаемый `OwnedFd` карты `BPF_MAP_TYPE_RINGBUF` (закрывается строго после `munmap` в `Drop`).
+    _owned_fd: Option<OwnedFd>,
 }
 
-// SAFETY: `RingBufConsumer` владеет уникальными mmap-отображениями и не делит их без `&mut self`.
+// SAFETY: `RingBufConsumer` эксклюзивно владеет `OwnedFd` и mmap-отображением конкретного kernel `map_id`
+// (проверено через `ATTACHED_RINGBUF_IDS`) и требует `&mut self` для `drain_records`.
 unsafe impl Send for RingBufConsumer {}
 
 impl RingBufConsumer {
-    /// Отображает consumer- и producer/data-страницы `BPF_MAP_TYPE_RINGBUF` в адресное пространство процесса.
-    pub fn attach(ringbuf_fd: BorrowedFd<'_>, ring_bytes: usize) -> Result<Self, BpfSysError> {
+    /// Отображает consumer- и producer/data-страницы `BPF_MAP_TYPE_RINGBUF` в адресное пространство процесса,
+    /// забирая эксклюзивное владение `OwnedFd` (исключает параллельное закрытие/переиспользование FD).
+    /// Проверяет тип карты (`BPF_MAP_TYPE_RINGBUF`), точный размер `max_entries == ring_bytes`
+    /// и запрещает повторное подключение второго потребителя к тому же `map_id` (`EBUSY`).
+    pub fn attach(ringbuf_fd: OwnedFd, ring_bytes: usize) -> Result<Self, BpfSysError> {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 {
             return Err(last_err("sysconf(_SC_PAGESIZE)", None));
@@ -480,6 +1037,54 @@ impl RingBufConsumer {
             });
         }
 
+        let info = get_map_info_by_fd(ringbuf_fd.as_fd())?;
+        if info.map_type != BPF_MAP_TYPE_RINGBUF || info.id == 0 {
+            return Err(BpfSysError {
+                op: "ringbuf_attach",
+                errno: libc::EINVAL,
+                message: format!(
+                    "ожидался BPF_MAP_TYPE_RINGBUF (27) с id > 0, получено map_type={}, id={}",
+                    info.map_type, info.id
+                ),
+                verifier_log: None,
+            });
+        }
+        if info.max_entries as usize != ring_bytes {
+            return Err(BpfSysError {
+                op: "ringbuf_attach",
+                errno: libc::EINVAL,
+                message: format!(
+                    "запрошенный размер RingBuf ({ring_bytes}) не совпадает с max_entries ядра ({})",
+                    info.max_entries
+                ),
+                verifier_log: None,
+            });
+        }
+
+        {
+            let mut active = ATTACHED_RINGBUF_IDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !active.insert(info.id) {
+                return Err(BpfSysError {
+                    op: "ringbuf_attach",
+                    errno: libc::EBUSY,
+                    message: format!(
+                        "BPF ringbuf map_id={} уже подключён к другому RingBufConsumer",
+                        info.id
+                    ),
+                    verifier_log: None,
+                });
+            }
+        }
+
+        let release_id = |id: u32| {
+            let mut active = ATTACHED_RINGBUF_IDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active.remove(&id);
+        };
+
         let consumer_ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -491,10 +1096,23 @@ impl RingBufConsumer {
             )
         };
         if consumer_ptr == libc::MAP_FAILED {
-            return Err(last_err("ringbuf_mmap_consumer", None));
+            let err = last_err("ringbuf_mmap_consumer", None);
+            release_id(info.id);
+            return Err(err);
         }
 
-        let prod_len = pg.saturating_add(ring_bytes.saturating_mul(2));
+        let Some(prod_len) = ring_bytes.checked_mul(2).and_then(|v| pg.checked_add(v)) else {
+            unsafe {
+                libc::munmap(consumer_ptr, pg);
+            }
+            release_id(info.id);
+            return Err(BpfSysError {
+                op: "ringbuf_mmap_producer",
+                errno: libc::EOVERFLOW,
+                message: "переполнение размера отображения producer RingBuf".to_owned(),
+                verifier_log: None,
+            });
+        };
         let producer_ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -506,10 +1124,12 @@ impl RingBufConsumer {
             )
         };
         if producer_ptr == libc::MAP_FAILED {
+            let err = last_err("ringbuf_mmap_producer", None);
             unsafe {
                 libc::munmap(consumer_ptr, pg);
             }
-            return Err(last_err("ringbuf_mmap_producer", None));
+            release_id(info.id);
+            return Err(err);
         }
 
         Ok(Self {
@@ -517,44 +1137,68 @@ impl RingBufConsumer {
             producer_ptr,
             page_size: pg,
             ring_bytes,
-            mask: (ring_bytes as u64).saturating_sub(1),
+            mask: ring_bytes.saturating_sub(1),
+            map_id: info.id,
+            _owned_fd: Some(ringbuf_fd),
         })
     }
 
     /// Неблокирующе извлекает до `max_records` готовых записей из `BPF_MAP_TYPE_RINGBUF`.
     pub fn drain_records(&mut self, max_records: usize) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        // SAFETY: первые 8 байт consumer_ptr и producer_ptr — выровненные 64-битные счётчики ядра.
-        let cons_atomic = unsafe { &*(self.consumer_ptr.cast::<AtomicU64>()) };
-        let prod_atomic = unsafe { &*(self.producer_ptr.cast::<AtomicU64>()) };
+        if (self.consumer_ptr as usize) % std::mem::align_of::<AtomicUsize>() != 0
+            || (self.producer_ptr as usize) % std::mem::align_of::<AtomicUsize>() != 0
+        {
+            return out;
+        }
+        // SAFETY: первые sizeof(unsigned long) байт consumer_ptr и producer_ptr — выровненные
+        // счётчики ядра (`kernel/bpf/ringbuf.c`), и данный экземпляр эксклюзивно владеет consumer_pos.
+        let cons_atomic = unsafe { &*(self.consumer_ptr.cast::<AtomicUsize>()) };
+        let prod_atomic = unsafe { &*(self.producer_ptr.cast::<AtomicUsize>()) };
         let data_base = unsafe { self.producer_ptr.cast::<u8>().add(self.page_size) };
 
         let mut cons_pos = cons_atomic.load(Ordering::Relaxed);
         let prod_pos = prod_atomic.load(Ordering::Acquire);
 
         while cons_pos < prod_pos && out.len() < max_records {
-            let offset = (cons_pos & self.mask) as usize;
+            let offset = cons_pos & self.mask;
+            // Заголовки BPF ringbuf всегда выровнены на 8 байт (struct bpf_ringbuf_hdr).
+            if (offset & 7) != 0 {
+                break;
+            }
             let hdr_ptr = unsafe { data_base.add(offset) };
-            let raw_len = unsafe {
-                u32::from_le_bytes([*hdr_ptr, *hdr_ptr.add(1), *hdr_ptr.add(2), *hdr_ptr.add(3)])
-            };
+            // SAFETY: `hdr_ptr` выровнен по 8 байтам (>= align_of::<AtomicU32>()) внутри
+            // `PROT_READ` отображения data-области; `Ordering::Acquire` синхронизируется с
+            // `smp_store_release(&hdr->len, ...)` ядра в `bpf_ringbuf_commit()`.
+            let hdr_len_atomic = unsafe { &*(hdr_ptr.cast::<AtomicU32>()) };
+            let raw_len = hdr_len_atomic.load(Ordering::Acquire);
             if (raw_len & BPF_RINGBUF_BUSY_BIT) != 0 {
                 break;
             }
-            let payload_len = (raw_len & 0x3FFF_FFFF) as usize;
-            let aligned = (payload_len + 7) & !7;
-            if (raw_len & BPF_RINGBUF_DISCARD_BIT) == 0 && payload_len <= self.ring_bytes {
+            let payload_len =
+                (raw_len & !(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT)) as usize;
+            let aligned = payload_len.saturating_add(7) & !7;
+            let step = BPF_RINGBUF_HDR_SZ.saturating_add(aligned);
+            if step > self.ring_bytes {
+                break;
+            }
+            if (raw_len & BPF_RINGBUF_DISCARD_BIT) == 0 {
                 let mut rec = vec![0u8; payload_len];
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        hdr_ptr.add(BPF_RINGBUF_HDR_SZ),
-                        rec.as_mut_ptr(),
-                        payload_len,
-                    );
+                if payload_len > 0 {
+                    // SAFETY: после `Acquire`-чтения снятого `BUSY_BIT` и до обновления `cons_pos`
+                    // с `Ordering::Release` ядро не модифицирует payload, а двойное отображение
+                    // `ring_bytes * 2` гарантирует доступность `[offset + 8 .. offset + 8 + payload_len]`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            hdr_ptr.add(BPF_RINGBUF_HDR_SZ),
+                            rec.as_mut_ptr(),
+                            payload_len,
+                        );
+                    }
                 }
                 out.push(rec);
             }
-            cons_pos = cons_pos.wrapping_add((BPF_RINGBUF_HDR_SZ + aligned) as u64);
+            cons_pos = cons_pos.wrapping_add(step);
             cons_atomic.store(cons_pos, Ordering::Release);
         }
         out
@@ -570,6 +1214,12 @@ impl Drop for RingBufConsumer {
             libc::munmap(self.producer_ptr, prod_len);
             libc::munmap(self.consumer_ptr, self.page_size);
         }
+        if self.map_id != 0 {
+            let mut active = ATTACHED_RINGBUF_IDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active.remove(&self.map_id);
+        }
     }
 }
 
@@ -579,11 +1229,127 @@ mod tests {
 
     #[test]
     fn cpu_count_and_uapi_struct_sizes_match_linux_612_abi() {
-        assert!(num_possible_cpus() >= 1);
+        let cpus = num_possible_cpus();
+        assert!(cpus.is_ok_and(|n| n >= 1));
         assert_eq!(std::mem::size_of::<BpfAttrMapCreate>(), 44);
         assert_eq!(std::mem::size_of::<BpfAttrMapElem>(), 32);
+        assert_eq!(std::mem::size_of::<BpfAttrMapBatch>(), 56);
         assert_eq!(std::mem::size_of::<BpfAttrProgLoad>(), 64);
         assert_eq!(std::mem::size_of::<BpfAttrTestRun>(), 64);
         assert_eq!(std::mem::size_of::<BpfAttrRawTracepointOpen>(), 16);
+        assert_eq!(std::mem::size_of::<BpfAttrInfoByFd>(), 16);
+        assert_eq!(std::mem::size_of::<BpfMapInfo>(), 40);
+    }
+
+    #[test]
+    fn cpu_possible_parser_handles_ranges_and_rejects_malformed() {
+        assert_eq!(parse_cpu_possible_str("0\n").ok(), Some(1));
+        assert_eq!(parse_cpu_possible_str("0-63\n").ok(), Some(64));
+        // Разреженная топология `0-3,8-11,15` имеет cpumask_weight = 4 + 4 + 1 = 9 (а не max_cpu+1 = 16!)
+        assert_eq!(parse_cpu_possible_str("0-3,8-11,15").ok(), Some(9));
+        // Перекрывающиеся диапазоны корректно дедуплицируются
+        assert_eq!(parse_cpu_possible_str("0-1,1-3").ok(), Some(4));
+        assert!(parse_cpu_possible_str("0-100000").is_err());
+        assert!(parse_cpu_possible_str("").is_err());
+        assert!(parse_cpu_possible_str("   \n").is_err());
+        assert!(parse_cpu_possible_str("abc").is_err());
+        assert!(parse_cpu_possible_str("7-3").is_err());
+        assert!(parse_cpu_possible_str("0,,2").is_err());
+    }
+
+    #[test]
+    fn non_bpf_fd_is_rejected_by_ringbuf_and_map_ops() {
+        let f = std::fs::File::open("/dev/null");
+        assert!(f.is_ok());
+        if let Ok(file) = f {
+            let fd = file.as_fd();
+            assert!(get_map_info_by_fd(fd).is_err());
+            let mut out = [0u8; 8];
+            assert!(map_lookup_elem(fd, &[0u8; 4], &mut out).is_err());
+            assert!(map_update_elem(fd, &[0u8; 4], &[0u8; 8], BPF_ANY).is_err());
+            assert!(map_delete_elem(fd, &[0u8; 4]).is_err());
+            assert_eq!(map_update_batch(fd, &[], &[], 0, BPF_ANY).ok(), Some(0));
+            assert_eq!(map_delete_batch(fd, &[], 0).ok(), Some(0));
+            assert!(map_update_batch(fd, &[0u8; 8], &[0u8; 4], 1, BPF_ANY).is_err());
+            assert!(map_delete_batch(fd, &[0u8; 8], 1).is_err());
+            assert!(RingBufConsumer::attach(OwnedFd::from(file), 4096).is_err());
+        }
+    }
+
+    #[test]
+    fn ringbuf_drain_respects_acquire_busy_discard_and_wrap() {
+        let pg = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        assert!(pg >= 4096);
+        let ring_bytes = pg;
+        let prod_len = pg + ring_bytes * 2;
+        let consumer_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                pg,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(consumer_ptr, libc::MAP_FAILED);
+        let producer_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                prod_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(producer_ptr, libc::MAP_FAILED);
+
+        let mut cons = RingBufConsumer {
+            consumer_ptr,
+            producer_ptr,
+            page_size: pg,
+            ring_bytes,
+            mask: ring_bytes - 1,
+            map_id: 0,
+            _owned_fd: None,
+        };
+
+        // Записываем 3 записи в синтетический буфер:
+        // 1) обычная запись "hello" (aligned=8, step=16)
+        // 2) DISCARD-запись 4 байта (aligned=8, step=16)
+        // 3) BUSY-запись (должна остановить чтение до снятия BUSY_BIT)
+        let data_base = unsafe { producer_ptr.cast::<u8>().add(pg) };
+        unsafe {
+            // Record 0 at offset 0: len=5, payload="hello"
+            ptr::copy_nonoverlapping(b"hello".as_ptr(), data_base.add(8), 5);
+            (&*(data_base.cast::<AtomicU32>())).store(5, Ordering::Release);
+
+            // Record 1 at offset 16: DISCARD | 4
+            (&*(data_base.add(16).cast::<AtomicU32>()))
+                .store(BPF_RINGBUF_DISCARD_BIT | 4, Ordering::Release);
+
+            // Record 2 at offset 32: BUSY | 3
+            ptr::copy_nonoverlapping(b"end".as_ptr(), data_base.add(32 + 8), 3);
+            (&*(data_base.add(32).cast::<AtomicU32>()))
+                .store(BPF_RINGBUF_BUSY_BIT | 3, Ordering::Release);
+
+            (&*(producer_ptr.cast::<AtomicUsize>())).store(48, Ordering::Release);
+        }
+
+        let first_batch = cons.drain_records(16);
+        assert_eq!(first_batch, vec![b"hello".to_vec()]);
+        let cur_cons = unsafe { (&*(consumer_ptr.cast::<AtomicUsize>())).load(Ordering::Acquire) };
+        assert_eq!(cur_cons, 32);
+
+        // Снимаем BUSY_BIT с 3-й записи и проверяем, что drain дочитывает её
+        unsafe {
+            (&*(data_base.add(32).cast::<AtomicU32>())).store(3, Ordering::Release);
+        }
+        let second_batch = cons.drain_records(16);
+        assert_eq!(second_batch, vec![b"end".to_vec()]);
+        let final_cons =
+            unsafe { (&*(consumer_ptr.cast::<AtomicUsize>())).load(Ordering::Acquire) };
+        assert_eq!(final_cons, 48);
     }
 }

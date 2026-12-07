@@ -9,14 +9,16 @@ pub mod redactor;
 pub mod self_check;
 pub mod support_bundle;
 
-pub use anti_ssrf::{SsrfPolicy, resolve_and_pin_target, validate_probe_ip};
+pub use anti_ssrf::{
+    SsrfPolicy, resolve_and_pin_target, resolve_and_pin_target_async, validate_probe_ip,
+};
 pub use filter_ast::{DiagnosticEventMeta, FilterAst, MAX_FILTER_AST_DEPTH, MAX_FILTER_AST_NODES};
 pub use pcapng_ring::{
     CaptureBannerStatus, CapturedHeaderPacket, FULL_PAYLOAD_FRAME_CAP, FullPayloadCaptureGrant,
     HeadersOnlyPcapRing, MAX_FULL_PAYLOAD_PCAP_BYTES, MAX_FULL_PAYLOAD_TTL_SECS, MAX_PCAP_PACKETS,
     MAX_PCAP_RING_BYTES, MAX_PCAP_TTL_SECS, PcapCaptureMode,
 };
-pub use probe::{ProbeResult, icmp_ping_unprivileged, tcping_pinned};
+pub use probe::{ProbeResult, icmp_ping_unprivileged, icmp_ping_unprivileged_async, tcping_pinned};
 pub use redactor::{
     redact_diagnostic_value, redact_text_secrets, sanitize_ansi_and_control, sanitize_report_text,
 };
@@ -347,5 +349,82 @@ after-ok
             sni: Some("api.example.com".to_owned()),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn p1_redactor_strips_ansi_before_secrets_and_anti_ssrf_blocks_zone_id_and_isatap() {
+        // 1. ANSI escape внутри ключа `password\x1b[0m=secret` не должен приводить к утечке секрета!
+        let ansi_leak = "line ok\npassword\x1b[0m=SuperSecret123\npsk=TopSecretPsk\nseed: my-seed-val\n    password \"bird-ao-secret\" { id 1; };\n";
+        let sanitized = sanitize_report_text(ansi_leak);
+        assert!(
+            !sanitized.contains("SuperSecret123"),
+            "leaked password: {sanitized}"
+        );
+        assert!(
+            !sanitized.contains("TopSecretPsk"),
+            "leaked psk: {sanitized}"
+        );
+        assert!(
+            !sanitized.contains("my-seed-val"),
+            "leaked seed: {sanitized}"
+        );
+        assert!(
+            !sanitized.contains("bird-ao-secret"),
+            "leaked BIRD password: {sanitized}"
+        );
+        assert!(sanitized.contains("line ok"));
+
+        let json_doc = serde_json::json!({
+            "password\u{001b}[31m": "HiddenPass",
+            "psk": "HiddenPsk",
+            "seed": "HiddenSeed",
+            "log": "password\u{001b}[0m=InlineSecret"
+        });
+        let bundle = build_sanitized_support_bundle(
+            "2026-12-05T00:00:00Z",
+            &[("cfg.json", &json_doc)],
+            &[("bird.log", ansi_leak)],
+            None,
+        );
+        let cfg_text = &bundle.files[0].content;
+        assert!(!cfg_text.contains("HiddenPass"), "{cfg_text}");
+        assert!(!cfg_text.contains("HiddenPsk"), "{cfg_text}");
+        assert!(!cfg_text.contains("HiddenSeed"), "{cfg_text}");
+        assert!(!cfg_text.contains("InlineSecret"), "{cfg_text}");
+
+        // 2. Anti-SSRF блокирует IPv6 %zone_id и ISATAP (RFC 5214)
+        let strict = SsrfPolicy::default();
+        assert!(resolve_and_pin_target("fe80::1%lo", 80, &strict).is_err());
+        assert!(resolve_and_pin_target("2001:4860:4860::8888%eth0", 443, &strict).is_err());
+        assert!(resolve_and_pin_target("2001:db8::5efe:127.0.0.1", 443, &strict).is_err());
+        assert!(
+            resolve_and_pin_target("2001:db8::0200:5efe:169.254.169.254", 80, &strict).is_err()
+        );
+        assert!(resolve_and_pin_target("2001:4860:4860::8888", 443, &strict).is_ok());
+    }
+
+    #[tokio::test]
+    async fn p2_icmp_ping_unprivileged_async_enforces_ssrf_policy() {
+        let strict = SsrfPolicy::default();
+        let loopback_err = icmp_ping_unprivileged_async(
+            "127.0.0.1",
+            std::time::Duration::from_millis(200),
+            &strict,
+        )
+        .await;
+        assert!(
+            loopback_err.is_err(),
+            "loopback must be blocked by SSRF policy"
+        );
+        let meta_err = icmp_ping_unprivileged_async(
+            "169.254.169.254",
+            std::time::Duration::from_millis(200),
+            &strict,
+        )
+        .await;
+        assert!(
+            meta_err.is_err(),
+            "cloud metadata IP must be blocked by SSRF policy"
+        );
     }
 }

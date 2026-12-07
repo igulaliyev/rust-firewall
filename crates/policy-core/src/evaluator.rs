@@ -13,8 +13,82 @@ use packet_core::{
     PROTO_ICMP, PROTO_ICMPV6, PROTO_SCTP, PROTO_TCP, PROTO_UDP, SimulatedConnState,
     SimulatedPacket, clamp_tcp_mss,
 };
-use policy_ir::{CompiledNetwork, CompiledRule, CtRuleLabel, PolicyIr};
+use policy_ir::{CompiledNetwork, CompiledRule, CtRuleLabel, IpIntervalSet, PolicyIr};
 use serde::{Deserialize, Serialize};
+
+/// Предкомпилированный индекс интервалов (`O(log N)`) для ускорения `evaluate_packet`
+/// и массовых прогонов `Canary` при больших списках EDL/Posture (до 250 тыс. префиксов).
+#[derive(Clone, Debug, Default)]
+pub struct CompiledPolicyIndex {
+    pub edl_and_revoked: IpIntervalSet,
+    pub posture_quarantine: IpIntervalSet,
+    pub posture_remediation: IpIntervalSet,
+    pub vip_input_drop: IpIntervalSet,
+}
+
+impl CompiledPolicyIndex {
+    /// Строит `O(log N)` интервальные индексы для `(ir, env)` за один проход `O(N log N)`.
+    #[must_use]
+    pub fn build(ir: &PolicyIr, env: &RuntimeEvaluationEnv) -> Self {
+        let edl_iter = env.emergency_edl_deny.iter().chain(
+            env.revocation_overlay
+                .revoked_cidrs
+                .iter()
+                .filter(|entry| match (env.now_unix, entry.expires_at_unix) {
+                    (Some(now), Some(exp)) => exp > now,
+                    _ => true,
+                })
+                .map(|entry| &entry.cidr),
+        );
+        let rem_iter = env
+            .posture_remediation_allowlist
+            .iter()
+            .chain(ir.xdr_posture.remediation_allowlist.iter());
+        Self {
+            edl_and_revoked: IpIntervalSet::from_ip_nets(edl_iter),
+            posture_quarantine: IpIntervalSet::from_ip_nets(&env.posture_quarantine),
+            posture_remediation: IpIntervalSet::from_ip_nets(rem_iter),
+            vip_input_drop: IpIntervalSet::from_ip_nets(&ir.network.vip_input_drop_ips),
+        }
+    }
+}
+
+fn is_edl_blocked(
+    env: &RuntimeEvaluationEnv,
+    index: Option<&CompiledPolicyIndex>,
+    ip: IpAddr,
+) -> bool {
+    match index {
+        Some(idx) => idx.edl_and_revoked.contains(ip),
+        None => env.is_ip_edl_blocked(ip),
+    }
+}
+
+fn is_posture_quarantined(
+    ir: &PolicyIr,
+    env: &RuntimeEvaluationEnv,
+    index: Option<&CompiledPolicyIndex>,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+) -> bool {
+    match index {
+        Some(idx) => {
+            idx.posture_quarantine.contains(src_ip) && !idx.posture_remediation.contains(dst_ip)
+        }
+        None => {
+            ip_in_nets(src_ip, &env.posture_quarantine)
+                && !ip_in_nets(dst_ip, &env.posture_remediation_allowlist)
+                && !ip_in_nets(dst_ip, &ir.xdr_posture.remediation_allowlist)
+        }
+    }
+}
+
+fn is_vip_input_drop(ir: &PolicyIr, index: Option<&CompiledPolicyIndex>, ip: IpAddr) -> bool {
+    match index {
+        Some(idx) => idx.vip_input_drop.contains(ip),
+        None => ip_in_nets(ip, &ir.network.vip_input_drop_ips),
+    }
+}
 
 /// Динамический контекст среды исполнения, передаваемый симулятору / оракулу.
 #[derive(Clone, Debug, Default)]
@@ -321,7 +395,33 @@ pub fn evaluate_packet(
     env: &RuntimeEvaluationEnv,
     pkt: &SimulatedPacket,
 ) -> EvaluationTrace {
-    let mut trace = evaluate_packet_inner(ir, env, pkt);
+    let total_dynamic_cidrs = env.emergency_edl_deny.len()
+        + env.revocation_overlay.revoked_cidrs.len()
+        + env.posture_quarantine.len();
+    if total_dynamic_cidrs > 32 {
+        let idx = CompiledPolicyIndex::build(ir, env);
+        return evaluate_packet_indexed(ir, env, &idx, pkt);
+    }
+    let mut trace = evaluate_packet_inner(ir, env, None, pkt);
+    if let Some(&ct_zone) = ir.vrf_iface_to_zone.get(&pkt.ingress_iface) {
+        trace.assigned_ct_zone = ct_zone;
+    } else if let Some(ref vrf) = pkt.vrf_name
+        && let Some(&ct_zone) = ir.vrf_iface_to_zone.get(vrf)
+    {
+        trace.assigned_ct_zone = ct_zone;
+    }
+    trace
+}
+
+/// Эталонно прогоняет пакет `pkt` с переиспользованием `O(log N)` индекса `CompiledPolicyIndex`.
+#[must_use]
+pub fn evaluate_packet_indexed(
+    ir: &PolicyIr,
+    env: &RuntimeEvaluationEnv,
+    index: &CompiledPolicyIndex,
+    pkt: &SimulatedPacket,
+) -> EvaluationTrace {
+    let mut trace = evaluate_packet_inner(ir, env, Some(index), pkt);
     if let Some(&ct_zone) = ir.vrf_iface_to_zone.get(&pkt.ingress_iface) {
         trace.assigned_ct_zone = ct_zone;
     } else if let Some(ref vrf) = pkt.vrf_name
@@ -335,18 +435,23 @@ pub fn evaluate_packet(
 fn evaluate_packet_inner(
     ir: &PolicyIr,
     env: &RuntimeEvaluationEnv,
+    index: Option<&CompiledPolicyIndex>,
     pkt: &SimulatedPacket,
 ) -> EvaluationTrace {
     // Локально сгенерированный трафик самого устройства сразу идёт по тракту OUTPUT (PATH-02),
     // минуя raw_prerouting и filter_forward!
     if pkt.ingress_iface == "self" {
         if pkt.dst_ip.is_loopback() || is_local_gateway_ip(pkt.dst_ip, &ir.network) {
-            return evaluate_output(ir, env, pkt, &Some("lo".to_owned()));
+            return evaluate_output(ir, env, index, pkt, &Some("lo".to_owned()));
         }
         let mgmt_vrf = resolve_mgmt_vrf_info(ir);
         let in_vrf = pkt.vrf_name.as_deref() == mgmt_vrf.as_ref().map(|(n, _)| n.as_str());
-        let oif = resolve_route_interface(pkt.dst_ip, in_vrf, mgmt_vrf.as_ref(), &ir.network);
-        return evaluate_output(ir, env, pkt, &oif);
+        let vrf_iface = pkt
+            .vrf_name
+            .as_deref()
+            .and_then(|v| ir.network.by_name.get(v));
+        let oif = resolve_route_interface(pkt.dst_ip, vrf_iface, in_vrf, mgmt_vrf.as_ref(), ir);
+        return evaluate_output(ir, env, index, pkt, &oif);
     }
 
     let zones_by_name: BTreeMap<&str, &ZoneConfig> =
@@ -417,7 +522,7 @@ fn evaluate_packet_inner(
     }
 
     // Аварийный @edl_deny и IP из RevocationOverlay проверяются по src И dst СТРОГО ДО check_wan_bogons!
-    if env.is_ip_edl_blocked(pkt.src_ip) || env.is_ip_edl_blocked(pkt.dst_ip) {
+    if is_edl_blocked(env, index, pkt.src_ip) || is_edl_blocked(env, index, pkt.dst_ip) {
         return drop_trace(
             DecisionStage::RawPreroutingEdlOrRevoke,
             pkt,
@@ -427,10 +532,7 @@ fn evaluate_packet_inner(
     }
 
     // Continuous Device Posture Gate (`@posture_quarantine`): оставляем только Remediation Allowlist
-    if ip_in_nets(pkt.src_ip, &env.posture_quarantine)
-        && !ip_in_nets(pkt.dst_ip, &env.posture_remediation_allowlist)
-        && !ip_in_nets(pkt.dst_ip, &ir.xdr_posture.remediation_allowlist)
-    {
+    if is_posture_quarantined(ir, env, index, pkt.src_ip, pkt.dst_ip) {
         return drop_trace(
             DecisionStage::RawPreroutingEdlOrRevoke,
             pkt,
@@ -505,6 +607,7 @@ fn evaluate_packet_inner(
         return evaluate_input(
             ir,
             env,
+            index,
             pkt,
             eff_dst,
             eff_dport,
@@ -554,9 +657,9 @@ fn evaluate_packet_inner(
         }
     }
 
-    // Разрешение выходного интерфейса с учётом изоляции management VRF и Multi-WAN PBR
+    // Разрешение выходного интерфейса с учётом изоляции management VRF, Tenant VRF-Lite и Multi-WAN PBR
     let route_iface_opt = pbr_egress_override
-        .or_else(|| resolve_route_interface(eff_dst, in_vrf_mgmt, mgmt_vrf.as_ref(), &ir.network));
+        .or_else(|| resolve_route_interface(eff_dst, in_iface, in_vrf_mgmt, mgmt_vrf.as_ref(), ir));
     let Some(egress_iface_name) = route_iface_opt else {
         return drop_trace(
             DecisionStage::RoutingUnreachableOrBlackhole,
@@ -577,6 +680,7 @@ fn evaluate_packet_inner(
     let mut fwd_trace = evaluate_forward(
         ir,
         env,
+        index,
         pkt,
         eff_dst,
         eff_dport,
@@ -696,6 +800,7 @@ pub fn evaluate_output_packet(
     evaluate_output(
         ir,
         &RuntimeEvaluationEnv::default(),
+        None,
         pkt,
         &Some(egress_iface.to_owned()),
     )
@@ -709,13 +814,20 @@ pub fn evaluate_output_packet_with_env(
     pkt: &SimulatedPacket,
     egress_iface: &str,
 ) -> EvaluationTrace {
-    evaluate_output(ir, env, pkt, &Some(egress_iface.to_owned()))
+    let total_dynamic_cidrs =
+        env.emergency_edl_deny.len() + env.revocation_overlay.revoked_cidrs.len();
+    if total_dynamic_cidrs > 32 {
+        let idx = CompiledPolicyIndex::build(ir, env);
+        return evaluate_output(ir, env, Some(&idx), pkt, &Some(egress_iface.to_owned()));
+    }
+    evaluate_output(ir, env, None, pkt, &Some(egress_iface.to_owned()))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_input(
     ir: &PolicyIr,
     env: &RuntimeEvaluationEnv,
+    index: Option<&CompiledPolicyIndex>,
     pkt: &SimulatedPacket,
     eff_dst: IpAddr,
     eff_dport: Option<u16>,
@@ -826,7 +938,7 @@ fn evaluate_input(
     }
 
     // 3) @vip_input_drop_v4/v6 для floating_vips с input_policy: drop
-    if ip_in_nets(eff_dst, &ir.network.vip_input_drop_ips) {
+    if is_vip_input_drop(ir, index, eff_dst) {
         return drop_trace(
             DecisionStage::FilterInputPrologue,
             pkt,
@@ -1054,6 +1166,7 @@ fn evaluate_input(
 fn evaluate_forward(
     ir: &PolicyIr,
     env: &RuntimeEvaluationEnv,
+    index: Option<&CompiledPolicyIndex>,
     pkt: &SimulatedPacket,
     eff_dst: IpAddr,
     eff_dport: Option<u16>,
@@ -1126,7 +1239,7 @@ fn evaluate_forward(
     }
 
     // Повторная проверка EDL после DNAT (мог смениться eff_dst)
-    if env.is_ip_edl_blocked(pkt.src_ip) || env.is_ip_edl_blocked(eff_dst) {
+    if is_edl_blocked(env, index, pkt.src_ip) || is_edl_blocked(env, index, eff_dst) {
         return drop_trace(
             DecisionStage::FilterForwardRevocationOrLabel,
             pkt,
@@ -1301,6 +1414,7 @@ fn evaluate_forward(
 fn evaluate_output(
     ir: &PolicyIr,
     env: &RuntimeEvaluationEnv,
+    index: Option<&CompiledPolicyIndex>,
     pkt: &SimulatedPacket,
     egress_iface: &Option<String>,
 ) -> EvaluationTrace {
@@ -1326,7 +1440,7 @@ fn evaluate_output(
     }
 
     // 0. Аварийные блокировки EDL (raw_output) проверяются СТРОГО после lo и ДО NDP/MLD!
-    if env.is_ip_edl_blocked(pkt.src_ip) || env.is_ip_edl_blocked(pkt.dst_ip) {
+    if is_edl_blocked(env, index, pkt.src_ip) || is_edl_blocked(env, index, pkt.dst_ip) {
         return drop_trace(
             DecisionStage::FilterOutputPrologue,
             pkt,
@@ -1436,7 +1550,7 @@ fn evaluate_output(
             "silent drop ct state invalid в filter_output",
         );
     }
-    if env.is_ip_edl_blocked(pkt.src_ip) || env.is_ip_edl_blocked(pkt.dst_ip) {
+    if is_edl_blocked(env, index, pkt.src_ip) || is_edl_blocked(env, index, pkt.dst_ip) {
         return drop_trace(
             DecisionStage::FilterOutputPrologue,
             pkt,
@@ -1818,10 +1932,12 @@ fn is_local_gateway_ip(ip: IpAddr, net: &CompiledNetwork) -> bool {
 
 fn resolve_route_interface(
     dst: IpAddr,
+    in_iface: Option<&policy_ir::CompiledInterface>,
     in_vrf_mgmt: bool,
     mgmt_vrf: Option<&(String, u32)>,
-    net: &CompiledNetwork,
+    ir: &PolicyIr,
 ) -> Option<String> {
+    let net = &ir.network;
     if in_vrf_mgmt && let Some((vrf_name, table_id)) = mgmt_vrf {
         for iface in &net.ordered_interfaces {
             if iface.master_vrf.as_deref() == Some(vrf_name.as_str())
@@ -1832,6 +1948,22 @@ fn resolve_route_interface(
             }
         }
         return best_route_in_table(dst, *table_id, net);
+    }
+
+    // Multi-Tenant VRF-Lite: маршрутизация строго внутри таблицы VRF входного интерфейса,
+    // с разрешением `inter_vrf_leaks` в целевой VRF (совпадает с Linux `vrf_l3_rcv` + `inter_vrf_leaks`).
+    if let Some(tenant_vrf_name) = in_iface.and_then(|i| {
+        if i.kind == firewall_config::InterfaceKind::VrfTenant {
+            Some(i.name.as_str())
+        } else {
+            i.master_vrf.as_deref().filter(|m| {
+                net.by_name
+                    .get(*m)
+                    .is_some_and(|mv| mv.kind == firewall_config::InterfaceKind::VrfTenant)
+            })
+        }
+    }) {
+        return resolve_tenant_vrf_route(dst, tenant_vrf_name, ir, 0);
     }
 
     for iface in &net.ordered_interfaces {
@@ -1845,6 +1977,55 @@ fn resolve_route_interface(
         }
     }
     best_route_in_table(dst, 254, net)
+}
+
+fn resolve_tenant_vrf_route(
+    dst: IpAddr,
+    vrf_name: &str,
+    ir: &PolicyIr,
+    depth: usize,
+) -> Option<String> {
+    if depth > 2 {
+        return None;
+    }
+    let net = &ir.network;
+    // 1. Прямо подключённые подсети slave-интерфейсов данного VRF
+    for iface in &net.ordered_interfaces {
+        if iface.master_vrf.as_deref() == Some(vrf_name)
+            && (iface.node_addresses.iter().any(|a| a.contains(&dst))
+                || iface.floating_vips.iter().any(|v| v.address.contains(&dst)))
+        {
+            return Some(iface.name.clone());
+        }
+    }
+    // 2. Статические маршруты в таблице этого VRF
+    if let Some(table_id) = ir
+        .tenant_vrfs
+        .iter()
+        .find(|t| t.name == vrf_name)
+        .map(|t| t.table_id)
+        .or_else(|| net.by_name.get(vrf_name).and_then(|i| i.vrf_table_id))
+        && let Some(oif) = best_route_in_table(dst, table_id, net)
+    {
+        if net
+            .by_name
+            .get(&oif)
+            .is_some_and(|i| i.kind == firewall_config::InterfaceKind::VrfTenant)
+        {
+            return resolve_tenant_vrf_route(dst, &oif, ir, depth + 1);
+        }
+        return Some(oif);
+    }
+    // 3. Явные маршруты утечки `inter_vrf_leaks` из этого VRF в целевой VRF
+    if let Some(leak) = ir
+        .inter_vrf_leaks
+        .iter()
+        .filter(|l| l.from_vrf == vrf_name && l.destination_cidr.contains(&dst))
+        .max_by_key(|l| l.destination_cidr.prefix_len())
+    {
+        return resolve_tenant_vrf_route(dst, &leak.to_vrf, ir, depth + 1);
+    }
+    None
 }
 
 fn best_route_in_table(dst: IpAddr, table_id: u32, net: &CompiledNetwork) -> Option<String> {

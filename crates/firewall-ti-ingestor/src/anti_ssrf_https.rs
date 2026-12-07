@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use firewall_diag::{SsrfPolicy, resolve_and_pin_target};
+use firewall_diag::{SsrfPolicy, resolve_and_pin_target_async};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -135,6 +135,55 @@ pub fn resolve_redirect_url(current: &ParsedHttpsUrl, location: &str) -> Result<
     }
 }
 
+/// Загружает системный PEM-пучок корневых сертификатов (`/etc/ssl/certs/ca-certificates.crt`)
+/// в `rustls::RootCertStore` на чистом Rust (без дополнительных крейтов).
+#[must_use]
+pub fn load_system_root_cert_store() -> RootCertStore {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let mut store = RootCertStore::empty();
+    let candidates = [
+        std::env::var_os("SSL_CERT_FILE").map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from(
+            "/etc/ssl/certs/ca-certificates.crt",
+        )),
+        Some(std::path::PathBuf::from("/etc/ssl/certs/ca-bundle.crt")),
+        Some(std::path::PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt")),
+    ];
+    for path in candidates.into_iter().flatten() {
+        let Ok(pem) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut in_cert = false;
+        let mut b64_buf = String::new();
+        let mut loaded_any = false;
+        for line in pem.lines() {
+            let trimmed = line.trim();
+            if trimmed == "-----BEGIN CERTIFICATE-----" {
+                in_cert = true;
+                b64_buf.clear();
+            } else if trimmed == "-----END CERTIFICATE-----" && in_cert {
+                in_cert = false;
+                if let Ok(der) = B64.decode(b64_buf.as_bytes())
+                    && store
+                        .add(rustls::pki_types::CertificateDer::from(der))
+                        .is_ok()
+                {
+                    loaded_any = true;
+                }
+                b64_buf.clear();
+            } else if in_cert {
+                b64_buf.push_str(trimmed);
+            }
+        }
+        if loaded_any {
+            break;
+        }
+    }
+    store
+}
+
 /// Создаёт `rustls::ClientConfig` строго с `TLS 1.3` поверх `aws_lc_rs` (без `ring`).
 pub fn build_tls13_client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, TiError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -157,7 +206,8 @@ pub async fn fetch_feed_https_anti_ssrf(
 
     for hop in 0..=max_hops {
         let parsed = parse_https_url(&current_url)?;
-        let pinned = resolve_and_pin_target(&parsed.host, parsed.port, ssrf_policy)
+        let pinned = resolve_and_pin_target_async(&parsed.host, parsed.port, ssrf_policy)
+            .await
             .map_err(TiError::SsrfBlocked)?;
 
         let (status, headers, body) = tokio::time::timeout(
@@ -199,6 +249,79 @@ pub async fn fetch_feed_https_anti_ssrf(
     }
 
     Err(TiError::SsrfBlocked("превышен лимит редиректов".to_owned()))
+}
+
+/// Выполняет защищённый Anti-SSRF `POST` с JSON-телом строго по TLS 1.3 (`aws_lc_rs`)
+/// без следования редиректам (для OpenID SSF polling `RFC 8936`).
+pub async fn post_json_https_anti_ssrf(
+    url: &str,
+    json_body: &[u8],
+    timeout: Duration,
+    max_body_bytes: usize,
+    ssrf_policy: &SsrfPolicy,
+    tls_config: Arc<ClientConfig>,
+) -> Result<Vec<u8>, TiError> {
+    let parsed = parse_https_url(url)?;
+    let pinned = resolve_and_pin_target_async(&parsed.host, parsed.port, ssrf_policy)
+        .await
+        .map_err(TiError::SsrfBlocked)?;
+    let body_owned = json_body.to_vec();
+    let (status, _headers, body) = tokio::time::timeout(timeout, async move {
+        let tcp = TcpStream::connect(pinned)
+            .await
+            .map_err(|e| TiError::Io(e.to_string()))?;
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|e| TiError::Tls(format!("некорректный SNI {}: {e}", parsed.host)))?;
+        let connector = TlsConnector::from(tls_config);
+        let mut tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| TiError::Tls(format!("TLS handshake failed: {e}")))?;
+
+        let host_hdr = if parsed.port == 443 {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
+        let http_head = format!(
+            "POST {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: rust-firewall-ssf/1.0\r\nContent-Type: application/json\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            parsed.path_and_query,
+            body_owned.len()
+        );
+        tls.write_all(http_head.as_bytes())
+            .await
+            .map_err(|e| TiError::Io(e.to_string()))?;
+        tls.write_all(&body_owned)
+            .await
+            .map_err(|e| TiError::Io(e.to_string()))?;
+        tls.flush().await.map_err(|e| TiError::Io(e.to_string()))?;
+
+        let cap = max_body_bytes
+            .saturating_add(MAX_HTTP_HEADERS_BYTES)
+            .min(16 * 1024 * 1024);
+        let mut raw = Vec::new();
+        let mut limited = tls.take((cap + 1) as u64);
+        limited
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| TiError::Io(e.to_string()))?;
+        if raw.len() > cap {
+            return Err(TiError::Protocol(format!(
+                "ответ SSF превысил лимит {max_body_bytes} Б"
+            )));
+        }
+        parse_http1_response(&raw, max_body_bytes)
+    })
+    .await
+    .map_err(|_| TiError::Io("таймаут HTTPS POST SSF".to_owned()))??;
+
+    if (200..300).contains(&status) {
+        Ok(body)
+    } else {
+        Err(TiError::Protocol(format!(
+            "неожиданный HTTP статус SSF POST: {status}"
+        )))
+    }
 }
 
 async fn fetch_single_hop(

@@ -169,6 +169,18 @@ fn swtpm_encrypted_session_policy_authorize_ek_pin_and_hardware_crypto_shred()
     assert!(hsm.unseal_secret(&forged_pcr_blob).is_err());
 
     // 6. Проверяем Zero-Shell перезапись области заголовка LUKS2 (1 МиБ mock-файла)
+    // и отказ на не-LUKS2 файле без повреждения данных
+    let non_luks = state_dir.join("not_luks.img");
+    let non_luks_bytes = b"EXT4-OR-ESP-DATA-MUST-NOT-BE-WIPED".to_vec();
+    std::fs::write(&non_luks, &non_luks_bytes)
+        .map_err(|e| CryptoError::HsmError(format!("write non-luks: {e}")))?;
+    assert!(wipe_luks2_header_area(&non_luks).is_err());
+    assert_eq!(
+        std::fs::read(&non_luks)
+            .map_err(|e| CryptoError::HsmError(format!("read non-luks: {e}")))?,
+        non_luks_bytes
+    );
+
     let mock_luks = state_dir.join("mock_luks2.img");
     let mut initial_img = vec![0x42u8; 1024 * 1024];
     initial_img[..8].copy_from_slice(b"LUKS\xba\xbe\x00\x02");
@@ -182,5 +194,119 @@ fn swtpm_encrypted_session_policy_authorize_ek_pin_and_hardware_crypto_shred()
 
     let c3 = hsm.read_or_init_nv_counter(nv_idx)?;
     assert_eq!(c3, c2);
+    drop(hsm);
+
+    // 7. Повторное подключение при изменённом PCR 7 обязано отклонить 0x8100_0003 из-за несовпадения auth_policy!
+    assert!(Tpm2Hsm::connect_with_ek_pin(&endpoint, Some(ek_pin)).is_err());
+
+    // 8. Подмена 0x8100_0003 ключом с user_with_auth = true (обход PCR 7) обязана отклоняться в TPM2_ReadPublic!
+    {
+        use std::str::FromStr as _;
+        use tss_esapi::Context;
+        use tss_esapi::attributes::ObjectAttributesBuilder;
+        use tss_esapi::handles::{ObjectHandle, PersistentTpmHandle, TpmHandle};
+        use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
+        use tss_esapi::interface_types::dynamic_handles::Persistent;
+        use tss_esapi::interface_types::ecc::EccCurve;
+        use tss_esapi::interface_types::resource_handles::{Hierarchy, Provision};
+        use tss_esapi::structures::{
+            EccPoint, EccScheme, HashScheme, PublicBuilder, PublicEccParametersBuilder,
+            SymmetricDefinitionObject,
+        };
+        use tss_esapi::tcti_ldr::{NetworkTPMConfig, TctiNameConf};
+
+        let spec = format!("host=127.0.0.1,port={tpm_port}");
+        let tcti = TctiNameConf::Swtpm(
+            NetworkTPMConfig::from_str(&spec)
+                .map_err(|e| CryptoError::HsmError(format!("raw swtpm tcti: {e}")))?,
+        );
+        let mut raw_ctx = Context::new(tcti)
+            .map_err(|e| CryptoError::HsmError(format!("raw Context::new: {e}")))?;
+        let ptpm = PersistentTpmHandle::new(firewall_crypto::PERSISTENT_POLICY_AUTH_KEY)
+            .map_err(|e| CryptoError::HsmError(format!("ptpm: {e}")))?;
+        if let Ok(existing) = raw_ctx.tr_from_tpm_public(TpmHandle::Persistent(ptpm)) {
+            let _ = raw_ctx.execute_with_nullauth_session(|c| {
+                c.evict_control(Provision::Owner, existing, Persistent::Persistent(ptpm))
+            });
+        }
+        let srk_attrs = ObjectAttributesBuilder::new()
+            .with_fixed_tpm(true)
+            .with_fixed_parent(true)
+            .with_sensitive_data_origin(true)
+            .with_user_with_auth(true)
+            .with_no_da(true)
+            .with_restricted(true)
+            .with_decrypt(true)
+            .build()
+            .map_err(|e| CryptoError::HsmError(format!("srk attrs: {e}")))?;
+        let srk_params = PublicEccParametersBuilder::new_restricted_decryption_key(
+            SymmetricDefinitionObject::AES_128_CFB,
+            EccCurve::NistP256,
+        )
+        .build()
+        .map_err(|e| CryptoError::HsmError(format!("srk params: {e}")))?;
+        let srk_pub = PublicBuilder::new()
+            .with_public_algorithm(PublicAlgorithm::Ecc)
+            .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+            .with_object_attributes(srk_attrs)
+            .with_ecc_parameters(srk_params)
+            .with_ecc_unique_identifier(EccPoint::default())
+            .build()
+            .map_err(|e| CryptoError::HsmError(format!("srk pub: {e}")))?;
+        let srk = raw_ctx
+            .execute_with_nullauth_session(|c| {
+                c.create_primary(Hierarchy::Owner, srk_pub, None, None, None, None)
+            })
+            .map_err(|e| CryptoError::HsmError(format!("raw srk: {e}")))?;
+        let rogue_attrs = ObjectAttributesBuilder::new()
+            .with_fixed_tpm(true)
+            .with_fixed_parent(true)
+            .with_sensitive_data_origin(true)
+            .with_user_with_auth(true) // УЯЗВИМОСТЬ: позволяет TPM2_Sign без PolicyPCR(PCR 7)!
+            .with_admin_with_policy(true)
+            .with_no_da(true)
+            .with_sign_encrypt(true)
+            .build()
+            .map_err(|e| CryptoError::HsmError(format!("rogue attrs: {e}")))?;
+        let rogue_params = PublicEccParametersBuilder::new_unrestricted_signing_key(
+            EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha256)),
+            EccCurve::NistP256,
+        )
+        .build()
+        .map_err(|e| CryptoError::HsmError(format!("rogue params: {e}")))?;
+        let rogue_pub = PublicBuilder::new()
+            .with_public_algorithm(PublicAlgorithm::Ecc)
+            .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+            .with_object_attributes(rogue_attrs)
+            .with_ecc_parameters(rogue_params)
+            .with_ecc_unique_identifier(EccPoint::default())
+            .build()
+            .map_err(|e| CryptoError::HsmError(format!("rogue pub: {e}")))?;
+        let created = raw_ctx
+            .execute_with_nullauth_session(|c| {
+                c.create(srk.key_handle, rogue_pub, None, None, None, None)
+            })
+            .map_err(|e| CryptoError::HsmError(format!("rogue create: {e}")))?;
+        let loaded = raw_ctx
+            .execute_with_nullauth_session(|c| {
+                c.load(srk.key_handle, created.out_private, created.out_public)
+            })
+            .map_err(|e| CryptoError::HsmError(format!("rogue load: {e}")))?;
+        let _ = raw_ctx
+            .execute_with_nullauth_session(|c| {
+                c.evict_control(
+                    Provision::Owner,
+                    ObjectHandle::from(loaded),
+                    Persistent::Persistent(ptpm),
+                )
+            })
+            .map_err(|e| CryptoError::HsmError(format!("rogue evict_control: {e}")))?;
+        let _ = raw_ctx.execute_without_session(|c| {
+            let _ = c.flush_context(ObjectHandle::from(loaded));
+            let _ = c.flush_context(ObjectHandle::from(srk.key_handle));
+            Ok::<(), tss_esapi::Error>(())
+        });
+    }
+    assert!(Tpm2Hsm::connect_with_ek_pin(&endpoint, Some(ek_pin)).is_err());
     Ok(())
 }

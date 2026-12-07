@@ -48,6 +48,32 @@ pub struct SecurityEvent {
     pub community_id: String,
     pub verdict: String,
     pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja4s: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja4x: Option<String>,
+}
+
+/// Разбирает входящую datagram-запись телеметрии (`firewall-l7-guard` -> `firewall-agent --telemetry`)
+/// в канонический `SecurityEvent` (с обрезкой завершающего `\n` / пробелов).
+pub fn parse_telemetry_datagram(raw: &[u8]) -> Result<SecurityEvent, serde_json::Error> {
+    let mut trimmed = raw;
+    while let Some(&last) = trimmed.last() {
+        if last.is_ascii_whitespace() {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        } else {
+            break;
+        }
+    }
+    serde_json::from_slice(trimmed)
 }
 
 /// Персистентное кольцо аудита (в памяти + опционально `0o600` дозапись JSONL без симлинков)
@@ -56,6 +82,7 @@ pub struct AuditRing {
     max_entries: usize,
     ratchet: AuditRatchet,
     anchor: AuditChainAnchor,
+    historical: VecDeque<AuditRingRecord>,
     records: VecDeque<AuditRingRecord>,
     backing_path: Option<PathBuf>,
     total_appended: u64,
@@ -77,10 +104,48 @@ impl AuditRing {
                 start_seq: 0,
                 expected_first_prev_hash: [0u8; 32],
             },
+            historical: VecDeque::new(),
             records: VecDeque::new(),
             backing_path,
             total_appended: 0,
         }
+    }
+
+    /// Загружает прошлые эпохи `audit-epoch-XXXXXXXX.jsonl` с диска (`CRC32C` + без симлинков),
+    /// сохраняя цепочку текущей эпохи `records` и `verify_ring_chain()` полностью неизменными.
+    pub fn load_historical_dir(&mut self, dir: &Path, exclude_boot_epoch: u64) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut files: Vec<(u64, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(stem) = fname
+                .strip_prefix("audit-epoch-")
+                .and_then(|s| s.strip_suffix(".jsonl"))
+                && let Ok(epoch) = stem.parse::<u64>()
+                && epoch != exclude_boot_epoch
+            {
+                files.push((epoch, path));
+            }
+        }
+        files.sort_by_key(|(epoch, _)| *epoch);
+        let mut loaded = 0usize;
+        for (_epoch, path) in files {
+            if let Ok(recs) = load_verified_audit_jsonl(&path) {
+                for rec in recs {
+                    if self.historical.len() >= self.max_entries {
+                        self.historical.pop_front();
+                    }
+                    self.historical.push_back(rec);
+                    loaded += 1;
+                }
+            }
+        }
+        loaded
     }
 
     /// Фиксирует новую запись аудита с дельтой отброшенных событий `dropped_delta` (не накопительной суммой!).
@@ -176,6 +241,22 @@ impl AuditRing {
     #[must_use]
     pub fn entries(&self) -> &VecDeque<AuditRingRecord> {
         &self.records
+    }
+
+    #[must_use]
+    pub fn historical_entries(&self) -> &VecDeque<AuditRingRecord> {
+        &self.historical
+    }
+
+    /// Возвращает до `limit` последних записей аудита (сначала текущая эпоха, затем прошлые эпохи).
+    #[must_use]
+    pub fn recent_entries(&self, limit: usize) -> Vec<&AuditRingRecord> {
+        self.records
+            .iter()
+            .rev()
+            .chain(self.historical.iter().rev())
+            .take(limit)
+            .collect()
     }
 }
 

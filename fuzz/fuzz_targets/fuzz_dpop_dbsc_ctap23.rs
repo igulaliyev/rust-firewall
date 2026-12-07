@@ -1,8 +1,11 @@
 #![no_main]
-use firewall_api::{P2AuthState, normalize_dpop_htu, parse_jwk_and_thumbprint};
+use firewall_api::{
+    P2AuthState, normalize_dpop_htu, parse_and_verify_attestation, parse_jwk_and_thumbprint,
+};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = parse_and_verify_attestation(data, b"{}", &[], true);
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = normalize_dpop_htu(s);
         let mut st = P2AuthState::default();

@@ -149,12 +149,75 @@ pub fn validate_p1_ips_ti_telemetry_and_ha(
         }
     }
 
-    // 5. TI redirect limit <= 3
+    // 5. TI redirect limit <= 3, GeoIP MMDB path & ISO-3166-1 alpha-2 codes
     if cfg.cluster_shared.ti_and_dns.max_https_redirects > 3 {
         errors.push(ValidationError::new(
             ValidationCode::ErrInvalidRuleSpec,
             "ti_and_dns.max_https_redirects",
             "похоповый Anti-SSRF допускает не более 3 HTTPS-редиректов",
         ));
+    }
+    if let Some(ref mmdb) = cfg.cluster_shared.ti_and_dns.mmdb_path {
+        let p = mmdb.trim();
+        if p.is_empty() || !p.starts_with('/') || p.contains("..") || p.contains('\0') {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                "ti_and_dns.mmdb_path",
+                "mmdb_path обязан быть абсолютным путём без '..'",
+            ));
+        }
+    }
+    for (idx, code) in cfg
+        .cluster_shared
+        .ti_and_dns
+        .blocked_countries
+        .iter()
+        .enumerate()
+    {
+        let c = code.trim();
+        if c.len() != 2 || !c.bytes().all(|b| b.is_ascii_alphabetic()) {
+            errors.push(ValidationError::new(
+                ValidationCode::ErrInvalidRuleSpec,
+                format!("ti_and_dns.blocked_countries[{idx}]"),
+                format!("некорректный ISO-3166-1 alpha-2 код страны '{code}'"),
+            ));
+        }
+    }
+
+    // 6. IPsec (`strongSwan VICI` + `InterfaceKind::Xfrm`) валидация
+    if cfg.cluster_shared.ipsec.enabled {
+        for (idx, tun) in cfg.cluster_shared.ipsec.tunnels.iter().enumerate() {
+            match network.by_name.get(&tun.xfrm_interface) {
+                Some(iface) if iface.kind == InterfaceKind::Xfrm && iface.xfrm_if_id.is_some() => {}
+                _ => {
+                    errors.push(ValidationError::new(
+                        ValidationCode::ErrInvalidRuleSpec,
+                        format!("ipsec.tunnels[{idx}].xfrm_interface"),
+                        format!(
+                            "IPsec туннель '{}' обязан ссылаться на интерфейс InterfaceKind::Xfrm с xfrm_if_id",
+                            tun.id
+                        ),
+                    ));
+                }
+            }
+            if cfg.node_local.ha_enabled {
+                for &local_ip in &tun.local_addrs {
+                    let is_node_addr = cfg.node_local.interfaces.iter().any(|i| {
+                        i.node_addresses.iter().any(|n| n.addr() == local_ip)
+                            && !i.floating_vips.iter().any(|v| v.address.addr() == local_ip)
+                    });
+                    if is_node_addr {
+                        errors.push(ValidationError::new(
+                            ValidationCode::ErrHaNodeAddressForbidden,
+                            format!("ipsec.tunnels[{idx}].local_addrs"),
+                            format!(
+                                "в HA запрещено привязывать IPsec туннель '{}' к node_address {local_ip} (требуется floating_vip)",
+                                tun.id
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
     }
 }

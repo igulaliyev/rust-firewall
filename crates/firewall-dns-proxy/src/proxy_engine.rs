@@ -4,23 +4,27 @@
 //!   `rpz-ip`, опциональный `ECH strip` (`AD=0` + удаление `RRSIG`) и синхронный `dns_snoop_ip` ДО ответа клиенту;
 //! - Слушатели `UDP/53`, `TCP/53` и `DoT` (`TCP/853` на `tokio-rustls` TLS 1.3 `aws_lc_rs`).
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use firewall_config::{DnsProxyConfig, DnsRecursorEngine};
 use firewall_ti_ingestor::HotDomainFilter;
 use ipnet::IpNet;
+use policy_ir::IpIntervalSet;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 
 use crate::dns_wire::{
-    DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN, DnsAnswerData, EDE_BLOCKED, EDE_FILTERED,
-    build_nxdomain_with_ede, extract_ips_with_ttl, extract_response_answers, parse_dns_header,
-    parse_dns_query, rewrite_dns_txid, rewrite_dns_txid_and_qname_case,
-    strip_svcb_https_ech_params,
+    DNS_FLAG_CD, DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN, DNS_TYPE_CNAME, DnsAnswerData, EDE_BLOCKED,
+    EDE_FILTERED, build_nxdomain_with_ede, extract_edns_do_bit, extract_ips_with_ttl_for_qname,
+    extract_negative_soa_ttl, extract_response_answers, parse_dns_header, parse_dns_query,
+    rewrite_dns_txid, rewrite_dns_txid_and_qname_case, strip_svcb_https_ech_params,
 };
 use crate::l1_cache::{DnsCacheKey, RawDnsL1Cache, SingleflightDns};
 use crate::recursor::SafeRustRecursor;
@@ -31,6 +35,7 @@ use tokio::sync::Semaphore;
 pub struct DnsClientPolicy {
     pub profile_id: String,
     pub apply_ti_blocking: bool,
+    pub block_categories: Vec<String>,
     pub strip_ech: bool,
     pub snoop_domains: Vec<String>,
     pub blocked_answer_cidrs: Vec<IpNet>,
@@ -66,13 +71,19 @@ pub struct DnsProxyOutcome {
 }
 
 /// Асинхронный колбэк синхронной записи `dns_snoop_ip` (обязан завершиться ДО отправки DNS-ответа клиенту).
-pub type SnoopSink = Arc<dyn Fn(DnsSnoopUpdate) + Send + Sync>;
+pub type SnoopSink =
+    Arc<dyn Fn(DnsSnoopUpdate) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Асинхронный upstream-транспорт (по умолчанию UDP к loopback `Unbound`, а в режиме
 /// `DnsRecursorEngine::HickoryRecursor` — встроенный safe-Rust `SafeRustRecursor`).
 #[derive(Clone)]
 pub struct ProtectiveDnsEngine {
     pub cfg: DnsProxyConfig,
+    pub dynamic_cfg: Arc<ArcSwap<DnsProxyConfig>>,
+    pub dynamic_snoop_domains: Arc<ArcSwap<Vec<String>>>,
+    pub dynamic_upstream: Arc<ArcSwap<SocketAddr>>,
+    pub dynamic_recursor: Arc<ArcSwap<Option<Arc<SafeRustRecursor>>>>,
+    pub ti_blocked_cidrs: Arc<ArcSwap<IpIntervalSet>>,
     pub upstream_unbound: SocketAddr,
     pub domain_filter: Arc<HotDomainFilter>,
     pub l1_cache: Arc<RawDnsL1Cache>,
@@ -90,17 +101,17 @@ impl ProtectiveDnsEngine {
         domain_filter: Arc<HotDomainFilter>,
         snoop_sink: Option<SnoopSink>,
     ) -> Self {
-        let recursor = if cfg.recursor_engine == DnsRecursorEngine::HickoryRecursor {
-            let mut rcfg = cfg.rust_recursor.clone();
-            if rcfg.root_hints.is_empty() {
-                rcfg.root_hints.push(upstream_unbound);
-            }
-            Some(Arc::new(SafeRustRecursor::new(rcfg)))
-        } else {
-            None
-        };
+        let recursor = build_recursor_for_cfg(&cfg, upstream_unbound);
+        let dynamic_cfg = Arc::new(ArcSwap::from_pointee(cfg.clone()));
+        let dynamic_upstream = Arc::new(ArcSwap::from_pointee(upstream_unbound));
+        let dynamic_recursor = Arc::new(ArcSwap::from_pointee(recursor.clone()));
         Self {
             cfg,
+            dynamic_cfg,
+            dynamic_snoop_domains: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            dynamic_upstream,
+            dynamic_recursor,
+            ti_blocked_cidrs: Arc::new(ArcSwap::from_pointee(IpIntervalSet::default())),
             upstream_unbound,
             domain_filter,
             l1_cache: Arc::new(RawDnsL1Cache::default()),
@@ -110,8 +121,85 @@ impl ProtectiveDnsEngine {
         }
     }
 
+    /// Горячо подменяет конфигурацию `DnsProxyConfig` (профили Per-VLAN/ZTNA, `recursor_engine`, `unbound_upstream`) без рестарта слушателей.
+    pub fn swap_config(&self, next_cfg: DnsProxyConfig) {
+        if let Ok(parsed_up) = next_cfg.unbound_upstream.parse::<SocketAddr>() {
+            self.dynamic_upstream.store(Arc::new(parsed_up));
+        }
+        let effective_up = **self.dynamic_upstream.load();
+        let next_recursor = build_recursor_for_cfg(&next_cfg, effective_up);
+        self.dynamic_recursor.store(Arc::new(next_recursor));
+        self.dynamic_cfg.store(Arc::new(next_cfg));
+    }
+
+    /// Горячо подменяет список доменов `ObjectKind::Domain` для синхронного `dns_snoop_ip`.
+    pub fn swap_snoop_domains(&self, domains: Vec<String>) {
+        self.dynamic_snoop_domains.store(Arc::new(domains));
+    }
+
+    /// Горячо подменяет скомпилированный интервальный индекс TI/EDL/`rpz-ip` CIDR (`O(log N)`).
+    pub fn swap_ti_cidrs(&self, cidrs: &[IpNet]) {
+        self.ti_blocked_cidrs
+            .store(Arc::new(IpIntervalSet::from_ip_nets(cidrs)));
+    }
+
+    /// Подбирает клиентский профиль DNS по `peer_ip` (`source_cidrs` в `DnsProxyConfig::profiles`),
+    /// затем fallback на catch-all профиль с `source_cidrs.is_empty()`, с подмешиванием актуальных `dynamic_snoop_domains`.
+    #[must_use]
+    pub fn policy_for_client(
+        &self,
+        peer_ip: IpAddr,
+        fallback: &DnsClientPolicy,
+    ) -> DnsClientPolicy {
+        let cfg = self.dynamic_cfg.load();
+        let dyn_snoop = self.dynamic_snoop_domains.load();
+        let mut merged_snoop = fallback.snoop_domains.clone();
+        for d in dyn_snoop.iter() {
+            if !merged_snoop.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                merged_snoop.push(d.clone());
+            }
+        }
+        for profile in &cfg.profiles {
+            if !profile.source_cidrs.is_empty()
+                && profile.source_cidrs.iter().any(|c| c.contains(&peer_ip))
+            {
+                return DnsClientPolicy {
+                    profile_id: profile.id.clone(),
+                    apply_ti_blocking: true,
+                    block_categories: profile.block_categories.clone(),
+                    strip_ech: profile.strip_ech_svcb,
+                    snoop_domains: if profile.enable_dns_snoop_ip {
+                        merged_snoop
+                    } else {
+                        Vec::new()
+                    },
+                    blocked_answer_cidrs: profile.blocked_answer_cidrs.clone(),
+                };
+            }
+        }
+        if let Some(catch_all) = cfg.profiles.iter().find(|p| p.source_cidrs.is_empty()) {
+            return DnsClientPolicy {
+                profile_id: catch_all.id.clone(),
+                apply_ti_blocking: true,
+                block_categories: catch_all.block_categories.clone(),
+                strip_ech: catch_all.strip_ech_svcb,
+                snoop_domains: if catch_all.enable_dns_snoop_ip {
+                    merged_snoop
+                } else {
+                    Vec::new()
+                },
+                blocked_answer_cidrs: catch_all.blocked_answer_cidrs.clone(),
+            };
+        }
+        let mut out = fallback.clone();
+        out.snoop_domains = merged_snoop;
+        out
+    }
+
     #[must_use]
     pub fn with_recursor(mut self, recursor: Arc<SafeRustRecursor>) -> Self {
+        self.dynamic_recursor
+            .store(Arc::new(Some(Arc::clone(&recursor))));
         self.recursor = Some(recursor);
         self
     }
@@ -130,9 +218,14 @@ impl ProtectiveDnsEngine {
         let (hdr, q) =
             parse_dns_query(query_wire).ok_or_else(|| "некорректный DNS-запрос".to_owned())?;
 
-        // 1. Pre-resolution блокировка домена по суффиксному FST/Radix
+        // 1. Pre-resolution блокировка домена по суффиксному FST/Radix (с учётом block_categories профиля)
         if policy.apply_ti_blocking
             && let Some(matched) = self.domain_filter.lookup(&q.qname)
+            && (policy.block_categories.is_empty()
+                || policy
+                    .block_categories
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&matched.category)))
         {
             let ede = if matched.category.eq_ignore_ascii_case("content") {
                 EDE_FILTERED
@@ -160,22 +253,22 @@ impl ProtectiveDnsEngine {
             });
         }
 
-        // 2. Raw L1 кэш + Singleflight к loopback Unbound (храним СТРОГО немутированный ответ!)
+        // 2. Raw L1 кэш + Singleflight к loopback Unbound (храним СТРОГО немутированный ответ,
+        // изолированный по флагам `DO` и `CD`, чтобы DO=0 и DO=1 клиенты не смешивали записи!)
         let cache_key = DnsCacheKey {
             qname: q.qname.clone(),
             qtype: q.qtype,
             qclass: q.qclass,
+            dnssec_do: extract_edns_do_bit(query_wire),
+            checking_disabled: (hdr.flags & DNS_FLAG_CD) != 0,
         };
         let raw_upstream = if let Some(hit) = self.l1_cache.get(&cache_key).await {
             hit
         } else {
-            let upstream_addr = self.upstream_unbound;
-            let recursor_opt = if self.cfg.recursor_engine == DnsRecursorEngine::HickoryRecursor {
-                self.recursor.clone()
-            } else {
-                None
-            };
+            let upstream_addr = **self.dynamic_upstream.load();
+            let recursor_opt = (**self.dynamic_recursor.load()).clone();
             let q_owned = query_wire.to_vec();
+            let qtype_for_cache = q.qtype;
             let cache_clone = Arc::clone(&self.l1_cache);
             let key_clone = cache_key.clone();
             self.singleflight
@@ -186,15 +279,28 @@ impl ProtectiveDnsEngine {
                         query_upstream_udp(upstream_addr, &q_owned).await?
                     };
                     // Кэшируем ТОЛЬКО успешные ответы (NOERROR / NXDOMAIN), никогда не кэшируя SERVFAIL / REFUSED!
+                    // Для негативных ответов (NXDOMAIN или NODATA, включая цепочки `CNAME -> NXDOMAIN/NODATA` по RFC 2308 §2.1/§2.2)
+                    // TTL берём строго из SOA Authority (ограниченный `min(soa_ttl, cname_ttl)`).
                     if let Some(rh) = parse_dns_header(&resp) {
                         let rcode = rh.flags & 0x000F;
                         if rcode == DNS_RCODE_NOERROR || rcode == DNS_RCODE_NXDOMAIN {
-                            let min_ttl = extract_response_answers(&resp)
-                                .iter()
-                                .map(|r| r.ttl)
-                                .min()
-                                .unwrap_or(60);
-                            cache_clone.insert(key_clone, resp.clone(), min_ttl).await;
+                            let parsed_answers = extract_response_answers(&resp);
+                            let answer_ttl = parsed_answers.iter().map(|r| r.ttl).min();
+                            let has_target_answer = qtype_for_cache == DNS_TYPE_CNAME
+                                || parsed_answers.iter().any(|r| r.rtype == qtype_for_cache);
+                            let is_negative = rcode == DNS_RCODE_NXDOMAIN
+                                || (rcode == DNS_RCODE_NOERROR && !has_target_answer);
+                            let cache_ttl = if is_negative {
+                                extract_negative_soa_ttl(&resp).map(|soa| {
+                                    let clamped = soa.clamp(5, 900);
+                                    answer_ttl.map_or(clamped, |at| clamped.min(at))
+                                })
+                            } else {
+                                answer_ttl
+                            };
+                            if let Some(ttl) = cache_ttl {
+                                cache_clone.insert(key_clone, resp.clone(), ttl).await;
+                            }
                         }
                     }
                     Ok(resp)
@@ -210,6 +316,11 @@ impl ProtectiveDnsEngine {
             for rr in &answers {
                 if let DnsAnswerData::Cname(target) = &rr.data
                     && let Some(matched) = self.domain_filter.lookup(target)
+                    && (policy.block_categories.is_empty()
+                        || policy
+                            .block_categories
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(&matched.category)))
                 {
                     let extra = format!("cname_cloak={} feed={}", target, matched.feed_id);
                     let resp = build_nxdomain_with_ede(query_wire, EDE_BLOCKED, &extra)
@@ -234,11 +345,14 @@ impl ProtectiveDnsEngine {
             }
         }
 
-        // 3b. rpz-ip проверка A/AAAA ответов
-        let ips_with_ttl = extract_ips_with_ttl(&answers);
+        // 3b. rpz-ip проверка A/AAAA ответов (строго по связной цепочке `q.qname -> CNAME* -> A/AAAA`)
+        let ips_with_ttl = extract_ips_with_ttl_for_qname(&q.qname, &answers);
         if policy.apply_ti_blocking {
+            let ti_cidrs = self.ti_blocked_cidrs.load();
             for &(ip, _) in &ips_with_ttl {
-                if policy.blocked_answer_cidrs.iter().any(|c| c.contains(&ip)) {
+                if policy.blocked_answer_cidrs.iter().any(|c| c.contains(&ip))
+                    || ti_cidrs.contains(ip)
+                {
                     let extra = format!("rpz-ip blocked {ip}");
                     let resp = build_nxdomain_with_ede(query_wire, EDE_BLOCKED, &extra)
                         .ok_or_else(|| "ошибка сборки NXDOMAIN+EDE".to_owned())?;
@@ -281,14 +395,14 @@ impl ProtectiveDnsEngine {
             && policy
                 .snoop_domains
                 .iter()
-                .any(|d| d.eq_ignore_ascii_case(&q.qname))
+                .any(|d| domain_matches_snoop_pattern(&q.qname, d))
         {
             let upd = DnsSnoopUpdate {
                 domain: q.qname.clone(),
                 ips_with_ttl: safe_snoop_ips,
             };
             if let Some(sink) = &self.snoop_sink {
-                sink(upd.clone());
+                sink(upd.clone()).await;
             }
             snoop_update = Some(upd);
         }
@@ -315,6 +429,38 @@ impl ProtectiveDnsEngine {
     }
 }
 
+fn build_recursor_for_cfg(
+    cfg: &DnsProxyConfig,
+    fallback_upstream: SocketAddr,
+) -> Option<Arc<SafeRustRecursor>> {
+    if cfg.recursor_engine == DnsRecursorEngine::HickoryRecursor {
+        let mut rcfg = cfg.rust_recursor.clone();
+        if rcfg.root_hints.is_empty() {
+            rcfg.root_hints.push(fallback_upstream);
+        }
+        Some(Arc::new(SafeRustRecursor::new(rcfg)))
+    } else {
+        None
+    }
+}
+
+/// Проверяет совпадение имени запроса `qname` с шаблоном `dns_snoop_ip`
+/// (поддерживает точное совпадение, суффикс поддомена, `*.example.com`, `.example.com`, trailing `.` и регистронезависимость).
+#[must_use]
+pub fn domain_matches_snoop_pattern(qname: &str, pattern: &str) -> bool {
+    let q = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(stripped) = p.strip_prefix("*.") {
+        p = stripped.to_owned();
+    } else if let Some(stripped) = p.strip_prefix('.') {
+        p = stripped.to_owned();
+    }
+    if q.is_empty() || p.is_empty() {
+        return false;
+    }
+    q == p || (q.len() > p.len() && q.ends_with(&p) && q.as_bytes()[q.len() - p.len() - 1] == b'.')
+}
+
 fn is_safe_dns_snoop_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -337,16 +483,10 @@ fn is_safe_dns_snoop_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn generate_random_txid() -> u16 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher as _, Hasher as _};
-    let mut h = RandomState::new().build_hasher();
-    h.write_u64(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64),
-    );
-    (h.finish() as u16).max(1)
+fn generate_random_txid() -> Result<u16, String> {
+    let mut buf = [0u8; 2];
+    aws_lc_rs::rand::fill(&mut buf).map_err(|_| "сбой CSPRNG при генерации DNS TXID".to_owned())?;
+    Ok(u16::from_be_bytes(buf))
 }
 
 async fn query_upstream_udp(upstream: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
@@ -363,7 +503,7 @@ async fn query_upstream_udp(upstream: SocketAddr, query: &[u8]) -> Result<Vec<u8
         .await
         .map_err(|e| format!("udp connect: {e}"))?;
 
-    let expected_txid = generate_random_txid();
+    let expected_txid = generate_random_txid()?;
     let outbound = rewrite_dns_txid(query, expected_txid);
     let expected_q = parse_dns_query(&outbound);
 
@@ -430,7 +570,8 @@ pub async fn serve_udp_dns(
         let pol_c = default_policy.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Ok(out) = eng_c.handle_query(&packet, peer.ip(), &pol_c).await {
+            let effective_pol = eng_c.policy_for_client(peer.ip(), &pol_c);
+            if let Ok(out) = eng_c.handle_query(&packet, peer.ip(), &effective_pol).await {
                 let _ = sock_c.send_to(&out.response_wire, peer).await;
             }
         });
@@ -451,10 +592,10 @@ pub async fn serve_tcp_dns(
             continue;
         };
         let eng = Arc::clone(&engine);
-        let pol = default_policy.clone();
+        let default_pol = default_policy.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_dns_stream(stream, peer.ip(), &eng, &pol).await;
+            let _ = handle_dns_stream(stream, peer.ip(), &eng, &default_pol).await;
         });
     }
 }
@@ -475,12 +616,12 @@ pub async fn serve_dot_tls13(
         };
         let acc = acceptor.clone();
         let eng = Arc::clone(&engine);
-        let pol = default_policy.clone();
+        let default_pol = default_policy.clone();
         tokio::spawn(async move {
             let _permit = permit;
             if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(5), acc.accept(tcp)).await
             {
-                let _ = handle_dns_stream(tls, peer.ip(), &eng, &pol).await;
+                let _ = handle_dns_stream(tls, peer.ip(), &eng, &default_pol).await;
             }
         });
     }
@@ -490,7 +631,7 @@ async fn handle_dns_stream<S>(
     mut stream: S,
     peer_ip: IpAddr,
     engine: &ProtectiveDnsEngine,
-    policy: &DnsClientPolicy,
+    default_policy: &DnsClientPolicy,
 ) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -513,7 +654,8 @@ where
         {
             break;
         }
-        if let Ok(out) = engine.handle_query(&query, peer_ip, policy).await {
+        let effective_pol = engine.policy_for_client(peer_ip, default_policy);
+        if let Ok(out) = engine.handle_query(&query, peer_ip, &effective_pol).await {
             let resp_len = u16::try_from(out.response_wire.len()).unwrap_or(0);
             let write_ok = tokio::time::timeout(io_timeout, async {
                 stream.write_all(&resp_len.to_be_bytes()).await?;

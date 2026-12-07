@@ -3,6 +3,7 @@
 pub mod crc32c;
 pub mod ebpf_rtt;
 pub mod heavy_keeper;
+pub mod iface_rates;
 pub mod metrics;
 pub mod ocsf_push_exporter;
 pub mod rings;
@@ -17,7 +18,12 @@ pub use ebpf_rtt::{
     decode_ebpf_rtt_record,
 };
 pub use heavy_keeper::{HeavyKeeperTopK, MAX_HEAVY_KEEPER_RAM_BYTES, TopKItem};
-pub use metrics::TelemetryMetricsSnapshot;
+pub use iface_rates::{
+    InterfaceCounterSnapshot, InterfaceRatePointDto, InterfaceRateTracker, InterfaceTelemetryDto,
+    MAX_IFACE_RATE_SAMPLES, MAX_TRACKED_INTERFACES, MIN_RATE_DELTA_MS,
+    collect_sysfs_interface_counters,
+};
+pub use metrics::{InterfacePrometheusMetric, TelemetryMetricsSnapshot};
 pub use ocsf_push_exporter::{
     DEFAULT_DIODE_FORCE_ROTATE_SECS, DEFAULT_DIODE_IO_TIMEOUT_SECS,
     MAX_DIODE_RESPONSE_HEADER_BYTES, MockCompanionBehavior, OcsfClassUid, OcsfDiodeConfig,
@@ -26,7 +32,7 @@ pub use ocsf_push_exporter::{
 };
 pub use rings::{
     AuditRing, AuditRingRecord, PrivacyMode, SecurityEvent, SecurityEventRing,
-    load_verified_audit_jsonl,
+    load_verified_audit_jsonl, parse_telemetry_datagram,
 };
 pub use sd_notify::{sd_notify, sd_notify_to};
 pub use split_path_tap::{
@@ -37,6 +43,7 @@ pub use spsc_queue::BoundedTelemetryQueue;
 pub use system_health::{
     CoreSoftirqStat, SystemHealthSnapshot, collect_system_health, compute_softirq_percent_delta,
     parse_proc_meminfo, parse_proc_stat_per_core, parse_psi_some_avg10_x100,
+    read_proc_conntrack_counts, read_proc_uptime_secs,
 };
 
 #[cfg(test)]
@@ -131,6 +138,12 @@ mod tests {
             community_id: raw_cid.clone(),
             verdict: "drop".to_owned(),
             rule_id: None,
+            reason: None,
+            sni: None,
+            alpn: None,
+            ja4: None,
+            ja4s: None,
+            ja4x: None,
         })?;
         let snap = sec_ring.snapshot();
         assert_ne!(snap[0].src_ip, raw_src);
@@ -401,5 +414,113 @@ mod tests {
             Err(TelemetryDiodeError::ForbiddenHeaderOrBody(_))
         ));
         assert!(exp_te.is_channel_lost());
+    }
+
+    #[test]
+    fn interface_rate_tracker_computes_bps_pps_debounces_and_bounds_ring() {
+        let mut tracker = InterfaceRateTracker::new();
+        let make_snap = |rx_b: u64, tx_b: u64, rx_p: u64, tx_p: u64| InterfaceCounterSnapshot {
+            name: "eth0".to_owned(),
+            ifindex: Some(2),
+            mac: "02:00:00:00:00:01".to_owned(),
+            operstate: "up".to_owned(),
+            carrier: Some(true),
+            speed_mbps: Some(1000),
+            duplex: Some("full".to_owned()),
+            mtu: Some(1500),
+            is_virtual: false,
+            rx_bytes: rx_b,
+            tx_bytes: tx_b,
+            rx_packets: rx_p,
+            tx_packets: tx_p,
+            rx_errors: 0,
+            tx_errors: 0,
+            rx_dropped: 1,
+            tx_dropped: 2,
+        };
+
+        // Первое наблюдение устанавливает базовую точку с 0 bps/pps
+        let first = tracker.ingest_snapshot(1_000, vec![make_snap(10_000, 5_000, 100, 50)]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].rx_bps, 0);
+        assert_eq!(first[0].history.len(), 1);
+
+        // Через 100 мс (< MIN_RATE_DELTA_MS) не добавляем зашумлённую точку
+        let debounced = tracker.ingest_snapshot(1_100, vec![make_snap(20_000, 10_000, 200, 100)]);
+        assert_eq!(debounced[0].history.len(), 1);
+        assert_eq!(debounced[0].rx_bps, 0);
+
+        // Через 1000 мс после первой точки (+100_000 Б RX = 800_000 bps, +250 pkt = 250 pps)
+        let second = tracker.ingest_snapshot(2_000, vec![make_snap(110_000, 55_000, 350, 150)]);
+        assert_eq!(second[0].rx_bps, 800_000);
+        assert_eq!(second[0].tx_bps, 400_000);
+        assert_eq!(second[0].rx_pps, 250);
+        assert_eq!(second[0].tx_pps, 100);
+        assert_eq!(second[0].history.len(), 2);
+
+        // Сброс счётчика вниз (counter reset) безопасно насыщается в 0 без underflow
+        let reset = tracker.ingest_snapshot(3_000, vec![make_snap(100, 50, 1, 1)]);
+        assert_eq!(reset[0].rx_bps, 0);
+        assert_eq!(reset[0].tx_bps, 0);
+
+        // Кольцо строго ограничено MAX_IFACE_RATE_SAMPLES (60)
+        for i in 4u64..80u64 {
+            let _ = tracker
+                .ingest_snapshot(i * 1_000, vec![make_snap(i * 1000, i * 500, i * 10, i * 5)]);
+        }
+        let latest = tracker.latest();
+        assert_eq!(latest[0].history.len(), MAX_IFACE_RATE_SAMPLES);
+
+        // Prometheus рендер включает conntrack, XDP, IPS, nftrace и метрики интерфейсов
+        let prom = TelemetryMetricsSnapshot {
+            active_revision: 4,
+            dropped_events_total: 2,
+            audit_entries_total: 9,
+            revoked_rules_total: 1,
+            commit_confirm_pending: false,
+            nftrace_active: true,
+            uptime_secs: 3600,
+            conntrack_entries: 420,
+            conntrack_max: 65536,
+            xdp_attached_interfaces: 2,
+            xdp_pass_packets_total: 9001,
+            xdp_drop_v4_packets_total: 12,
+            xdp_drop_v6_packets_total: 3,
+            ips_nfq_active: true,
+            ips_nfq_queues: 4,
+            interfaces: vec![InterfacePrometheusMetric {
+                name: "wan 0\"bad".to_owned(),
+                carrier_up: true,
+                rx_bytes: 1234,
+                tx_bytes: 5678,
+                rx_packets: 10,
+                tx_packets: 20,
+                rx_bps: 8000,
+                tx_bps: 4000,
+                rx_dropped: 1,
+                tx_dropped: 2,
+            }],
+        }
+        .render_prometheus();
+        assert!(prom.contains("firewall_nftrace_active 1"));
+        assert!(prom.contains("firewall_conntrack_entries 420"));
+        assert!(prom.contains("firewall_xdp_pass_packets_total 9001"));
+        assert!(prom.contains("firewall_ips_nfq_active 1"));
+        assert!(prom.contains("firewall_interface_rx_bps{interface=\"wan_0_bad\"} 8000"));
+        assert!(prom.contains("firewall_interface_dropped_total{interface=\"wan_0_bad\"} 3"));
+    }
+
+    #[test]
+    fn proc_uptime_and_conntrack_parsers_work() -> Result<(), std::io::Error> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("uptime"), "12345.67 98765.43\n")?;
+        let nf = dir.path().join("sys/net/netfilter");
+        std::fs::create_dir_all(&nf)?;
+        std::fs::write(nf.join("nf_conntrack_count"), "512\n")?;
+        std::fs::write(nf.join("nf_conntrack_max"), "131072\n")?;
+
+        assert_eq!(read_proc_uptime_secs(dir.path()), 12345);
+        assert_eq!(read_proc_conntrack_counts(dir.path()), (512, 131_072));
+        Ok(())
     }
 }

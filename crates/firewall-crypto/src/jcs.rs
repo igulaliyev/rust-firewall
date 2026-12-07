@@ -356,4 +356,13 @@ mod tests {
         assert!(text.contains("\"huge_u64\":18446744073709552000"));
         Ok(())
     }
+
+    #[test]
+    fn rfc8785_large_exponent_float_roundtrip_is_idempotent() -> Result<(), CryptoError> {
+        let input = b"666666666666666666616666666666666666666666666666666666166666666666\t\n";
+        let first = canonicalize_json_slice(input)?;
+        let second = canonicalize_json_slice(&first)?;
+        assert_eq!(second, first);
+        Ok(())
+    }
 }

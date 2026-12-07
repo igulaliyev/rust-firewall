@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use firewall_config::{
     AddressFamily, AddressObjectConfig, ClusterSharedConfig, IdentityObjectConfig, L4Proto,
@@ -15,6 +16,160 @@ use crate::error::{ValidationCode, ValidationError};
 
 /// Максимально допустимая глубина иерархии групп в `Object DAG`.
 pub const MAX_OBJECT_GROUP_DEPTH: usize = 4;
+
+/// Отсортированный и слитый (без пересечений) набор IPv4/IPv6 интервалов для поиска за `O(log N)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IpIntervalSet {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl IpIntervalSet {
+    /// Строит индекс из произвольного набора `IpNet` (CIDR) за `O(N log N)`.
+    #[must_use]
+    pub fn from_ip_nets<'a>(nets: impl IntoIterator<Item = &'a IpNet>) -> Self {
+        let mut raw_v4 = Vec::new();
+        let mut raw_v6 = Vec::new();
+        for net in nets {
+            match *net {
+                IpNet::V4(n4) => raw_v4.push((u32::from(n4.network()), u32::from(n4.broadcast()))),
+                IpNet::V6(n6) => {
+                    raw_v6.push((u128::from(n6.network()), u128::from(n6.broadcast())));
+                }
+            }
+        }
+        Self {
+            v4: merge_u32_intervals(raw_v4),
+            v6: merge_u128_intervals(raw_v6),
+        }
+    }
+
+    /// Строит индекс из разделённых IPv4/IPv6 CIDR и диапазонов `[start, end]`.
+    #[must_use]
+    pub fn from_cidrs_and_ranges(
+        v4_cidrs: &[Ipv4Net],
+        v4_ranges: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)],
+        v6_cidrs: &[Ipv6Net],
+        v6_ranges: &[(std::net::Ipv6Addr, std::net::Ipv6Addr)],
+    ) -> Self {
+        let mut raw_v4 = Vec::with_capacity(v4_cidrs.len().saturating_add(v4_ranges.len()));
+        for c in v4_cidrs {
+            raw_v4.push((u32::from(c.network()), u32::from(c.broadcast())));
+        }
+        for &(s, e) in v4_ranges {
+            let (si, ei) = (u32::from(s), u32::from(e));
+            if si <= ei {
+                raw_v4.push((si, ei));
+            }
+        }
+        let mut raw_v6 = Vec::with_capacity(v6_cidrs.len().saturating_add(v6_ranges.len()));
+        for c in v6_cidrs {
+            raw_v6.push((u128::from(c.network()), u128::from(c.broadcast())));
+        }
+        for &(s, e) in v6_ranges {
+            let (si, ei) = (u128::from(s), u128::from(e));
+            if si <= ei {
+                raw_v6.push((si, ei));
+            }
+        }
+        Self {
+            v4: merge_u32_intervals(raw_v4),
+            v6: merge_u128_intervals(raw_v6),
+        }
+    }
+
+    /// Проверяет, пуст ли индекс.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    /// Проверяет вхождение IP-адреса за `O(log N)`.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let target = u32::from(v4);
+                let idx = self.v4.partition_point(|&(start, _)| start <= target);
+                idx > 0 && target <= self.v4[idx - 1].1
+            }
+            IpAddr::V6(v6) => {
+                let target = u128::from(v6);
+                let idx = self.v6.partition_point(|&(start, _)| start <= target);
+                idx > 0 && target <= self.v6[idx - 1].1
+            }
+        }
+    }
+}
+
+fn merge_u32_intervals(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    raw.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+    for (s, e) in raw {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            if e > last.1 {
+                last.1 = e;
+            }
+            continue;
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn merge_u128_intervals(mut raw: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    raw.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(raw.len());
+    for (s, e) in raw {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            if e > last.1 {
+                last.1 = e;
+            }
+            continue;
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+#[derive(Default)]
+struct IntervalIndexCache(OnceLock<IpIntervalSet>);
+
+impl Clone for IntervalIndexCache {
+    fn clone(&self) -> Self {
+        let cell = OnceLock::new();
+        if let Some(existing) = self.0.get() {
+            let _ = cell.set(existing.clone());
+        }
+        Self(cell)
+    }
+}
+
+impl std::fmt::Debug for IntervalIndexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntervalIndexCache")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for IntervalIndexCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for IntervalIndexCache {}
 
 /// Скомпилированный адресный объект/группа с изоляцией IPv4 и IPv6 и стабильным именем сета.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +184,8 @@ pub struct CompiledAddressSet {
     pub v4_ranges: Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
     pub v6_ranges: Vec<(std::net::Ipv6Addr, std::net::Ipv6Addr)>,
     pub dynamic_empty_ok: bool,
+    #[serde(skip, default)]
+    interval_cache: IntervalIndexCache,
 }
 
 impl CompiledAddressSet {
@@ -41,25 +198,18 @@ impl CompiledAddressSet {
         }
     }
 
-    /// Проверяет попадание IP-адреса в скомпилированный набор.
+    /// Проверяет попадание IP-адреса в скомпилированный набор за `O(log N)` (лениво строит интервальный индекс).
     #[must_use]
     pub fn contains_ip(&self, ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => {
-                self.v4_cidrs.iter().any(|c| c.contains(&v4))
-                    || self
-                        .v4_ranges
-                        .iter()
-                        .any(|(start, end)| v4 >= *start && v4 <= *end)
-            }
-            IpAddr::V6(v6) => {
-                self.v6_cidrs.iter().any(|c| c.contains(&v6))
-                    || self
-                        .v6_ranges
-                        .iter()
-                        .any(|(start, end)| v6 >= *start && v6 <= *end)
-            }
-        }
+        let idx = self.interval_cache.0.get_or_init(|| {
+            IpIntervalSet::from_cidrs_and_ranges(
+                &self.v4_cidrs,
+                &self.v4_ranges,
+                &self.v6_cidrs,
+                &self.v6_ranges,
+            )
+        });
+        idx.contains(ip)
     }
 }
 
@@ -468,6 +618,7 @@ fn build_addr_set_from_object(a: &AddressObjectConfig) -> CompiledAddressSet {
         v4_ranges,
         v6_ranges,
         dynamic_empty_ok: a.dynamic_empty_ok,
+        interval_cache: IntervalIndexCache::default(),
     }
 }
 
@@ -487,13 +638,58 @@ fn expand_address_group(
         v4_ranges: Vec::new(),
         v6_ranges: Vec::new(),
         dynamic_empty_ok: false,
+        interval_cache: IntervalIndexCache::default(),
     };
     let mut seen_groups = BTreeSet::new();
-    collect_addr_members(group, addr_raw, group_raw, &mut seen_groups, &mut acc, 1);
+    collect_addr_members(
+        group,
+        addr_raw,
+        group_raw,
+        &mut seen_groups,
+        &mut acc,
+        1,
+        errors,
+    );
 
-    if let Some(selector) = &group.tag_selector {
-        let p = format!("groups.{}.tag_selector", group.id);
-        if group.max_entries == 0 || group.max_entries > 65_536 {
+    // Дедуплицируем накопленные CIDR и диапазоны из вложенных групп и `tag_selector`
+    acc.v4_cidrs.sort();
+    acc.v4_cidrs.dedup();
+    acc.v6_cidrs.sort();
+    acc.v6_cidrs.dedup();
+    acc.v4_ranges.sort();
+    acc.v4_ranges.dedup();
+    acc.v6_ranges.sort();
+    acc.v6_ranges.dedup();
+
+    let total = acc.v4_cidrs.len() + acc.v6_cidrs.len() + acc.v4_ranges.len() + acc.v6_ranges.len();
+    if group.max_entries > 0 && group.max_entries <= 65_536 && total > group.max_entries {
+        let p = format!("groups.{}.max_entries", group.id);
+        errors.push(ValidationError::new(
+            ValidationCode::ErrInvalidTagSelector,
+            &p,
+            format!(
+                "итоговый размер группы '{}' ({total}) превышает лимит max_entries={}",
+                group.id, group.max_entries
+            ),
+        ));
+    }
+
+    acc
+}
+
+fn apply_group_tag_selector(
+    group: &ObjectGroupConfig,
+    addr_raw: &BTreeMap<&str, &AddressObjectConfig>,
+    acc: &mut CompiledAddressSet,
+    errors: &mut Vec<ValidationError>,
+    report_errors: bool,
+) {
+    let Some(selector) = &group.tag_selector else {
+        return;
+    };
+    let p = format!("groups.{}.tag_selector", group.id);
+    if group.max_entries == 0 || group.max_entries > 65_536 {
+        if report_errors {
             errors.push(ValidationError::new(
                 ValidationCode::ErrInvalidTagSelector,
                 &p,
@@ -502,45 +698,47 @@ fn expand_address_group(
                     group.max_entries
                 ),
             ));
-        } else {
-            match parse_tag_selector(selector) {
-                Ok(ast) => {
-                    for a in addr_raw.values() {
-                        if eval_tag_selector(&ast, &a.tags) {
-                            let sub = build_addr_set_from_object(a);
-                            acc.v4_cidrs.extend(sub.v4_cidrs);
-                            acc.v6_cidrs.extend(sub.v6_cidrs);
-                            acc.v4_ranges.extend(sub.v4_ranges);
-                            acc.v6_ranges.extend(sub.v6_ranges);
-                        }
-                    }
-                    let total = acc.v4_cidrs.len()
-                        + acc.v6_cidrs.len()
-                        + acc.v4_ranges.len()
-                        + acc.v6_ranges.len();
-                    if total > group.max_entries {
-                        errors.push(ValidationError::new(
-                            ValidationCode::ErrInvalidTagSelector,
-                            &p,
-                            format!(
-                                "tag_selector '{}' вернул {total} элементов, что превышает лимит max_entries={}",
-                                selector, group.max_entries
-                            ),
-                        ));
-                    }
+        }
+        return;
+    }
+    match parse_tag_selector(selector) {
+        Ok(ast) => {
+            let mut local_count = 0usize;
+            for a in addr_raw.values() {
+                if eval_tag_selector(&ast, &a.tags) {
+                    let sub = build_addr_set_from_object(a);
+                    local_count += sub.v4_cidrs.len()
+                        + sub.v6_cidrs.len()
+                        + sub.v4_ranges.len()
+                        + sub.v6_ranges.len();
+                    acc.v4_cidrs.extend(sub.v4_cidrs);
+                    acc.v6_cidrs.extend(sub.v6_cidrs);
+                    acc.v4_ranges.extend(sub.v4_ranges);
+                    acc.v6_ranges.extend(sub.v6_ranges);
+                    acc.dynamic_empty_ok |= sub.dynamic_empty_ok;
                 }
-                Err(msg) => {
-                    errors.push(ValidationError::new(
-                        ValidationCode::ErrInvalidTagSelector,
-                        &p,
-                        msg,
-                    ));
-                }
+            }
+            if report_errors && local_count > group.max_entries {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrInvalidTagSelector,
+                    &p,
+                    format!(
+                        "tag_selector '{}' вернул {local_count} элементов, что превышает лимит max_entries={}",
+                        selector, group.max_entries
+                    ),
+                ));
+            }
+        }
+        Err(msg) => {
+            if report_errors {
+                errors.push(ValidationError::new(
+                    ValidationCode::ErrInvalidTagSelector,
+                    &p,
+                    msg,
+                ));
             }
         }
     }
-
-    acc
 }
 
 /// Проверяет корректность URI машинной идентичности `SPIFFE ID` (`spiffe://<trust-domain>/<path>`).
@@ -667,10 +865,15 @@ fn collect_addr_members(
     seen: &mut BTreeSet<String>,
     acc: &mut CompiledAddressSet,
     depth: usize,
+    errors: &mut Vec<ValidationError>,
 ) {
     if depth > MAX_OBJECT_GROUP_DEPTH || !seen.insert(group.id.clone()) {
         return;
     }
+    // Применяем `tag_selector` на каждом уровне DAG (включая вложенные дочерние группы!).
+    // Ошибки валидации `tag_selector` репортим только на корневом проходе (`depth == 1`),
+    // чтобы не дублировать ошибки для одной дочерней группы при её включении в несколько родителей.
+    apply_group_tag_selector(group, addr_raw, acc, errors, depth == 1);
     for m in &group.members {
         if let Some(a) = addr_raw.get(m.as_str()) {
             let sub = build_addr_set_from_object(a);
@@ -680,7 +883,7 @@ fn collect_addr_members(
             acc.v6_ranges.extend(sub.v6_ranges);
             acc.dynamic_empty_ok |= sub.dynamic_empty_ok;
         } else if let Some(g) = group_raw.get(m.as_str()) {
-            collect_addr_members(g, addr_raw, group_raw, seen, acc, depth + 1);
+            collect_addr_members(g, addr_raw, group_raw, seen, acc, depth + 1, errors);
         }
     }
 }

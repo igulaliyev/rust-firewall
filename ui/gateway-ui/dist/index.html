@@ -1,229 +1,208 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Rust Firewall — Локальная консоль управления (P2 Extensions)</title>
+  <title>Rust NGFW — Gateway Management Console</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Safety Chrome: Read-Only HA Standby Banner -->
-  <div id="standby-ro-banner" class="banner hidden">
-    <span><strong>HA STANDBY (READ-ONLY):</strong> узел находится в пассивном режиме. Любые изменения конфигурации заблокированы — переключитесь на Active-узел.</span>
-  </div>
-
-  <!-- Safety Chrome: Active Full-Payload PCAP Banner (DIAG-04) -->
-  <div id="pcap-full-banner" class="banner hidden">
-    <span><strong>ВНИМАНИЕ (DIAG-04):</strong> активен захват Full-Payload PCAP (причина: <strong id="pcap-banner-reason"></strong>, истекает: <strong id="pcap-banner-exp"></strong>)</span>
-    <div class="banner-actions">
-      <button id="btn-stop-full-pcap" type="button" class="btn-danger">Остановить Full-Payload</button>
+  <!-- Auth / OOBE Screen -->
+  <div id="auth-screen" class="auth-screen">
+    <div class="auth-theme-bar">
+      <button id="btn-auth-theme" type="button" class="btn btn-sm btn-secondary" title="Toggle light/dark theme">Dark theme</button>
     </div>
-  </div>
+    <div class="auth-shell">
+      <div class="auth-brand">
+        <div class="brand-emblem">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2L4 5v6c0 5.5 3.4 10.6 8 12 4.6-1.4 8-6.5 8-12V5l-8-3z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">Rust NGFW Appliance</h1>
+        </div>
+      </div>
 
-  <!-- Safety Chrome: Commit-Confirm Banner -->
-  <div id="commit-confirm-banner" class="banner hidden">
-    <span>Ожидает подтверждения коммит <strong id="pending-id"></strong> (осталось <strong id="pending-ttl"></strong> с)</span>
-    <div class="banner-actions">
-      <button id="btn-confirm" type="button" class="btn-primary">Подтвердить</button>
-      <button id="btn-rollback" type="button" class="btn-danger">Откатить</button>
-    </div>
-  </div>
+      <section class="auth-card">
+        <div class="auth-card-head">
+          <h2>Administrator Sign-In</h2>
+          <p class="muted">Authenticate with password + TOTP or a FIDO2 / WebAuthn hardware key</p>
+        </div>
 
-  <header class="topbar">
-    <h1>Rust NGFW (NFT / L7 IPS / eBPF XDP — P2 Appliance)</h1>
-    <div class="topbar-actions">
-      <div id="ha-role-badge" class="badge">HA: Active</div>
-      <div id="auth-status" class="badge">Не авторизован</div>
-      <button id="btn-logout" type="button" class="btn-secondary hidden">Выйти</button>
-    </div>
-  </header>
-
-  <main class="container">
-    <section id="auth-panel" class="card">
-      <h2>Вход / Первичная инициализация (OOBE + MFA + FIDO2)</h2>
-      <div class="grid-2">
-        <form id="bootstrap-form">
-          <h3>OOBE Bootstrap (одноразовый токен)</h3>
-          <label>Bootstrap токен: <input id="boot-token" type="password" required /></label>
-          <label>Новый пароль (мин. 12 симв.): <input id="boot-pass" type="password" required /></label>
-          <button type="submit" class="btn-primary">Инициализировать узел</button>
-        </form>
-        <form id="login-form">
-          <h3>Вход администратора (Пароль + TOTP)</h3>
-          <label>Пользователь: <input id="login-user" type="text" value="admin" required /></label>
-          <label>Пароль: <input id="login-pass" type="password" required /></label>
-          <label>Код TOTP (6 цифр): <input id="login-totp" type="text" pattern="[0-9]{6}" required /></label>
-          <div class="inline-form">
-            <button type="submit" class="btn-primary">Войти (Пароль + TOTP)</button>
-            <button id="btn-webauthn-login" type="button" class="btn-secondary">Войти по FIDO2 / WebAuthn</button>
+        <form id="login-form" class="form-stack" novalidate>
+          <div class="field">
+            <label class="field-label" for="login-user">Administrator Username</label>
+            <input id="login-user" class="input" type="text" value="admin" autocomplete="username" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="login-pass">Password</label>
+            <input id="login-pass" class="input" type="password" autocomplete="current-password" placeholder="••••••••••••" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="login-totp">One-Time TOTP Code (6 digits)</label>
+            <input id="login-totp" class="input input-mono" type="text" inputmode="numeric" maxlength="12" placeholder="000000" />
+          </div>
+          <div class="auth-actions">
+            <button id="btn-login-submit" type="button" class="btn btn-primary btn-lg">Sign In</button>
+            <button id="btn-webauthn-login" type="button" class="btn btn-secondary btn-lg">Sign In with FIDO2 / WebAuthn</button>
           </div>
         </form>
-      </div>
-      <p id="auth-msg" class="muted"></p>
-    </section>
 
-    <section id="console-panel" class="hidden">
-      <nav class="tabs">
-        <button data-tab="dashboard" type="button" class="tab active">Дашборд</button>
-        <button data-tab="policy" type="button" class="tab">Политика и NAT</button>
-        <button data-tab="drafts" type="button" class="tab">Multi-Draft и Four-Eyes</button>
-        <button data-tab="routing" type="button" class="tab">Multi-WAN, BIRD 2 и QoS</button>
-        <button data-tab="security" type="button" class="tab">IPS, TI и DNS</button>
-        <button data-tab="ha" type="button" class="tab">HA Кластер</button>
-        <button data-tab="monitor" type="button" class="tab">Live Monitor</button>
-        <button data-tab="p2" type="button" class="tab">P2 Расширения</button>
-        <button data-tab="simulator" type="button" class="tab">Симулятор</button>
-        <button data-tab="diag" type="button" class="tab">Диагностика и Бэкап</button>
-      </nav>
+        <div id="auth-msg" class="auth-notice hidden" role="status"></div>
+      </section>
 
-      <div id="tab-dashboard" class="card tab-content">
-        <h2>Состояние узла</h2>
-        <pre id="status-json"></pre>
-        <div class="inline-form">
-          <button id="btn-refresh" type="button" class="btn-secondary">Обновить</button>
-          <button id="btn-webauthn-register" type="button" class="btn-primary">Зарегистрировать FIDO2 ключ (WebAuthn)</button>
+      <details id="oobe-details" class="oobe-accordion hidden">
+        <summary class="oobe-summary">
+          <span>Initial Node Provisioning (OOBE Bootstrap)</span>
+          <span class="pill pill-neutral">One-time token</span>
+        </summary>
+        <div class="oobe-body">
+          <p id="oobe-intro-hint" class="muted">Used only on first appliance startup before an administrator account exists. The token is located in <code>bootstrap.token</code>.</p>
+          <form id="bootstrap-form" class="form-stack" novalidate>
+            <div class="field">
+              <label class="field-label" for="boot-token">One-Time Bootstrap Token</label>
+              <input id="boot-token" class="input input-mono" type="password" placeholder="Paste token from bootstrap.token" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="boot-pass">New Administrator Password (at least 12 characters)</label>
+              <input id="boot-pass" class="input" type="password" minlength="12" placeholder="Strong passphrase" />
+            </div>
+            <button id="btn-bootstrap-submit" type="button" class="btn btn-primary">Initialize Node &amp; Generate TOTP</button>
+          </form>
+          <div id="oobe-result" class="oobe-result hidden"></div>
         </div>
-        <div id="webauthn-reg-msg" class="muted"></div>
-        <h3>Поток событий (SSE)</h3>
-        <div id="sse-status" class="muted">Отключён</div>
-        <pre id="sse-log"></pre>
-      </div>
+      </details>
+    </div>
 
-      <div id="tab-policy" class="card tab-content hidden">
-        <h2>Постановка кандидата конфигурации (Commit-Confirm)</h2>
-        <form id="stage-form">
-          <label>Кандидат FirewallConfig (JSON):
-            <textarea id="stage-json" rows="8" placeholder='{"version":1,...}' required></textarea>
-          </label>
-          <label>Окно подтверждения (сек):
-            <input id="stage-ttl" type="number" min="5" max="3600" value="120" required />
-          </label>
-          <button type="submit" class="btn-primary mutating-btn">Применить с Commit-Confirm</button>
-        </form>
-        <h2>Мгновенный отзыв (CtRuleLabel / CIDR / Субъект)</h2>
-        <form id="revoke-form" class="inline-form">
-          <input id="revoke-uid" type="number" min="0" placeholder="rule_uid (опц.)" />
-          <input id="revoke-gen" type="number" min="1" placeholder="rule_gen (опц.)" />
-          <input id="revoke-cidr" type="text" placeholder="CIDR (напр. 203.0.113.5/32)" />
-          <input id="revoke-subject" type="text" placeholder="subject (напр. admin2)" />
-          <button type="submit" class="btn-danger mutating-btn">Отозвать немедленно</button>
-        </form>
-        <pre id="policy-msg"></pre>
-      </div>
+    <footer class="site-footer auth-footer" aria-label="Product and copyright">
+      <a class="footer-link" href="https://ngfw.prowid.com" target="_blank" rel="noopener noreferrer">Rust NGFW</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <span>Powered by <a class="footer-link" href="https://prowid.com" target="_blank" rel="noopener noreferrer">Prowid</a></span>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <span>&copy; <span class="js-copyright-years">2026</span></span>
+    </footer>
+  </div>
 
-      <div id="tab-drafts" class="card tab-content hidden">
-        <h2>Multi-Draft Staging (до 16 черновиков) и Асинхронный Four-Eyes (24ч)</h2>
-        <button id="btn-drafts-refresh" type="button" class="btn-secondary">Обновить список черновиков</button>
-        <pre id="drafts-list-out"></pre>
-        <form id="draft-save-form" class="grid-2">
-          <label>Draft ID: <input id="draft-id" value="d-enterprise-1" required /></label>
-          <label>Название: <input id="draft-name" value="P1 Policy Update" required /></label>
-          <label>If-Match ETag (опц.): <input id="draft-etag" placeholder='"d-1-..."' /></label>
-          <label>FirewallConfig JSON: <textarea id="draft-json" rows="5" required></textarea></label>
-          <button type="submit" class="btn-primary mutating-btn">Сохранить черновик</button>
-        </form>
-        <div class="inline-form">
-          <button id="btn-draft-diff" type="button" class="btn-secondary">Semantic Diff + Canary</button>
-          <button id="btn-draft-propose" type="button" class="btn-primary mutating-btn">Заморозить Four-Eyes (24ч)</button>
+  <!-- Main Admin Console Shell -->
+  <div id="console-shell" class="app-shell hidden">
+    <!-- Safety Chrome Emergency Banners -->
+    <div id="safety-banners" class="banner-stack">
+      <div id="standby-ro-banner" class="safety-banner banner-warn hidden">
+        <div class="banner-copy">
+          <strong>HA STANDBY (READ-ONLY):</strong>
+          <span>This node is in passive standby mode. Configuration changes are locked — switch to the Active node or use emergency Force-Promote.</span>
         </div>
-        <form id="draft-approve-form" class="inline-form">
-          <input id="fe-proposal-id" placeholder="proposal_id" required />
-          <input id="fe-action-hash" placeholder="action_hash_hex (SHA-256)" required />
-          <button type="submit" class="btn-primary mutating-btn">Утвердить (2-й администратор)</button>
-        </form>
-        <pre id="drafts-out"></pre>
-      </div>
-
-      <div id="tab-routing" class="card tab-content hidden">
-        <h2>Multi-WAN PBR, BIRD 2 (RFC 8212/9234), QoS (CAKE/HTB) и TX-Only Mirroring</h2>
-        <p class="muted">7-уровневая RPDB (pref 0, 100, 105, 200, 300, 400, 500), Hairpin NAT, RTPROT_FIREWALL=186, vrf-telemetry=251.</p>
-        <pre id="routing-summary"></pre>
-      </div>
-
-      <div id="tab-security" class="card tab-content hidden">
-        <h2>Двухконтурный IPS (L7 Guard + Suricata), Threat Intelligence и Protective DNS</h2>
-        <p class="muted">Контур 1: 0 caps (SCM_RIGHTS NFQUEUE), TLS 1.2/1.3, QUIC v1/v2, JA4/JA4S/JA4X, двусторонний Stream Bypass. DNS: Raw L1, NXDOMAIN + RFC 8914 EDE 15/17, ECH strip (AD=0).</p>
-        <pre id="security-summary"></pre>
-      </div>
-
-      <div id="tab-ha" class="card tab-content hidden">
-        <h2>Нативный Active/Passive HA Кластер (без VRRP/Keepalived)</h2>
-        <p class="muted">preempt: false, All-or-Nothing Sync Group, witness в vrf-mgmt, кадры синхронизации &lt;= 1360 Б, внешний userspace-кэш conntrack.</p>
-        <pre id="ha-summary"></pre>
-        <h3>Аварийный Force-Promote (Superadmin/BreakGlass + Step-Up FIDO2)</h3>
-        <form id="ha-force-promote-form" class="inline-form">
-          <input id="ha-promote-reason" type="text" placeholder="Причина инцидента (напр. DC-1 power loss)" required />
-          <button type="submit" class="btn-danger">Аварийный Force-Promote (FIDO2)</button>
-        </form>
-        <pre id="ha-promote-out"></pre>
-      </div>
-
-      <div id="tab-monitor" class="card tab-content hidden">
-        <h2>Live Monitor (HeavyKeeper Top-K в RAM &lt;= 48 МБ, Zero-Disk-Write, 204 Diode)</h2>
-        <canvas id="topk-canvas" width="640" height="220"></canvas>
-        <button id="btn-redraw-monitor" type="button" class="btn-secondary">Обновить график Top-K / SoftIRQ</button>
-        <pre id="monitor-metrics-out"></pre>
-      </div>
-
-      <div id="tab-p2" class="card tab-content hidden">
-        <h2>P2 Extensions: Bridge/SVI, VRF-Lite, Auth P2, Rust DNSSEC и eBPF/XDP</h2>
-        <p class="muted">Все модули P2 работают без shell/C-библиотек: table bridge (br_netfilter=0), VRF-Lite (1001..2000, RPDB pref 160/150), W3C DBSC + RFC 9449 DPoP + CTAP 2.3 ML-DSA-65 (-49), встроенный DNSSEC-рекурсор на aws-lc-rs и 2-поколенческий XDP/TC EDT/RTT/pwru.</p>
-        <div class="inline-form">
-          <button id="btn-p2-refresh" type="button" class="btn-secondary">Обновить P2 статус</button>
-          <button id="btn-p2-dbsc-challenge" type="button" class="btn-primary">Запросить W3C DBSC Challenge</button>
+        <div class="banner-actions">
+          <button id="btn-jump-ha" type="button" class="btn btn-sm btn-secondary">Open HA Cluster</button>
         </div>
-        <h3>1. VLAN-aware Bridge/SVI, DAI, DHCP Snooping и mstpd</h3>
-        <pre id="p2-bridge-summary"></pre>
-        <h3>2. Multi-Tenant VRF-Lite и BGP FlowSpec RX</h3>
-        <pre id="p2-vrf-summary"></pre>
-        <h3>3. Auth P2 (DBSC / DPoP / CTAP 2.3 ML-DSA-65) и Safe-Rust DNSSEC Recursor</h3>
-        <pre id="p2-auth-dns-summary"></pre>
-        <h3>4. eBPF / XDP Early Filter, TC EDT (sch_fq), TC RTT (pref 250) и pwru (&lt;= 30с)</h3>
-        <pre id="p2-ebpf-summary"></pre>
-        <pre id="p2-action-out"></pre>
       </div>
 
-      <div id="tab-simulator" class="card tab-content hidden">
-        <h2>Packet Flow Simulator (Multi-WAN + Posture + Revocation)</h2>
-        <form id="sim-form" class="grid-2">
-          <label>Src IP: <input id="sim-src" value="10.0.0.10" required /></label>
-          <label>Dst IP: <input id="sim-dst" value="198.51.100.100" required /></label>
-          <label>Dst Port: <input id="sim-dport" type="number" min="1" max="65535" value="443" /></label>
-          <label>Ingress iface: <input id="sim-iif" value="lan0" required /></label>
-          <button type="submit" class="btn-primary">Симулировать</button>
-        </form>
-        <pre id="sim-out"></pre>
-      </div>
-
-      <div id="tab-diag" class="card tab-content hidden">
-        <h2>Диагностика (Filter AST, Headers-Only / Full-Payload PCAP) и PQC DR Бэкап</h2>
-        <div class="inline-form">
-          <button id="btn-diag" type="button" class="btn-secondary">Санитизированный Diag Bundle</button>
-          <button id="btn-pcap-banner" type="button" class="btn-secondary">Проверить статус PCAP (DIAG-04)</button>
+      <div id="pcap-full-banner" class="safety-banner banner-danger hidden">
+        <div class="banner-copy">
+          <strong>DIAG-04 FULL-PAYLOAD PCAP ACTIVE:</strong>
+          <span>Incident: <strong id="pcap-banner-reason">—</strong> · Expires: <strong id="pcap-banner-exp">—</strong></span>
         </div>
-        <h3>Активация Full-Payload PCAP (&lt;= 384 МиБ, Step-Up FIDO2 + Incident Reason)</h3>
-        <form id="full-pcap-form" class="inline-form">
-          <input id="pcap-reason" type="text" placeholder="Номер инцидента (напр. INC-2026-042)" required />
-          <label><input id="pcap-fido2" type="checkbox" /> FIDO2 Step-Up подтверждён</label>
-          <button type="submit" class="btn-danger mutating-btn">Включить Full-Payload</button>
-        </form>
-        <h3>Безопасный Filter AST (без regex и без сырого BPF)</h3>
-        <form id="ast-form" class="inline-form">
-          <input id="ast-src-cidr" type="text" value="10.0.0.0/8" placeholder="Src CIDR" />
-          <input id="ast-dst-port" type="number" value="443" placeholder="Dst Port" />
-          <input id="ast-sni" type="text" value="example.com" placeholder="SNI Suffix" />
-          <button type="submit" class="btn-secondary">Сформировать JSON AST</button>
-        </form>
-        <pre id="diag-out"></pre>
-        <h3>Экспорт постквантового DR-бэкапа (age1pq1)</h3>
-        <form id="backup-form" class="inline-form">
-          <input id="backup-recipient" type="text" placeholder="age1pq1..." required />
-          <button type="submit" class="btn-primary">Экспортировать PQC DR-бэкап</button>
-        </form>
-        <pre id="backup-out"></pre>
+        <div class="banner-actions">
+          <button id="btn-stop-full-pcap" type="button" class="btn btn-sm btn-danger">Stop Capture</button>
+        </div>
       </div>
-    </section>
-  </main>
+
+      <div id="commit-confirm-banner" class="safety-banner banner-commit hidden">
+        <div class="banner-copy">
+          <strong>AWAITING COMMIT-CONFIRM:</strong>
+          <span>Commit <code id="pending-id">—</code> will automatically roll back in <strong id="pending-ttl">0</strong>s unless confirmed.</span>
+        </div>
+        <div class="banner-actions">
+          <button id="btn-confirm" type="button" class="btn btn-sm btn-success">Confirm Commit</button>
+          <button id="btn-confirm-golden" type="button" class="btn btn-sm btn-primary">Confirm + Golden</button>
+          <button id="btn-rollback" type="button" class="btn btn-sm btn-danger">Roll Back Now</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="shell-body">
+      <!-- Left Sidebar Navigation -->
+      <aside class="sidebar" aria-label="Console navigation">
+        <div class="sidebar-brand">
+          <div class="brand-emblem brand-emblem-sm">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2L4 5v6c0 5.5 3.4 10.6 8 12 4.6-1.4 8-6.5 8-12V5l-8-3z"></path>
+              <path d="M9 12l2 2 4-4"></path>
+            </svg>
+          </div>
+          <div class="sidebar-brand-text">
+            <div class="sidebar-title">Rust NGFW</div>
+            <div id="sidebar-node-id" class="sidebar-sub">gw-node</div>
+          </div>
+        </div>
+
+        <nav id="sidebar-nav" class="sidebar-nav"></nav>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-status-row">
+            <span id="sse-dot" class="status-dot dot-offline"></span>
+            <span id="sse-status-label" class="sidebar-status-text">SSE offline</span>
+          </div>
+          <button id="btn-low-bw" type="button" class="btn btn-ghost btn-sm btn-block">Low-BW Mode: Off</button>
+        </div>
+      </aside>
+
+      <!-- Right Main Column -->
+      <div class="main-col">
+        <!-- Sticky Top Safety Chrome Header -->
+        <header class="topbar">
+          <div class="topbar-left">
+            <div class="topbar-meta">
+              <span id="top-rev-badge" class="pill pill-mono">Rev #0</span>
+              <span id="top-slot-badge" class="pill pill-neutral">Slot A</span>
+              <span id="top-ha-badge" class="pill pill-success">HA: Active</span>
+              <span id="top-profile-badge" class="pill pill-purple">Branch</span>
+              <span id="top-mock-badge" class="pill pill-warn hidden" title="Sandbox mock dataplane active (FW_DEV_MOCK_DATAPLANE=1)">MOCK DATAPLANE</span>
+            </div>
+            <div id="candidate-bar" class="candidate-bar">
+              <span id="candidate-status" class="candidate-status">Candidate synchronized</span>
+              <button id="btn-top-validate" type="button" class="btn btn-sm btn-secondary">Validate</button>
+              <button id="btn-top-save-draft" type="button" class="btn btn-sm btn-secondary mutating-btn">Save Draft</button>
+              <button id="btn-top-apply" type="button" class="btn btn-sm btn-primary mutating-btn">Apply (Commit-Confirm)</button>
+              <button id="btn-top-reset" type="button" class="btn btn-sm btn-ghost hidden">Discard</button>
+            </div>
+          </div>
+
+          <div class="topbar-right">
+            <button id="btn-theme-toggle" type="button" class="btn btn-sm btn-ghost" title="Toggle light / dark theme">Dark</button>
+            <button id="btn-cmd-palette" type="button" class="btn btn-sm btn-ghost" title="Quick search (Ctrl+K)">
+              <span>Search</span>
+              <kbd class="kbd">Ctrl+K</kbd>
+            </button>
+            <button id="btn-emergency-revoke" type="button" class="btn btn-sm btn-danger-outline mutating-btn">Emergency Revoke</button>
+            <div class="user-chip">
+              <span id="top-user-name" class="user-chip-name">admin</span>
+              <span id="top-user-role" class="pill pill-primary">superadmin</span>
+            </div>
+            <button id="btn-logout" type="button" class="btn btn-sm btn-ghost">Sign Out</button>
+          </div>
+        </header>
+
+        <!-- Dynamic Active Section Workspace -->
+        <main id="workspace-root" class="workspace"></main>
+
+        <!-- Console Footer -->
+        <footer class="site-footer console-footer" aria-label="Product and copyright">
+          <a class="footer-link" href="https://ngfw.prowid.com" target="_blank" rel="noopener noreferrer">Rust NGFW</a>
+          <span class="footer-sep" aria-hidden="true">·</span>
+          <span>Powered by <a class="footer-link" href="https://prowid.com" target="_blank" rel="noopener noreferrer">Prowid</a></span>
+          <span class="footer-sep" aria-hidden="true">·</span>
+          <span>&copy; <span class="js-copyright-years">2026</span></span>
+        </footer>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Modal Host & Toast Stack -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script type="module" src="/app.js"></script>
 </body>

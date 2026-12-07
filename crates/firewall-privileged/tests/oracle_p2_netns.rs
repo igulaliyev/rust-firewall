@@ -226,6 +226,7 @@ fn build_p2_lab_config() -> FirewallConfig {
 
     cfg.cluster_shared.rules.push(RuleConfig {
         id: "allow-ta-to-shared-svc".to_owned(),
+        enabled: true,
         uid: Some(501),
         chain: RuleChain::Forward,
         family: AddressFamily::Ipv4,

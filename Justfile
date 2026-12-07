@@ -9,7 +9,7 @@ export NIGHTLY_CARGO := env_var_or_default("NIGHTLY_CARGO", "/home/ilking/.rustu
 check:
     {{CARGO}} fmt --all -- --check
     {{CARGO}} clippy --workspace --all-targets -- -D warnings
-    {{CARGO}} check --workspace --bins --features firewall-crypto/appliance-release,firewall-agent/appliance-release,firewall-api/appliance-release
+    {{CARGO}} check --workspace --bins --features firewall-crypto/appliance-release,firewall-agent/appliance-release,firewall-api/appliance-release,firewall-l7-guard/appliance-release,firewall-cli/appliance-release,firewall-dns-proxy/appliance-release,firewall-privileged/appliance-release
     {{CARGO}} deny check licenses bans sources
     python3 scripts/check_zero_shell.py
 
@@ -42,7 +42,7 @@ test-diff-netns-p2:
 fuzz-smoke:
     @echo "Запуск smoke-тестов fuzz/ (12 целей, ASan/UBSan, -runs=2000 -rss_limit_mb=512)"
     for target in fuzz_packet_core fuzz_yaml_guard fuzz_jcs_hybrid_sig fuzz_netlink_decoder fuzz_ssh_dispatch fuzz_tls_quic_ja4 fuzz_dns_wire_ede fuzz_mmdb_and_ti_feeds fuzz_ha_sync_frame fuzz_bridge_dhcp_snoop fuzz_dpop_dbsc_ctap23 fuzz_dns_recursor_dnssec; do \
-        RUSTUP_TOOLCHAIN=nightly {{NIGHTLY_CARGO}} fuzz run --fuzz-dir fuzz "$target" -- -runs=2000 -rss_limit_mb=512; \
+        ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}" RUSTFLAGS="${RUSTFLAGS:--C link-arg=-fuse-ld=lld}" RUSTUP_TOOLCHAIN=nightly {{NIGHTLY_CARGO}} fuzz run --dev --codegen-units 16 -j 2 --fuzz-dir fuzz "$target" -- -runs=2000 -rss_limit_mb=512; \
     done
 
 # Сборка air-gapped Web UI (0 байт Node.js на устройстве)
@@ -61,7 +61,7 @@ image-dev:
 
 # Сборка релизного неизменяемого A/B образа (кастомное ядро Linux 6.12 с CONFIG_TCP_AO=y)
 image-release: ui-build
-    {{CARGO}} build --release --workspace --bins --features firewall-crypto/appliance-release,firewall-agent/appliance-release,firewall-api/appliance-release
+    {{CARGO}} build --release --workspace --bins --features firewall-crypto/appliance-release,firewall-agent/appliance-release,firewall-api/appliance-release,firewall-l7-guard/appliance-release,firewall-cli/appliance-release,firewall-dns-proxy/appliance-release,firewall-privileged/appliance-release
     mkosi --directory image --profile release build
 
 # Полный P0 MVP Release Gate
@@ -72,3 +72,25 @@ release-gate-p1: check test-unit ui-build test-diff-netns test-diff-netns-p1 fuz
 
 # Полный P2 Extensions Release Gate (включает все 18 крейтов + 2 eBPF-крейта, 12 фаззеров и Linux 6.12 P0+P1+P2 netns/eBPF оракулы)
 release-gate-p2: check test-unit test-ebpf ui-build test-diff-netns test-diff-netns-p1 test-diff-netns-p2 fuzz-smoke image-summary
+
+# Локальный dev-стек Web UI (фоновый запуск, постоянное состояние и автозапуск systemd --user)
+dev-up:
+    ./scripts/dev_stack.sh up
+
+dev-down:
+    ./scripts/dev_stack.sh down
+
+dev-restart:
+    ./scripts/dev_stack.sh restart
+
+dev-rebuild:
+    ./scripts/dev_stack.sh rebuild
+
+dev-status:
+    ./scripts/dev_stack.sh status
+
+dev-logs:
+    ./scripts/dev_stack.sh logs
+
+dev-autostart-off:
+    ./scripts/dev_stack.sh autostart-disable

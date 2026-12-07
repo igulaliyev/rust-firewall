@@ -7,13 +7,13 @@ Before=boot-complete.target
 Type=oneshot
 User=root
 Group=_fwctrl
-ExecStart=/usr/bin/firewall-cli update-health-check --esp-loader-dir /boot/loader/entries
+ExecStart=/usr/bin/firewall-cli update-health-check --esp-loader-dir /efi
 CapabilityBoundingSet=CAP_DAC_OVERRIDE
 AmbientCapabilities=CAP_DAC_OVERRIDE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/firewall /boot/loader/entries /run/firewall
+ReadWritePaths=/var/lib/firewall /efi /run/firewall
 
 [Install]
 WantedBy=boot-complete.target

@@ -2,25 +2,28 @@
 Description=Rust Firewall Privileged Netlink & Sysctl Broker
 DefaultDependencies=no
 Conflicts=nftables.service
-Before=network-pre.target firewall-agent.service
-After=local-fs.target
+Before=network-pre.target firewall-agent.service firewall-ha.service firewall-dns-proxy.service
+Wants=systemd-tmpfiles-setup.service
+After=local-fs.target systemd-tmpfiles-setup.service
 
 [Service]
 Type=notify
 User=root
 Group=_fwctrl
+SupplementaryGroups=_fwha _fwl7 _fwdns
 UMask=0007
 ExecStart=/usr/bin/firewall-privileged
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 RuntimeDirectory=firewall
-RuntimeDirectoryMode=0770
+RuntimeDirectoryMode=1770
 RuntimeDirectoryPreserve=yes
-SystemCallFilter=@system-service @network-io
+ReadWritePaths=-/run/firewall-ha-ipc -/run/firewall-l7-guard -/run/firewall-dns-ipc -/run/firewall-config -/run/bird -/run/kea -/var/run
+SystemCallFilter=@system-service @network-io bpf
 Restart=always
 RestartSec=1
 

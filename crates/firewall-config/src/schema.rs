@@ -1,14 +1,16 @@
 //! Декларативная схема конфигурации с HA-ready разделением `cluster_shared` и `node_local`.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::p1_schema::{
-    BondConfig, DynamicRoutingConfig, ErspanConfig, FlowtableConfig, HaClusterConfig, IpsConfig,
-    MirroringConfig, MultiWanRoutingConfig, ProxyNeighborConfig, QosConfig, StormControlConfig,
-    TelemetryAnalyticsConfig, TiDnsConfig, WireguardConfig, XdrPostureConfig,
+    BondConfig, DhcpRelayConfig, DynamicRoutingConfig, ErspanConfig, FlowtableConfig,
+    HaClusterConfig, IpsConfig, IpsecConfig, MirroringConfig, MultiWanRoutingConfig, NtpConfig,
+    ProxyNeighborConfig, QosConfig, StormControlConfig, TelemetryAnalyticsConfig, TiDnsConfig,
+    WireguardConfig, XdrPostureConfig,
 };
 use crate::p2_schema::{
     BridgeProfileConfig, EbpfAccelerationConfig, FlowSpecRuleConfig, InterVrfLeakRouteConfig,
@@ -127,6 +129,12 @@ pub struct ClusterSharedConfig {
     pub xdr_posture: XdrPostureConfig,
     #[serde(default)]
     pub ha: HaClusterConfig,
+    #[serde(default)]
+    pub ipsec: IpsecConfig,
+    #[serde(default)]
+    pub ntp: NtpConfig,
+    #[serde(default)]
+    pub dhcp_relay: DhcpRelayConfig,
     // ---- Расширения P2 ----
     #[serde(default)]
     pub bridge_profiles: Vec<BridgeProfileConfig>,
@@ -538,6 +546,8 @@ pub struct HairpinConfig {
 #[serde(deny_unknown_fields)]
 pub struct DnatRuleConfig {
     pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub ingress_zone: String,
     #[serde(default)]
     pub ingress_interface: Option<String>,
@@ -555,6 +565,8 @@ pub struct DnatRuleConfig {
 #[serde(deny_unknown_fields)]
 pub struct OneToOneNatConfig {
     pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub external_interface: String,
     pub external_ip: IpAddr,
     pub internal_ip: IpAddr,
@@ -575,6 +587,8 @@ pub enum SnatMode {
 #[serde(deny_unknown_fields)]
 pub struct SnatRuleConfig {
     pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub ingress_zones: Vec<String>,
     pub egress_zone: String,
@@ -654,6 +668,8 @@ pub enum EndpointMatch {
 #[serde(deny_unknown_fields)]
 pub struct RuleConfig {
     pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Стабильный числовой UID правила для 128-бит `ct label`.
     #[serde(default)]
     pub uid: Option<u32>,
@@ -761,6 +777,15 @@ pub struct WebPortalConfig {
     pub allowed_cidrs: Vec<IpNet>,
     #[serde(default)]
     pub auth_profile: WebAuthProfile,
+    /// Разрешённые доверенные Origins для WebAuthn / DPoP / CSRF (вместо слепого доверия заголовку `Host`).
+    #[serde(default)]
+    pub expected_origins: Vec<String>,
+    /// Белый список аппаратных FIDO2 AAGUID (32 hex-символа или UUID с дефисами).
+    #[serde(default)]
+    pub allowed_aaguids: Vec<String>,
+    /// Доверенные корневые сертификаты производителей FIDO2/WebAuthn токенов (FIDO MDS Root CA в PEM или Base64 DER).
+    #[serde(default)]
+    pub trusted_attestation_roots: Vec<String>,
 }
 
 const fn default_web_port() -> u16 {
@@ -774,6 +799,9 @@ impl Default for WebPortalConfig {
             port: default_web_port(),
             allowed_cidrs: vec![],
             auth_profile: WebAuthProfile::StrictMtlsFido2,
+            expected_origins: vec![],
+            allowed_aaguids: vec![],
+            trusted_attestation_roots: vec![],
         }
     }
 }
@@ -986,6 +1014,9 @@ pub fn empty_test_config(node_id: &str, cluster_id: &str) -> FirewallConfig {
             telemetry: TelemetryAnalyticsConfig::default(),
             xdr_posture: XdrPostureConfig::default(),
             ha: HaClusterConfig::default(),
+            ipsec: IpsecConfig::default(),
+            ntp: NtpConfig::default(),
+            dhcp_relay: DhcpRelayConfig::default(),
             bridge_profiles: Vec::new(),
             tenant_vrfs: Vec::new(),
             inter_vrf_leaks: Vec::new(),
@@ -1005,4 +1036,348 @@ pub const fn loopback_v4() -> Ipv4Addr {
 #[must_use]
 pub const fn loopback_v6() -> Ipv6Addr {
     Ipv6Addr::LOCALHOST
+}
+
+/// Декларативная карта перепривязки интерфейсов и узла при RMA/DR-восстановлении резервной копии.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrNicRemapSpec {
+    /// Переименование интерфейсов `old_name -> new_name` (однопроходная подстановка, безопасно для swap).
+    #[serde(default)]
+    pub rename_interfaces: BTreeMap<String, String>,
+    /// Переопределение `pci_or_mac_match` по имени интерфейса (`Some("aa:bb:...")` или `None` для очистки).
+    #[serde(default)]
+    pub pci_or_mac_overrides: BTreeMap<String, Option<String>>,
+    /// Новое имя узла `node_local.node_id` при восстановлении на RMA-оборудование.
+    #[serde(default)]
+    pub override_node_id: Option<String>,
+}
+
+/// Применяет карту `DrNicRemapSpec` ко всем ссылкам на интерфейсы и `node_id` в конфигурации.
+pub fn apply_dr_nic_remap(cfg: &mut FirewallConfig, spec: &DrNicRemapSpec) {
+    if let Some(new_node_id) = spec
+        .override_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.node_local.node_id = new_node_id.to_owned();
+    }
+
+    let map_name = |name: &mut String| {
+        if let Some(mapped) = spec.rename_interfaces.get(name.as_str()) {
+            let trimmed = mapped.trim();
+            if !trimmed.is_empty() {
+                *name = trimmed.to_owned();
+            }
+        }
+    };
+    let map_opt = |opt: &mut Option<String>| {
+        if let Some(name) = opt.as_mut() {
+            map_name(name);
+        }
+    };
+    let map_vec = |items: &mut Vec<String>| {
+        for item in items.iter_mut() {
+            map_name(item);
+        }
+    };
+
+    for iface in &mut cfg.node_local.interfaces {
+        let old_name = iface.name.clone();
+        map_name(&mut iface.name);
+        map_opt(&mut iface.parent);
+        map_opt(&mut iface.master_vrf);
+        map_opt(&mut iface.master_bridge);
+        if let Some(bond) = iface.bond.as_mut() {
+            map_vec(&mut bond.slaves);
+        }
+        if let Some(wg) = iface.wireguard.as_mut() {
+            map_opt(&mut wg.egress_wan_interface);
+        }
+        if let Some(erspan) = iface.erspan.as_mut() {
+            map_name(&mut erspan.egress_interface);
+        }
+        if let Some(override_match) = spec
+            .pci_or_mac_overrides
+            .get(&iface.name)
+            .or_else(|| spec.pci_or_mac_overrides.get(&old_name))
+        {
+            iface.pci_or_mac_match = override_match
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+    }
+
+    for route in &mut cfg.node_local.static_routes {
+        map_name(&mut route.interface);
+    }
+
+    for pool in &mut cfg.cluster_shared.routed_nat_pools {
+        map_name(&mut pool.interface);
+    }
+    for dnat in &mut cfg.cluster_shared.nat.dnat {
+        map_opt(&mut dnat.ingress_interface);
+        if let ExternalDestSelector::InterfaceIp(ref mut name) = dnat.original_destination {
+            map_name(name);
+        }
+    }
+    for one in &mut cfg.cluster_shared.nat.one_to_one {
+        map_name(&mut one.external_interface);
+    }
+    for snat in &mut cfg.cluster_shared.nat.snat {
+        map_opt(&mut snat.egress_interface);
+    }
+    for rule in &mut cfg.cluster_shared.rules {
+        map_opt(&mut rule.ingress_interface);
+        map_opt(&mut rule.egress_interface);
+        map_opt(&mut rule.prefix_from_interface);
+    }
+
+    map_name(&mut cfg.cluster_shared.management_auth.listen_vrf);
+
+    for gw in &mut cfg.cluster_shared.routing.gateways {
+        map_name(&mut gw.interface);
+    }
+    if let Some(dr) = cfg.cluster_shared.dynamic_routing.as_mut() {
+        for v in &mut dr.rpki.validators {
+            map_name(&mut v.vrf);
+        }
+        for n in &mut dr.bgp.neighbors {
+            map_name(&mut n.interface);
+        }
+        for area in &mut dr.ospf.areas {
+            for oi in &mut area.interfaces {
+                map_name(&mut oi.name);
+            }
+        }
+        map_vec(&mut dr.allowed_tenant_vrfs);
+    }
+    for q in &mut cfg.cluster_shared.qos.interfaces {
+        map_name(&mut q.interface);
+    }
+    for dest in &mut cfg.cluster_shared.mirroring.destinations {
+        map_opt(&mut dest.interface);
+        map_opt(&mut dest.parent);
+        if let Some(erspan) = dest.erspan.as_mut() {
+            map_name(&mut erspan.egress_interface);
+        }
+    }
+    for session in &mut cfg.cluster_shared.mirroring.sessions {
+        for src in &mut session.sources {
+            map_name(&mut src.interface);
+        }
+    }
+    for sc in &mut cfg.cluster_shared.l2_storm_control.interfaces {
+        map_name(&mut sc.interface);
+    }
+    map_vec(&mut cfg.cluster_shared.flowtable.devices);
+    map_name(&mut cfg.cluster_shared.telemetry.push_export.vrf);
+    map_name(&mut cfg.cluster_shared.xdr_posture.pull_vrf);
+    map_name(&mut cfg.cluster_shared.ha.sync_interface);
+    for tunnel in &mut cfg.cluster_shared.ipsec.tunnels {
+        map_name(&mut tunnel.xfrm_interface);
+    }
+    map_name(&mut cfg.cluster_shared.ntp.vrf);
+    map_vec(&mut cfg.cluster_shared.dhcp_relay.downstream_interfaces);
+    for bp in &mut cfg.cluster_shared.bridge_profiles {
+        map_name(&mut bp.bridge);
+        for port in &mut bp.ports {
+            map_name(&mut port.name);
+        }
+        for binding in &mut bp.static_bindings {
+            map_name(&mut binding.port);
+        }
+    }
+    for vrf in &mut cfg.cluster_shared.tenant_vrfs {
+        map_name(&mut vrf.name);
+        map_vec(&mut vrf.interfaces);
+    }
+    for leak in &mut cfg.cluster_shared.inter_vrf_leaks {
+        map_name(&mut leak.from_vrf);
+        map_name(&mut leak.to_vrf);
+    }
+    map_vec(&mut cfg.cluster_shared.ebpf.xdp_interfaces);
+    map_vec(&mut cfg.cluster_shared.ebpf.tc_rtt_interfaces);
+}
+
+#[cfg(test)]
+mod dr_remap_tests {
+    use super::*;
+    use crate::p1_schema::{
+        BgpNeighborConfig, DynamicRoutingConfig, OspfAreaConfig, OspfInterfaceConfig,
+        QosInterfaceConfig, StormControlInterfaceConfig, WanGatewayConfig,
+    };
+
+    #[test]
+    fn dr_nic_remap_rewrites_all_interface_references_and_overrides_mac_and_node_id() {
+        let mut cfg = empty_test_config("old-node", "prod-cluster");
+        cfg.node_local.interfaces.push(InterfaceConfig {
+            name: "eth0".to_owned(),
+            kind: InterfaceKind::Physical,
+            pci_or_mac_match: Some("00:11:22:33:44:55".to_owned()),
+            ..InterfaceConfig::default()
+        });
+        cfg.node_local.interfaces.push(InterfaceConfig {
+            name: "eth0.10".to_owned(),
+            kind: InterfaceKind::Vlan8021q,
+            parent: Some("eth0".to_owned()),
+            vlan_id: Some(10),
+            ..InterfaceConfig::default()
+        });
+        cfg.node_local.static_routes.push(StaticRouteConfig {
+            destination: "0.0.0.0/0".parse().ok().unwrap_or_else(|| unreachable!()),
+            gateway: None,
+            interface: "eth0".to_owned(),
+            table_id: None,
+            metric: 100,
+        });
+        cfg.cluster_shared.nat.dnat.push(DnatRuleConfig {
+            id: "dnat-1".to_owned(),
+            enabled: true,
+            ingress_zone: "wan".to_owned(),
+            ingress_interface: Some("eth0".to_owned()),
+            family: AddressFamily::Ipv4,
+            original_destination: ExternalDestSelector::InterfaceIp("eth0".to_owned()),
+            protocol: L4Proto::Tcp,
+            original_port: 443,
+            translate_to: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
+            translate_port: 443,
+            hairpin: HairpinConfig::default(),
+        });
+        cfg.cluster_shared.routing.gateways.push(WanGatewayConfig {
+            id: "gw-1".to_owned(),
+            interface: "eth0".to_owned(),
+            family: AddressFamily::Ipv4,
+            nexthop: None,
+            table_id: 100,
+            mark_id: 1,
+            health_check: Default::default(),
+        });
+        cfg.cluster_shared.dynamic_routing = Some(DynamicRoutingConfig {
+            router_id: "10.0.0.1".to_owned(),
+            bgp: crate::p1_schema::BgpConfig {
+                enabled: true,
+                local_as: 65001,
+                neighbors: vec![BgpNeighborConfig {
+                    id: "isp".to_owned(),
+                    enabled: true,
+                    peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                    remote_as: 65002,
+                    interface: "eth0".to_owned(),
+                    bgp_role: None,
+                    gtsm_hops: 1,
+                    auth: None,
+                    bfd_profile: None,
+                    max_prefix: None,
+                    import_policy: None,
+                    export_policy: None,
+                    rtbh_community: None,
+                    flowspec_tx: false,
+                    flowspec_rx: false,
+                    description: None,
+                }],
+                ..Default::default()
+            },
+            ospf: crate::p1_schema::OspfConfig {
+                enabled: true,
+                areas: vec![OspfAreaConfig {
+                    id: "0.0.0.0".to_owned(),
+                    interfaces: vec![OspfInterfaceConfig {
+                        name: "eth0.10".to_owned(),
+                        point_to_point: true,
+                        passive: false,
+                        auth_key_ref: None,
+                        bfd_profile: None,
+                        mtu_strict_match: true,
+                    }],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        cfg.cluster_shared.qos.interfaces.push(QosInterfaceConfig {
+            interface: "eth0".to_owned(),
+            profile: Default::default(),
+            egress_kbps: 100_000,
+            ingress_kbps: None,
+            overhead_bytes: 0,
+            vrf_ct_zone: 0,
+            sla_classes: Vec::new(),
+        });
+        cfg.cluster_shared
+            .l2_storm_control
+            .interfaces
+            .push(StormControlInterfaceConfig {
+                interface: "eth0".to_owned(),
+                broadcast_pps: 1000,
+                multicast_pps: 1000,
+                unknown_unicast_pps: 1000,
+            });
+        cfg.cluster_shared.flowtable.devices.push("eth0".to_owned());
+        cfg.cluster_shared.ha.sync_interface = "eth0".to_owned();
+        cfg.cluster_shared
+            .ebpf
+            .xdp_interfaces
+            .push("eth0".to_owned());
+
+        let mut spec = DrNicRemapSpec {
+            override_node_id: Some("rma-node-02".to_owned()),
+            ..DrNicRemapSpec::default()
+        };
+        spec.rename_interfaces
+            .insert("eth0".to_owned(), "enp3s0f0".to_owned());
+        spec.rename_interfaces
+            .insert("eth0.10".to_owned(), "enp3s0f0.10".to_owned());
+        spec.pci_or_mac_overrides
+            .insert("enp3s0f0".to_owned(), Some("aa:bb:cc:dd:ee:ff".to_owned()));
+
+        apply_dr_nic_remap(&mut cfg, &spec);
+
+        assert_eq!(cfg.node_local.node_id, "rma-node-02");
+        assert_eq!(cfg.node_local.interfaces[0].name, "enp3s0f0");
+        assert_eq!(
+            cfg.node_local.interfaces[0].pci_or_mac_match.as_deref(),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+        assert_eq!(cfg.node_local.interfaces[1].name, "enp3s0f0.10");
+        assert_eq!(
+            cfg.node_local.interfaces[1].parent.as_deref(),
+            Some("enp3s0f0")
+        );
+        assert_eq!(cfg.node_local.static_routes[0].interface, "enp3s0f0");
+        assert_eq!(
+            cfg.cluster_shared.nat.dnat[0].ingress_interface.as_deref(),
+            Some("enp3s0f0")
+        );
+        assert_eq!(
+            cfg.cluster_shared.nat.dnat[0].original_destination,
+            ExternalDestSelector::InterfaceIp("enp3s0f0".to_owned())
+        );
+        assert_eq!(cfg.cluster_shared.routing.gateways[0].interface, "enp3s0f0");
+        assert_eq!(
+            cfg.cluster_shared
+                .dynamic_routing
+                .as_ref()
+                .map(|d| d.bgp.neighbors[0].interface.as_str()),
+            Some("enp3s0f0")
+        );
+        assert_eq!(
+            cfg.cluster_shared
+                .dynamic_routing
+                .as_ref()
+                .map(|d| d.ospf.areas[0].interfaces[0].name.as_str()),
+            Some("enp3s0f0.10")
+        );
+        assert_eq!(cfg.cluster_shared.qos.interfaces[0].interface, "enp3s0f0");
+        assert_eq!(
+            cfg.cluster_shared.l2_storm_control.interfaces[0].interface,
+            "enp3s0f0"
+        );
+        assert_eq!(cfg.cluster_shared.flowtable.devices[0], "enp3s0f0");
+        assert_eq!(cfg.cluster_shared.ha.sync_interface, "enp3s0f0");
+        assert_eq!(cfg.cluster_shared.ebpf.xdp_interfaces[0], "enp3s0f0");
+    }
 }

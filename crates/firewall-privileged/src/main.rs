@@ -61,10 +61,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from,
     );
     let allowed_uids = parse_allowed_uids();
+    let ha_socket_path = std::env::var_os("FW_PRIVILEGED_HA_SOCK")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let p = PathBuf::from("/run/firewall-ha-ipc/privileged.sock");
+            p.parent().is_some_and(std::path::Path::exists).then_some(p)
+        });
+    let ha_allowed_uids = parse_ha_allowed_uids();
+    let dns_socket_path = std::env::var_os("FW_PRIVILEGED_DNS_SOCK")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let p = PathBuf::from("/run/firewall-dns-ipc/privileged.sock");
+            p.parent().is_some_and(std::path::Path::exists).then_some(p)
+        });
+    let dns_allowed_uids = parse_dns_allowed_uids();
 
     run_broker_server(BrokerConfig {
         socket_path: sock_path,
         allowed_uids,
+        ha_socket_path,
+        ha_allowed_uids,
+        dns_socket_path,
+        dns_allowed_uids,
         proc_sys_root: proc_root,
     })
     .await?;
@@ -73,7 +91,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn parse_allowed_uids() -> Vec<u32> {
-    if let Ok(raw) = std::env::var("FW_ALLOWED_UIDS") {
+    #[cfg(not(feature = "appliance-release"))]
+    {
+        if let Ok(raw) = std::env::var("FW_ALLOWED_UIDS") {
+            let parsed: Vec<u32> = raw
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        if let Ok(raw) = std::env::var("FW_AGENT_UID")
+            && let Ok(uid) = raw.trim().parse::<u32>()
+        {
+            return vec![0, uid];
+        }
+    }
+    resolve_allowed_uids(&["root", "_fwagent"], &[0, 940])
+}
+
+fn parse_ha_allowed_uids() -> Vec<u32> {
+    #[cfg(not(feature = "appliance-release"))]
+    if let Ok(raw) = std::env::var("FW_HA_ALLOWED_UIDS") {
         let parsed: Vec<u32> = raw
             .split(',')
             .filter_map(|s| s.trim().parse::<u32>().ok())
@@ -82,18 +122,27 @@ fn parse_allowed_uids() -> Vec<u32> {
             return parsed;
         }
     }
-    if let Ok(raw) = std::env::var("FW_AGENT_UID")
-        && let Ok(uid) = raw.trim().parse::<u32>()
-    {
-        return vec![0, uid];
+    resolve_allowed_uids(&["root", "_fwha"], &[0, 946])
+}
+
+fn parse_dns_allowed_uids() -> Vec<u32> {
+    #[cfg(not(feature = "appliance-release"))]
+    if let Ok(raw) = std::env::var("FW_DNS_ALLOWED_UIDS") {
+        let parsed: Vec<u32> = raw
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
     }
-    resolve_allowed_uids(&["root", "_fwagent", "_fwha"], &[0, 940, 946])
+    resolve_allowed_uids(&["root", "_fwdns"], &[0, 947])
 }
 
 /// Живой самотест Linux 6.12 eBPF/XDP/TC/pwru для `oracle_p2_netns` (исключён в `appliance-release`).
 #[cfg(not(feature = "appliance-release"))]
 fn run_p2_ebpf_kernel_selftest(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
-    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::os::fd::AsRawFd as _;
 
     use firewall_bpf_sys::RingBufConsumer;
     use firewall_ebpf::{XDP_DROP, XDP_PASS};
@@ -205,14 +254,14 @@ fn run_p2_ebpf_kernel_selftest(ifname: &str) -> Result<(), Box<dyn std::error::E
     let (edt_fd, _edt_map) = load_tc_egress_edt_prog(1_000)?;
     let (_pol_fd, _pol_map) = load_tc_ingress_policer_prog(0)?;
     let (rtt_fd, rtt_rb) = load_tc_rtt_telemetry_prog(64 * 1024)?;
-    let mut rtt_cons = RingBufConsumer::attach(rtt_rb.as_fd(), 64 * 1024)?;
+    let mut rtt_cons = RingBufConsumer::attach(rtt_rb, 64 * 1024)?;
     let _ = rtt_cons.drain_records(8);
     attach_tc_edt_and_rtt(ifindex, Some(edt_fd.as_raw_fd()), Some(rtt_fd.as_raw_fd()))?;
 
     // 4. Загрузка и подключение pwru raw_tracepoint "kfree_skb" + mmap RingBuf
     let (_pwru_prog, _pwru_link, _pwru_flt, pwru_rb) =
         load_and_attach_pwru_kfree_skb(0, 64 * 1024)?;
-    let mut pwru_cons = RingBufConsumer::attach(pwru_rb.as_fd(), 64 * 1024)?;
+    let mut pwru_cons = RingBufConsumer::attach(pwru_rb, 64 * 1024)?;
     let _ = pwru_cons.drain_records(8);
 
     println!(

@@ -1,13 +1,15 @@
 [Unit]
 Description=Rust Firewall Native Active/Passive HA Coordinator (No VRRP/Keepalived)
-After=firewall-privileged.service firewall-agent.service
+After=firewall-privileged.service
+Before=firewall-agent.service
 Requires=firewall-privileged.service
 
 [Service]
 Type=simple
 User=_fwha
-Group=_fwctrl
-UMask=0007
+Group=_fwha
+UMask=0022
+Environment=FW_PRIVILEGED_SOCK=/run/firewall-ha-ipc/privileged.sock
 ExecStart=/usr/bin/firewall-ha
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -17,7 +19,7 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 RuntimeDirectory=firewall-ha
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0755
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallFilter=@system-service
 SystemCallArchitectures=native

@@ -104,7 +104,14 @@ pub fn parse_stix_or_misp_json(
                 break;
             }
             if let Some(pat) = obj.get("pattern").and_then(Value::as_str) {
-                extract_stix_pattern(pat, feed_id, category, &mut cidrs, &mut domains);
+                extract_stix_pattern(
+                    pat,
+                    feed_id,
+                    category,
+                    &mut cidrs,
+                    &mut domains,
+                    max_entries,
+                );
             }
         }
     }
@@ -157,6 +164,7 @@ fn extract_stix_pattern(
     category: &str,
     cidrs: &mut Vec<IpNet>,
     domains: &mut Vec<DomainEntry>,
+    max_entries: usize,
 ) {
     // Разбираем STIX-выражения вида `[ipv4-addr:value = '203.0.113.10'] OR [domain-name:value = 'CORP.BAD.COM']`
     // Разделяем строго по ` OR ` / ` AND ` с пробелами (или `]`), чтобы НЕ разрывать домены с подстрокой "OR"!
@@ -167,6 +175,9 @@ fn extract_stix_pattern(
         .replace(" AND ", "\n")
         .replace(" and ", "\n");
     for segment in normalized.lines() {
+        if cidrs.len() + domains.len() >= max_entries {
+            break;
+        }
         let seg = segment.trim().trim_matches(['[', ']', '(', ')']);
         let Some((lhs, rhs)) = seg.split_once('=') else {
             continue;
@@ -293,6 +304,105 @@ pub fn parse_domain_feed(
     out
 }
 
+/// Извлекает IP/CIDR-триггеры формата RPZ `rpz-ip` (например `24.0.100.51.198.rpz-ip CNAME .` -> `198.51.100.0/24`).
+#[must_use]
+pub fn parse_rpz_ip_cidrs(text: &str, max_entries: usize) -> Vec<IpNet> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        if out.len() >= max_entries {
+            break;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let lhs = parts[0].trim_end_matches('.');
+        let Some(prefix_body) = lhs
+            .strip_suffix(".rpz-ip")
+            .or_else(|| lhs.strip_suffix(".RPZ-IP"))
+        else {
+            continue;
+        };
+        let target_idx = if parts[1].eq_ignore_ascii_case("CNAME") {
+            2
+        } else if parts.len() >= 4 && parts[2].eq_ignore_ascii_case("CNAME") {
+            3
+        } else {
+            continue;
+        };
+        let target = parts.get(target_idx).copied().unwrap_or("");
+        if target.to_ascii_lowercase().contains("rpz-passthru") {
+            continue;
+        }
+        let labels: Vec<&str> = prefix_body.split('.').collect();
+        if labels.len() == 5
+            && let Ok(plen) = labels[0].parse::<u8>()
+            && plen <= 32
+            && let (Ok(d), Ok(c), Ok(b), Ok(a)) = (
+                labels[1].parse::<u8>(),
+                labels[2].parse::<u8>(),
+                labels[3].parse::<u8>(),
+                labels[4].parse::<u8>(),
+            )
+            && let Ok(net) = ipnet::Ipv4Net::new(Ipv4Addr::new(a, b, c, d), plen)
+        {
+            out.push(IpNet::V4(net.trunc()));
+        }
+    }
+    out
+}
+
+/// Разбирает фид `JA4` / `SSLBL` (plain-text, CSV или JSON) в каноничный список отпечатков JA4
+/// (`[tq][0-9a-z]{8,12}_[0-9a-f]{12}_[0-9a-f]{12}`) с жёстким лимитом `max_entries`.
+#[must_use]
+pub fn parse_ja4_sslbl_feed(text: &str, max_entries: usize) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    let mut consider = |raw_tok: &str| {
+        if set.len() >= max_entries {
+            return;
+        }
+        let tok = raw_tok
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '[' | ']' | '{' | '}'));
+        if is_valid_ja4_fingerprint(tok) {
+            set.insert(tok.to_ascii_lowercase());
+        }
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        for part in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':')) {
+            consider(part);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn is_valid_ja4_fingerprint(s: &str) -> bool {
+    if s.len() < 32 || s.len() > 64 {
+        return false;
+    }
+    let mut parts = s.split('_');
+    let (Some(a), Some(b), Some(c), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let a_ok = a.len() >= 8
+        && a.len() <= 14
+        && matches!(a.as_bytes().first(), Some(b't' | b'q' | b'T' | b'Q'))
+        && a.bytes().all(|ch| ch.is_ascii_alphanumeric());
+    let b_ok = b.len() == 12 && b.bytes().all(|ch| ch.is_ascii_hexdigit());
+    let c_ok = c.len() == 12 && c.bytes().all(|ch| ch.is_ascii_hexdigit());
+    a_ok && b_ok && c_ok
+}
+
 // ============================================================================
 // 100% Safe-Rust бинарный читатель GeoIP MMDB (MaxMind DB spec v2 / IPinfo Lite)
 // ============================================================================
@@ -334,7 +444,15 @@ impl MmdbReader {
             .ok_or_else(|| TiError::Parse("MMDB metadata marker не найден".to_owned()))?;
         let meta_start = scan_start + marker_rel + MMDB_METADATA_MARKER.len();
         let mut meta_budget = MAX_MMDB_DECODE_STEPS;
-        let (meta_val, _) = decode_data_value(bytes, meta_start, meta_start, 0, &mut meta_budget)?;
+        let mut meta_bytes = MAX_MMDB_DECODED_BYTES;
+        let (meta_val, _) = decode_data_value(
+            bytes,
+            meta_start,
+            meta_start,
+            0,
+            &mut meta_budget,
+            &mut meta_bytes,
+        )?;
         let MmdbValue::Map(map) = meta_val else {
             return Err(TiError::Parse("MMDB metadata обязана быть Map".to_owned()));
         };
@@ -424,12 +542,14 @@ impl MmdbReader {
                 if node > node_count {
                     let offset = self.resolve_data_offset(node)?;
                     let mut budget = MAX_MMDB_DECODE_STEPS;
+                    let mut bytes_budget = MAX_MMDB_DECODED_BYTES;
                     let (val, _) = decode_data_value(
                         &self.buf,
                         self.data_section_start,
                         offset,
                         0,
                         &mut budget,
+                        &mut bytes_budget,
                     )?;
                     return Ok(Some(val));
                 }
@@ -465,6 +585,7 @@ impl MmdbReader {
         let mut leaf_iso_memo: std::collections::HashMap<usize, Option<String>> =
             std::collections::HashMap::with_capacity(256);
         let mut visited_guard = 0usize;
+        let mut total_bytes_remaining = MAX_MMDB_EXTRACT_TOTAL_BYTES;
         let max_visits = usize::try_from(self.metadata.node_count)
             .unwrap_or(100_000)
             .saturating_mul(4)
@@ -483,17 +604,29 @@ impl MmdbReader {
                 let iso_opt = if let Some(cached) = leaf_iso_memo.get(&offset) {
                     cached.clone()
                 } else {
+                    if total_bytes_remaining == 0 {
+                        return Err(TiError::Parse(
+                            "превышен суммарный бюджет памяти extract_country_cidrs MMDB"
+                                .to_owned(),
+                        ));
+                    }
                     let mut budget = MAX_MMDB_DECODE_STEPS;
-                    let decoded_iso = decode_data_value(
+                    let root_cap = total_bytes_remaining.min(MAX_MMDB_DECODED_BYTES);
+                    let mut root_bytes = root_cap;
+                    let decoded_res = decode_data_value(
                         &self.buf,
                         self.data_section_start,
                         offset,
                         0,
                         &mut budget,
-                    )
-                    .ok()
-                    .and_then(|(val, _)| extract_iso_from_value(&val))
-                    .map(|s| s.to_ascii_uppercase());
+                        &mut root_bytes,
+                    );
+                    let spent = root_cap.saturating_sub(root_bytes);
+                    total_bytes_remaining = total_bytes_remaining.saturating_sub(spent);
+                    let decoded_iso = decoded_res
+                        .ok()
+                        .and_then(|(val, _)| extract_iso_from_value(&val))
+                        .map(|s| s.to_ascii_uppercase());
                     if leaf_iso_memo.len() < 65_536 {
                         leaf_iso_memo.insert(offset, decoded_iso.clone());
                     }
@@ -618,6 +751,21 @@ fn prefix_to_ipnet(ip_version: u16, prefix_val: u128, depth: u8) -> Option<IpNet
 
 /// Жёсткий бюджет шагов декодирования одного MMDB-значения (защита от экспоненциальных DAG-бомб по указателям).
 const MAX_MMDB_DECODE_STEPS: usize = 16_384;
+/// Жёсткий бюджет аллоцируемых байт на одно корневое декодирование MMDB (512 КиБ, защита от pointer-DAG OOM).
+const MAX_MMDB_DECODED_BYTES: usize = 512 * 1024;
+/// Суммарный бюджет аллоцируемых байт на полный обход `extract_country_cidrs` (32 МиБ).
+const MAX_MMDB_EXTRACT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+#[inline]
+fn charge_mmdb_bytes(bytes_remaining: &mut usize, cost: usize) -> Result<(), TiError> {
+    if cost > *bytes_remaining {
+        return Err(TiError::Parse(
+            "превышен бюджет памяти декодера MMDB (защита от pointer-DAG OOM)".to_owned(),
+        ));
+    }
+    *bytes_remaining -= cost;
+    Ok(())
+}
 
 fn decode_data_value(
     buf: &[u8],
@@ -625,6 +773,7 @@ fn decode_data_value(
     offset: usize,
     depth: usize,
     steps_remaining: &mut usize,
+    bytes_remaining: &mut usize,
 ) -> Result<(MmdbValue, usize), TiError> {
     if *steps_remaining == 0 {
         return Err(TiError::Parse(
@@ -691,7 +840,14 @@ fn decode_data_value(
         let target = data_start
             .checked_add(rel_ptr)
             .ok_or_else(|| TiError::Parse("MMDB ptr overflow".to_owned()))?;
-        let (v, _) = decode_data_value(buf, data_start, target, depth + 1, steps_remaining)?;
+        let (v, _) = decode_data_value(
+            buf,
+            data_start,
+            target,
+            depth + 1,
+            steps_remaining,
+            bytes_remaining,
+        )?;
         return Ok((v, pos));
     }
 
@@ -743,6 +899,7 @@ fn decode_data_value(
             if pos.checked_add(size).is_none_or(|e| e > buf.len()) {
                 return Err(TiError::Parse("усечённая UTF-8 строка MMDB".to_owned()));
             }
+            charge_mmdb_bytes(bytes_remaining, size)?;
             let s = std::str::from_utf8(&buf[pos..pos + size])
                 .map_err(|_| TiError::Parse("некорректный UTF-8 в MMDB".to_owned()))?
                 .to_owned();
@@ -753,6 +910,7 @@ fn decode_data_value(
             if pos.checked_add(size).is_none_or(|e| e > buf.len()) {
                 return Err(TiError::Parse("усечённые bytes MMDB".to_owned()));
             }
+            charge_mmdb_bytes(bytes_remaining, size)?;
             Ok((MmdbValue::Bytes(buf[pos..pos + size].to_vec()), pos + size))
         }
         5 | 6 | 9 | 10 => {
@@ -771,17 +929,30 @@ fn decode_data_value(
             if size > 4096 {
                 return Err(TiError::Parse("слишком большая Map в MMDB".to_owned()));
             }
+            charge_mmdb_bytes(bytes_remaining, size.saturating_mul(16))?;
             let mut map = BTreeMap::new();
             for _ in 0..size {
-                let (k, next_p) =
-                    decode_data_value(buf, data_start, pos, depth + 1, steps_remaining)?;
+                let (k, next_p) = decode_data_value(
+                    buf,
+                    data_start,
+                    pos,
+                    depth + 1,
+                    steps_remaining,
+                    bytes_remaining,
+                )?;
                 let MmdbValue::Utf8(ks) = k else {
                     return Err(TiError::Parse(
                         "ключ MMDB Map обязан быть строкой".to_owned(),
                     ));
                 };
-                let (v, next_p2) =
-                    decode_data_value(buf, data_start, next_p, depth + 1, steps_remaining)?;
+                let (v, next_p2) = decode_data_value(
+                    buf,
+                    data_start,
+                    next_p,
+                    depth + 1,
+                    steps_remaining,
+                    bytes_remaining,
+                )?;
                 map.insert(ks, v);
                 pos = next_p2;
             }
@@ -792,10 +963,17 @@ fn decode_data_value(
             if size > 4096 {
                 return Err(TiError::Parse("слишком большой Array в MMDB".to_owned()));
             }
-            let mut arr = Vec::with_capacity(size);
+            charge_mmdb_bytes(bytes_remaining, size.saturating_mul(16))?;
+            let mut arr = Vec::with_capacity(size.min(256));
             for _ in 0..size {
-                let (v, next_p) =
-                    decode_data_value(buf, data_start, pos, depth + 1, steps_remaining)?;
+                let (v, next_p) = decode_data_value(
+                    buf,
+                    data_start,
+                    pos,
+                    depth + 1,
+                    steps_remaining,
+                    bytes_remaining,
+                )?;
                 arr.push(v);
                 pos = next_p;
             }
@@ -807,6 +985,7 @@ fn decode_data_value(
             if pos.checked_add(size).is_none_or(|e| e > buf.len()) {
                 return Err(TiError::Parse("усечённый скаляр MMDB".to_owned()));
             }
+            charge_mmdb_bytes(bytes_remaining, size)?;
             Ok((MmdbValue::Bytes(buf[pos..pos + size].to_vec()), pos + size))
         }
         other => Err(TiError::Parse(format!(

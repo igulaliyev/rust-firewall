@@ -27,7 +27,7 @@ Pull Request'ы без подписанного CLA не могут быть п�
 - **Безопасность памяти (`#![forbid/deny(unsafe_code)]`):** в корневом workspace запрещён `unsafe`-код (`unsafe_code = "deny"`), а также `unwrap_used`, `expect_used` и `todo` в Clippy.
 - **Zero-Shell / Zero-CLI-Subprocess:** ни один из 13 боевых крейтов в `crates/` не имеет права вызывать `/bin/sh`, `nft`, `ip`, `iptables`, `conntrack` и другие внешние CLI-утилиты. Вся работа с ядром выполняется через типизированный pure-Rust Netlink. Проверяется скриптом `python3 scripts/check_zero_shell.py`.
 - **Чистота лицензий зависимостей (`deny.toml`):** запрещено добавлять сторонние зависимости с copyleft-лицензиями (`GPL`, `AGPL`, `LGPL`, `MPL`) и запрещённые C-библиотеки (`libnftables`/`nftnl`, `rusqlite`, `pcap`, `openssl-sys`). Все сторонние крейты должны иметь строго пермиссивные лицензии из белого списка [deny.toml](deny.toml).
-- **Air-Gapped Web UI:** в `ui/gateway-ui` запрещены внешние URL, CDN-ресурсы и inline-скрипты.
+- **Air-Gapped Web UI (English-only):** в `ui/gateway-ui` запрещены внешние URL, CDN-ресурсы и inline-скрипты. Весь пользовательский интерфейс админ-панели (`ui/gateway-ui`) обязан оставаться строго на **английском языке** (`<html lang="en">`, без кириллицы в `index.html`/`styles.css`/`app.js`) — все новые фичи и изменения в Web UI должны добавляться только на английском. Проверяется автоматически при сборке в `ui/gateway-ui/scripts/bundle_assets.mjs` (`just ui-build`).
 - **Изолированный eBPF-крейт (`ebpf/firewall-ebpf`):** вынесен в `workspace.exclude` и лицензируется под `MIT OR GPL-2.0-only` для совместимости с верификатором Linux eBPF.
 
 ---

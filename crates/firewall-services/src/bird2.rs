@@ -137,7 +137,27 @@ pub fn render_bird2_config(
         sorted.sort_by_key(|e| e.seq);
         for e in sorted {
             let ret = if e.permit { "true" } else { "false" };
-            let _ = writeln!(out, "    if net = {} then return {ret};", e.cidr);
+            let max_len = match e.cidr {
+                IpNet::V4(_) => 32u8,
+                IpNet::V6(_) => 128u8,
+            };
+            let base_len = e.cidr.prefix_len();
+            let matcher = if e.ge.is_some() || e.le.is_some() {
+                let ge = e.ge.unwrap_or(base_len);
+                let le = e.le.unwrap_or(max_len);
+                if ge < base_len || le > max_len || ge > le {
+                    return Err(ServiceError::InvalidConfig(format!(
+                        "некорректный диапазон ge={ge}/le={le} для префикса {} в prefix_list '{}'",
+                        e.cidr, pl.name
+                    )));
+                }
+                format!("{} {{{ge},{le}}}", e.cidr)
+            } else if base_len == max_len {
+                format!("{}", e.cidr)
+            } else {
+                format!("{}+", e.cidr)
+            };
+            let _ = writeln!(out, "    if net ~ [ {matcher} ] then return {ret};");
         }
         let _ = writeln!(out, "    return false;");
         let _ = writeln!(out, "}}");
@@ -146,26 +166,52 @@ pub fn render_bird2_config(
     // BGP (RFC 8212 default-deny, RFC 9234 OTC, TCP-AO HMAC-SHA256, RPKI ROV strict, Graceful Shutdown)
     if dyn_cfg.bgp.enabled {
         let local_as = dyn_cfg.bgp.local_as;
-        // Policy Guard для RTBH префиксов
+        // Policy Guard для RTBH префиксов (IPv4 и IPv6)
         let safe_rtbh = filter_rtbh_with_policy_guard(ir, &dyn_cfg.bgp.rtbh_prefixes);
-        if !safe_rtbh.is_empty() {
+        let rtbh_v4: Vec<IpNet> = safe_rtbh
+            .iter()
+            .copied()
+            .filter(|p| matches!(p, IpNet::V4(_)))
+            .collect();
+        if !rtbh_v4.is_empty() {
             let _ = writeln!(out, "protocol static rtbh_v4 {{");
             let _ = writeln!(out, "    ipv4;");
-            for pfx in &safe_rtbh {
-                if matches!(pfx, IpNet::V4(_)) {
-                    let _ = writeln!(out, "    route {pfx} blackhole;");
-                }
+            for pfx in &rtbh_v4 {
+                let _ = writeln!(out, "    route {pfx} blackhole;");
+            }
+            let _ = writeln!(out, "}}");
+        }
+        let rtbh_v6: Vec<IpNet> = safe_rtbh
+            .iter()
+            .copied()
+            .filter(|p| matches!(p, IpNet::V6(_)))
+            .collect();
+        if !rtbh_v6.is_empty() {
+            let _ = writeln!(out, "protocol static rtbh_v6 {{");
+            let _ = writeln!(out, "    ipv6;");
+            for pfx in &rtbh_v6 {
+                let _ = writeln!(out, "    route {pfx} blackhole;");
             }
             let _ = writeln!(out, "}}");
         }
 
-        for n in &dyn_cfg.bgp.neighbors {
+        for n in dyn_cfg.bgp.neighbors.iter().filter(|n| n.enabled) {
             validate_bird_ident(&n.id)?;
             validate_bird_ident(&n.interface)?;
             let proto_name = format!("bgp_{}", sanitize_bird_ident(&n.id));
             let is_v6 = n.peer_ip.is_ipv6();
             let afi = if is_v6 { "ipv6" } else { "ipv4" };
             let _ = writeln!(out, "protocol bgp {proto_name} {{");
+            if let Some(desc) = &n.description {
+                let safe_desc: String = desc
+                    .chars()
+                    .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+                    .take(64)
+                    .collect();
+                if !safe_desc.is_empty() {
+                    let _ = writeln!(out, "    description \"{safe_desc}\";");
+                }
+            }
             let _ = writeln!(out, "    local as {local_as};");
             let _ = writeln!(out, "    neighbor {} as {};", n.peer_ip, n.remote_as);
             let _ = writeln!(out, "    interface \"{}\";", n.interface);
@@ -371,7 +417,7 @@ pub fn filter_rtbh_with_policy_guard(ir: &PolicyIr, requested: &[IpNet]) -> Vec<
         }
     }
     if let Some(dyn_cfg) = &ir.dynamic_routing {
-        for n in &dyn_cfg.bgp.neighbors {
+        for n in dyn_cfg.bgp.neighbors.iter().filter(|n| n.enabled) {
             protected.push(IpNet::from(n.peer_ip));
         }
     }
@@ -526,10 +572,14 @@ fn read_bird_response(reader: &mut BufReader<UnixStream>) -> Result<Bird2Reply, 
             ));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() >= 5
+        let tb = trimmed.as_bytes();
+        // Проверяем ASCII-границы до среза, чтобы многобайтный UTF-8 (например кириллица) никогда не паниковал!
+        if tb.len() >= 5
+            && tb[..4].iter().all(u8::is_ascii_digit)
+            && matches!(tb[4], b' ' | b'-')
             && let Ok(code) = trimmed[..4].parse::<u16>()
         {
-            let sep = trimmed.as_bytes()[4];
+            let sep = tb[4];
             lines.push(trimmed[5..].to_owned());
             if sep == b' ' {
                 return Ok(Bird2Reply { code, lines });

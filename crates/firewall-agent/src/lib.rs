@@ -10,13 +10,21 @@ pub mod time_floor;
 
 pub use error::AgentError;
 pub use ipc_server::{
-    AgentDaemonState, AgentRequest, AgentResponse, AgentServerConfig, AgentSnapshot,
-    BootAuditKeyDto, SimPacketSpec, VerifiedClientCertDto, run_agent_server, send_agent_rpc_async,
-    send_agent_rpc_blocking,
+    AgentDaemonState, AgentRequest, AgentResponse, AgentRuntimeStatusDto, AgentServerConfig,
+    AgentSnapshot, BootAuditKeyDto, BootSlotsStatusDto, DrBackupIfacePreviewDto,
+    DrBackupVerifyReportDto, IssuedClientCertDto, MAX_SECRET_VALUE_BYTES, MAX_UPLOAD_UKI_BYTES,
+    NftraceStatusDto, RevisionEntryDto, RevisionRingSummaryDto, SecretMetadataDto, SimPacketSpec,
+    UkiArtifactDto, VerifiedClientCertDto, WgGeneratedMaterialDto, authorize_agent_request_for_uid,
+    build_agent_slot_manager, build_boot_slots_status, build_dr_backup_verify_report,
+    build_revision_ring_summary, delete_secret_in_dir, enrich_vpn_runtime_status,
+    enrich_vpn_runtime_status_in_dir, generate_wg_key_material_helper,
+    install_signed_uki_with_policy, list_secrets_in_dir, put_secret_in_dir, run_agent_server,
+    secrets_dir_path, send_agent_rpc_async, send_agent_rpc_blocking,
 };
 pub use multi_draft::{
     ASYNC_FOUR_EYES_TTL_SECS, AsyncFourEyesProposal, DraftError, DraftSummary, MAX_NAMED_DRAFTS,
-    MultiDraftStore, NamedDraft, SemanticDiffReport, compute_draft_action_hash,
+    MultiDraftStore, NamedDraft, SemanticDiffReport, build_semantic_diff_for_candidate,
+    compute_draft_action_hash,
 };
 pub use posture_ssf::{
     DEFAULT_BLAST_RADIUS_MAX_PERCENT, PerNodeSsfTracker, PostureApplyResult, PostureError,
@@ -25,7 +33,9 @@ pub use posture_ssf::{
 };
 pub use saga::{
     CommitOutcome, DataplaneExecutor, DirectNetlinkExecutor, PendingCommitState,
-    PolicyOrchestrator, UdsBrokerExecutor, send_broker_rpc, send_broker_rpc_blocking,
+    PolicyOrchestrator, UdsBrokerExecutor, derive_wg_public_key_b64_from_ref,
+    derive_wg_public_key_b64_from_ref_in_dir, detect_local_ha_standby, generate_wg_preshared_key,
+    generate_wg_x25519_keypair, is_safe_secret_name, send_broker_rpc, send_broker_rpc_blocking,
 };
 pub use sshd_gen::{render_authorized_keys, render_hardened_sshd_config, sync_sshd_runtime_files};
 pub use time_floor::{
@@ -157,6 +167,7 @@ mod tests {
         if allow_lan {
             cfg.cluster_shared.rules.push(RuleConfig {
                 id: "lan-web".to_owned(),
+                enabled: true,
                 uid: Some(10),
                 chain: RuleChain::Forward,
                 family: AddressFamily::Ipv4,
@@ -184,6 +195,7 @@ mod tests {
         if add_extra_rule {
             cfg.cluster_shared.rules.push(RuleConfig {
                 id: "lan-dns".to_owned(),
+                enabled: true,
                 uid: Some(20),
                 chain: RuleChain::Forward,
                 family: AddressFamily::Ipv4,
@@ -696,6 +708,524 @@ mod tests {
                 .unwrap_or_default()
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn p0_ssh_fingerprint_revocation_port0_fix_uid_matrix_and_forward_secret_audit_key()
+    -> Result<(), AgentError> {
+        use std::sync::Arc;
+
+        use aws_lc_rs::digest;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+        use firewall_crypto::DeviceKeyStore;
+        use tokio::sync::Mutex;
+
+        // 1. SshMode::Disabled с port=0 НЕ должен генерировать "Port 0"!
+        let mut cfg = empty_test_config("fw-p0", "cl-p0");
+        cfg.cluster_shared.management_auth.ssh.mode = SshMode::Disabled;
+        cfg.cluster_shared.management_auth.ssh.port = 0;
+        let disabled_cfg =
+            render_hardened_sshd_config(&cfg.cluster_shared.management_auth, Some(0));
+        assert!(!disabled_cfg.contains("Port 0"));
+        assert!(disabled_cfg.contains("ListenAddress 127.0.0.1"));
+        assert!(disabled_cfg.contains("DenyUsers *"));
+
+        // 2. Отзыв SSH-ключа по отпечатку SHA256:<b64_nopad> обязан работать при смене комментария!
+        cfg.cluster_shared.management_auth.ssh.mode = SshMode::CliEnabled;
+        cfg.cluster_shared.management_auth.ssh.port = 22;
+        let key_blob_b64 = "AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t";
+        let decoded = STANDARD
+            .decode(key_blob_b64)
+            .unwrap_or_else(|e| panic!("b64 decode: {e}"));
+        let fp = format!(
+            "SHA256:{}",
+            STANDARD_NO_PAD.encode(digest::digest(&digest::SHA256, &decoded).as_ref())
+        );
+        cfg.cluster_shared.management_auth.users = vec![AdminUserConfig {
+            id: "alice".to_owned(),
+            role: AdminRole::SecurityAdmin,
+            enabled: true,
+            allowed_channels: vec![AuthChannel::Ssh],
+            allowed_source_cidrs: vec![],
+            ssh_public_keys: vec![format!(
+                "sk-ssh-ed25519@openssh.com {key_blob_b64} alice@renamed-comment"
+            )],
+        }];
+        let overlay = RevocationOverlayV1 {
+            revoked_key_ids: vec![fp],
+            ..Default::default()
+        };
+        let keys_out = render_authorized_keys(&cfg.cluster_shared.management_auth, &overlay);
+        assert!(
+            keys_out.trim().is_empty(),
+            "revoked fingerprint key leaked into authorized_keys: {keys_out}"
+        );
+
+        // 3. Матрица авторизации agent.sock по UID (_fwcli=943, _fwapi=941, root=0)
+        assert!(authorize_agent_request_for_uid(&AgentRequest::DeriveBootAuditKey, 943).is_err());
+        assert!(authorize_agent_request_for_uid(&AgentRequest::GetSnapshot, 943).is_err());
+        assert!(
+            authorize_agent_request_for_uid(
+                &AgentRequest::CryptoShred {
+                    luks2_header_path: None
+                },
+                943
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_agent_request_for_uid(
+                &AgentRequest::CryptoShred {
+                    luks2_header_path: None
+                },
+                941
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_agent_request_for_uid(
+                &AgentRequest::AuthorizeSshCommand {
+                    peer_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                    username: "alice".to_owned(),
+                    subcommand: "status".to_owned(),
+                    is_emergency_revoke: false,
+                },
+                941
+            )
+            .is_err()
+        );
+        assert!(authorize_agent_request_for_uid(&AgentRequest::DeriveBootAuditKey, 941).is_ok());
+        assert!(authorize_agent_request_for_uid(&AgentRequest::GetStatus, 943).is_ok());
+        assert!(
+            authorize_agent_request_for_uid(
+                &AgentRequest::CryptoShred {
+                    luks2_header_path: None
+                },
+                0
+            )
+            .is_ok()
+        );
+
+        // 4. Forward-secret DeriveBootAuditKey: cooldown 2s + новый epoch и новый ключ без кэширования K_0!
+        let dir = tempfile::tempdir()?;
+        let mut hsm = InMemoryHsm::new();
+        let keystore =
+            DeviceKeyStore::load_or_init(&dir.path().join("ks"), &mut hsm, 1_750_000_000)?;
+        let st = Arc::new(Mutex::new(AgentDaemonState {
+            orchestrator: PolicyOrchestrator::new(dir.path(), SystemSlot::SlotA),
+            keystore,
+            hsm: Box::new(hsm),
+            executor: MockExecutor::new(),
+            last_audit_key_derivation: None,
+        }));
+
+        let r1 =
+            crate::ipc_server::handle_agent_request(AgentRequest::DeriveBootAuditKey, 0, &st).await;
+        let (ep1, k1) = match r1 {
+            AgentResponse::Ok {
+                boot_audit_key: Some(dto),
+                ..
+            } => (dto.boot_epoch, dto.initial_key_b64),
+            other => panic!("expected boot_audit_key 1, got {other:?}"),
+        };
+        // Мгновенный повторный вызов ограничен 2s cooldown
+        let r_cool =
+            crate::ipc_server::handle_agent_request(AgentRequest::DeriveBootAuditKey, 0, &st).await;
+        assert!(matches!(r_cool, AgentResponse::Error { .. }));
+
+        // После сброса окна cooldown выводится НОВЫЙ ключ на epoch + 1 (forward secrecy!)
+        st.lock().await.last_audit_key_derivation = None;
+        let r2 =
+            crate::ipc_server::handle_agent_request(AgentRequest::DeriveBootAuditKey, 0, &st).await;
+        let (ep2, k2) = match r2 {
+            AgentResponse::Ok {
+                boot_audit_key: Some(dto),
+                ..
+            } => (dto.boot_epoch, dto.initial_key_b64),
+            other => panic!("expected boot_audit_key 2, got {other:?}"),
+        };
+        assert_eq!(ep2, ep1 + 1);
+        assert_ne!(k1, k2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn p1_audit_draft_unfreeze_replay_ha_config_merge_and_cli_four_eyes_block()
+    -> Result<(), AgentError> {
+        use firewall_crypto::DeviceKeyStore;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        // 1. MultiDraftStore::approve_async_four_eyes размораживает черновик и отклоняет повторный approve!
+        let dir = tempfile::tempdir()?;
+        let mut drafts = MultiDraftStore::default();
+        let cfg1 = base_cfg(8443, false, false);
+        let d1 = drafts
+            .upsert_draft("d-p1", "P1 Draft", "admin1", 1, None, cfg1.clone(), 1, 1000)
+            .unwrap_or_else(|e| panic!("upsert 1: {e}"));
+        let prop = drafts
+            .propose_async_four_eyes("d-p1", "admin1", 120, 1, 1010)
+            .unwrap_or_else(|e| panic!("propose: {e}"));
+        assert!(
+            drafts
+                .get_draft("d-p1")
+                .is_some_and(|d| d.frozen_proposal_id.as_deref() == Some(prop.proposal_id.as_str()))
+        );
+
+        let (approved, _) = drafts
+            .approve_async_four_eyes(&prop.proposal_id, "admin2", &prop.action_hash_hex, 1, 1020)
+            .unwrap_or_else(|e| panic!("approve 1: {e}"));
+        assert_eq!(approved.approved_by.as_deref(), Some("admin2"));
+        // Черновик разморожен — его снова можно редактировать с актуальным ETag!
+        assert!(
+            drafts
+                .get_draft("d-p1")
+                .is_some_and(|d| d.frozen_proposal_id.is_none())
+        );
+        let _ = drafts
+            .upsert_draft(
+                "d-p1",
+                "P1 Draft Updated",
+                "admin1",
+                1,
+                Some(&d1.etag),
+                cfg1.clone(),
+                1,
+                1025,
+            )
+            .unwrap_or_else(|e| panic!("draft must be editable after approval: {e}"));
+        // Повторное утверждение уже утверждённой заявки (replay) обязано отклоняться!
+        assert!(matches!(
+            drafts.approve_async_four_eyes(
+                &prop.proposal_id,
+                "admin2",
+                &prop.action_hash_hex,
+                1,
+                1030
+            ),
+            Err(DraftError::ProposalInvalidated(_))
+        ));
+
+        // 2. sync_p1_runtime_snapshots сохраняет секретные/операторские поля ha-config.json и добавляет peer_addr + floating_vips
+        let rt_dir = dir.path().join("rt");
+        std::fs::create_dir_all(&rt_dir)?;
+        std::fs::write(
+            rt_dir.join("ha-config.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "psk_b64": "SECRET_PSK_PRESERVED",
+                "initial_active": false,
+                "bind_addr": "169.254.100.1:49152",
+                "peer_node_id": "fw-peer-b"
+            }))
+            .unwrap_or_else(|e| panic!("json: {e}")),
+        )?;
+        let mut ha_cfg = base_cfg(8443, false, false);
+        ha_cfg.cluster_shared.ha.enabled = true;
+        ha_cfg.cluster_shared.ha.peer_sync_ip = Some(IpAddr::V4(Ipv4Addr::new(169, 254, 100, 2)));
+        ha_cfg.cluster_shared.ha.sync_port = 49152;
+        ha_cfg.node_local.interfaces[1]
+            .floating_vips
+            .push(firewall_config::FloatingVipConfig {
+                address: net("198.51.100.10/32"),
+                input_policy: Default::default(),
+            });
+        crate::saga::sync_p1_runtime_snapshots(&rt_dir, &ha_cfg, None);
+        let merged_raw = std::fs::read_to_string(rt_dir.join("ha-config.json"))?;
+        let merged: serde_json::Value =
+            serde_json::from_str(&merged_raw).unwrap_or_else(|e| panic!("parse merged ha: {e}"));
+        assert_eq!(merged["psk_b64"], "SECRET_PSK_PRESERVED");
+        assert_eq!(merged["initial_active"], false);
+        assert_eq!(merged["bind_addr"], "169.254.100.1:49152");
+        assert_eq!(merged["peer_node_id"], "fw-peer-b");
+        assert_eq!(merged["peer_addr"], "169.254.100.2:49152");
+        assert!(
+            merged["floating_vips"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()),
+            "floating_vips must be populated in ha-config.json"
+        );
+
+        // 3. CLI StageCommitConfirm (four_eyes_verified: false) отклоняется, если в active_config >= 2 approvers!
+        let mut hsm = InMemoryHsm::new();
+        let keystore =
+            DeviceKeyStore::load_or_init(&dir.path().join("ks-fe"), &mut hsm, 1_750_000_000)?;
+        let mut orch = PolicyOrchestrator::new(dir.path().join("orch-fe"), SystemSlot::SlotA);
+        let mut multi_cfg = base_cfg(8443, false, false);
+        multi_cfg.cluster_shared.management_auth.users = vec![
+            AdminUserConfig {
+                id: "admin1".to_owned(),
+                role: AdminRole::Superadmin,
+                enabled: true,
+                allowed_channels: vec![AuthChannel::Web, AuthChannel::Ssh],
+                allowed_source_cidrs: vec![],
+                ssh_public_keys: vec![],
+            },
+            AdminUserConfig {
+                id: "secadmin2".to_owned(),
+                role: AdminRole::SecurityAdmin,
+                enabled: true,
+                allowed_channels: vec![AuthChannel::Web, AuthChannel::Ssh],
+                allowed_source_cidrs: vec![],
+                ssh_public_keys: vec![],
+            },
+        ];
+        let mut mock_exec = MockExecutor::new();
+        orch.stage_commit_confirm(
+            &multi_cfg,
+            None,
+            None,
+            120,
+            &[],
+            keystore.device_signer(),
+            &mut mock_exec,
+        )?;
+        orch.confirm_pending(keystore.device_signer(), &mut hsm, &mut mock_exec, true)?;
+
+        let st = Arc::new(Mutex::new(AgentDaemonState {
+            orchestrator: orch,
+            keystore,
+            hsm: Box::new(hsm),
+            executor: mock_exec,
+            last_audit_key_derivation: None,
+        }));
+
+        let cli_blocked = crate::ipc_server::handle_agent_request(
+            AgentRequest::StageCommitConfirm {
+                config: Box::new(multi_cfg.clone()),
+                expected_base_rev_id: Some(1),
+                admin_source_ip: None,
+                confirm_ttl_secs: 120,
+                four_eyes_verified: false,
+            },
+            943,
+            &st,
+        )
+        .await;
+        assert!(
+            matches!(cli_blocked, AgentResponse::Error { .. }),
+            "unilateral CLI stage with >= 2 approvers must be rejected, got {cli_blocked:?}"
+        );
+
+        let api_verified = crate::ipc_server::handle_agent_request(
+            AgentRequest::StageCommitConfirm {
+                config: Box::new(multi_cfg),
+                expected_base_rev_id: Some(1),
+                admin_source_ip: None,
+                confirm_ttl_secs: 120,
+                four_eyes_verified: true,
+            },
+            941,
+            &st,
+        )
+        .await;
+        assert!(
+            matches!(api_verified, AgentResponse::Ok { .. }),
+            "Four-Eyes-verified stage from API must succeed, got {api_verified:?}"
+        );
+
+        // 4. P0: `_fwcli` (UID 943) НЕ имеет права на `AgentRequest::HaForcePromote` напрямую без FIDO2 Step-Up!
+        let cli_ha_denied = crate::ipc_server::handle_agent_request(
+            AgentRequest::HaForcePromote {
+                incident_reason: "INC-2026-UNAUTHORIZED-CLI-BYPASS".to_owned(),
+            },
+            943,
+            &st,
+        )
+        .await;
+        assert!(
+            matches!(cli_ha_denied, AgentResponse::Error { .. }),
+            "_fwcli must NOT be allowed to invoke HaForcePromote directly: {cli_ha_denied:?}"
+        );
+
+        // 5. P0: при откате первого OOBE-кандидата `/run/firewall/sshd/{sshd_config,authorized_keys}`
+        //    принудительно переводятся в fail-closed lockdown (`SshMode::Disabled`, `DenyUsers *`)!
+        let oobe_sshd_dir = dir.path().join("oobe-sshd-runtime");
+        let mut oobe_orch =
+            PolicyOrchestrator::new(dir.path().join("orch-oobe-sshd"), SystemSlot::SlotA)
+                .with_sshd_runtime_dir(&oobe_sshd_dir);
+        let mut oobe_hsm = InMemoryHsm::new();
+        let oobe_ks = DeviceKeyStore::load_or_init(
+            &dir.path().join("ks-oobe-sshd"),
+            &mut oobe_hsm,
+            1_750_000_000,
+        )?;
+        let mut oobe_exec = MockExecutor::new();
+        let mut ssh_enabled_cfg = base_cfg(8443, false, false);
+        ssh_enabled_cfg.cluster_shared.management_auth.ssh.mode =
+            firewall_config::SshMode::BreakGlassOnly;
+        ssh_enabled_cfg.cluster_shared.management_auth.users = vec![AdminUserConfig {
+            id: "bg-admin".to_owned(),
+            role: AdminRole::BreakGlass,
+            enabled: true,
+            allowed_channels: vec![AuthChannel::Ssh],
+            allowed_source_cidrs: vec![],
+            ssh_public_keys: vec![
+                "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIEf/////////////////////////////////////////AAAAF3NzaDpmaXJld2FsbC1icmVhay1nbGFzcw==".to_owned(),
+            ],
+        }];
+        oobe_orch.stage_commit_confirm(
+            &ssh_enabled_cfg,
+            None,
+            None,
+            120,
+            &[],
+            oobe_ks.device_signer(),
+            &mut oobe_exec,
+        )?;
+        let staged_sshd_cfg = std::fs::read_to_string(oobe_sshd_dir.join("sshd_config"))?;
+        assert!(!staged_sshd_cfg.contains("DenyUsers *"));
+
+        oobe_orch.rollback_pending(oobe_ks.device_signer(), &mut oobe_hsm, &mut oobe_exec)?;
+        let rolled_sshd_cfg = std::fs::read_to_string(oobe_sshd_dir.join("sshd_config"))?;
+        let rolled_keys = std::fs::read_to_string(oobe_sshd_dir.join("authorized_keys"))?;
+        assert!(
+            rolled_sshd_cfg.contains("DenyUsers *"),
+            "OOBE rollback must lock down sshd_config with DenyUsers *: {rolled_sshd_cfg}"
+        );
+        assert!(
+            rolled_keys.trim().is_empty(),
+            "OOBE rollback must clear authorized_keys"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage6_web_crypto_shred_acl_secrets_vault_wg_keygen_and_uki_slot_flow_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. ACL: CryptoShred остаётся строго UID=0, а WebEmergencyCryptoShred разрешён для _fwapi (941) и запрещён для _fwcli (943).
+        assert!(
+            authorize_agent_request_for_uid(
+                &AgentRequest::CryptoShred {
+                    luks2_header_path: None
+                },
+                941
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_agent_request_for_uid(
+                &AgentRequest::WebEmergencyCryptoShred {
+                    actor: "admin".to_owned(),
+                    incident_reason: "INC-2026-EMERGENCY-WIPE".to_owned()
+                },
+                941
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_agent_request_for_uid(
+                &AgentRequest::WebEmergencyCryptoShred {
+                    actor: "admin".to_owned(),
+                    incident_reason: "INC-2026-EMERGENCY-WIPE".to_owned()
+                },
+                943
+            )
+            .is_err()
+        );
+
+        // 2. Secrets store CRUD + path-traversal rejection + WireGuard X25519 keygen
+        let dir = tempfile::tempdir()?;
+        let sec_dir = dir.path().join("secrets");
+        assert!(put_secret_in_dir(&sec_dir, "../escape", "val").is_err());
+        assert!(put_secret_in_dir(&sec_dir, ".hidden", "val").is_err());
+        let saved = put_secret_in_dir(&sec_dir, "ipsec_branch_psk", "super-secret-psk-value")?;
+        assert_eq!(saved.name, "ipsec_branch_psk");
+        let listed = list_secrets_in_dir(&sec_dir)?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "ipsec_branch_psk");
+
+        let mat = generate_wg_key_material_helper(
+            None,
+            &sec_dir,
+            Some("wg0_server_key"),
+            true,
+            true,
+            None,
+        )?;
+        assert_eq!(mat.secret_ref.as_deref(), Some("secret:wg0_server_key"));
+        assert!(
+            mat.server_public_key_b64
+                .as_deref()
+                .is_some_and(|s| s.len() == 44)
+        );
+        assert!(
+            mat.client_private_key_b64
+                .as_deref()
+                .is_some_and(|s| s.len() == 44)
+        );
+        assert!(
+            mat.client_public_key_b64
+                .as_deref()
+                .is_some_and(|s| s.len() == 44)
+        );
+        assert!(
+            mat.preshared_key_b64
+                .as_deref()
+                .is_some_and(|s| s.len() == 44)
+        );
+
+        // Verify deriving pubkey from the stored server private key produces the exact same public key
+        let stored_path = sec_dir.join("wg0_server_key");
+        let derived = derive_wg_public_key_b64_from_ref(Some(&stored_path.display().to_string()));
+        assert_eq!(derived, mat.server_public_key_b64);
+        assert!(delete_secret_in_dir(&sec_dir, "ipsec_branch_psk")?);
+        assert!(!delete_secret_in_dir(&sec_dir, "ipsec_branch_psk")?);
+
+        // 3. UKI A/B install -> stage -> rollback -> stage -> confirm
+        let state_dir = dir.path().join("slot-state");
+        let slot_mgr = build_agent_slot_manager(&state_dir);
+        let mut hsm = InMemoryHsm::new();
+        let ks = firewall_crypto::DeviceKeyStore::load_or_init(
+            &dir.path().join("ks-uki"),
+            &mut hsm,
+            1_750_000_000,
+        )?;
+        let mut fake_uki = vec![0x90u8; 256];
+        fake_uki[0] = b'M';
+        fake_uki[1] = b'Z';
+        let uki_sha =
+            hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &fake_uki).as_ref());
+        let manifest_bytes = firewall_update::sign_update_manifest(
+            ks.device_signer(),
+            &firewall_update::UpdateManifestHeader {
+                version: "1.2.0".to_owned(),
+                security_epoch: 1,
+                target_slot: SystemSlot::SlotB,
+                created_at_utc: "2026-12-06T00:00:00Z".to_owned(),
+            },
+            &firewall_update::UpdateManifestPayload {
+                image_size_bytes: 256,
+                rootfs_sha256: "a".repeat(64),
+                verity_root_hash: "b".repeat(64),
+                uki_sha256: uki_sha,
+                notes: "test".to_owned(),
+            },
+        )?;
+        let manifest_str = String::from_utf8(manifest_bytes)?;
+        let uki_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &fake_uki);
+        let (st_after_install, _) = install_signed_uki_with_policy(
+            &slot_mgr,
+            "1.2.0",
+            &uki_b64,
+            Some(&manifest_str),
+            &ks.device_signer().public_key(),
+            0,
+        )?;
+        assert!(
+            st_after_install
+                .installed_uki_files
+                .iter()
+                .any(|f| f == "firewall-slot-b-1.2.0.efi")
+        );
+        let staged = slot_mgr.stage_next_slot("1.2.0")?;
+        assert!(staged.pending_upgrade);
+        assert_eq!(staged.active_slot, SystemSlot::SlotB);
+        let rolled = slot_mgr.rollback_pending_upgrade()?;
+        assert!(!rolled.pending_upgrade);
+        assert_eq!(rolled.active_slot, SystemSlot::SlotA);
         Ok(())
     }
 }

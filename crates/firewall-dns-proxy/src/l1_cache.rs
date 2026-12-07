@@ -18,6 +18,8 @@ pub struct DnsCacheKey {
     pub qname: String,
     pub qtype: u16,
     pub qclass: u16,
+    pub dnssec_do: bool,
+    pub checking_disabled: bool,
 }
 
 impl DnsCacheKey {
@@ -26,6 +28,8 @@ impl DnsCacheKey {
             qname: self.qname.to_ascii_lowercase(),
             qtype: self.qtype,
             qclass: self.qclass,
+            dnssec_do: self.dnssec_do,
+            checking_disabled: self.checking_disabled,
         }
     }
 }

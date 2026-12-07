@@ -307,6 +307,20 @@ impl RevisionStore {
         Ok(target)
     }
 
+    /// Помечает существующую подписанную ревизию как `Golden` в индексе слота.
+    pub fn mark_revision_golden(
+        &self,
+        rev_id: u64,
+        signer: &HybridKeyPair,
+        min_revision_epoch: u64,
+    ) -> Result<(), ConfigError> {
+        let pubkey = signer.public_key();
+        let (_hdr, _cfg) = self.load_verified_revision(rev_id, &pubkey, min_revision_epoch)?;
+        let mut index = self.load_index_verified(&pubkey)?;
+        index.golden_rev_id = Some(rev_id);
+        self.save_index(signer, &index)
+    }
+
     /// Подписывает (`DOMAIN_PENDING_BARRIER_V1`) и атомарно записывает барьер `pending_commit`
     /// перед применением изменений в ядро (`Barrier-First Saga`).
     pub fn write_pending_barrier(

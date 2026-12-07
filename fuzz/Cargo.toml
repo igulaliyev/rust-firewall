@@ -23,7 +23,7 @@ firewall-ha = { path = "../crates/firewall-ha" }
 firewall-services = { path = "../crates/firewall-services" }
 firewall-api = { path = "../crates/firewall-api" }
 policy-ir = { path = "../crates/policy-ir" }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 
 [profile.release]
 opt-level = 1

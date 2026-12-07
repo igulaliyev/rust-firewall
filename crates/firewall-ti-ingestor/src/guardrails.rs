@@ -72,12 +72,35 @@ impl TiGuardrailEngine {
         }
     }
 
-    /// Проверяет и применяет обновлённый набор CIDR для `feed_id`.
+    /// Обновляет глобальные параметры предохранителей (`max_total_cidr_elements`, allowlist)
+    /// БЕЗ сброса накопленного кэша `lkg_by_feed` (сохраняя защиту от отравления при reload конфига).
+    pub fn update_global_config(&mut self, cfg: TiGuardrailsConfig) {
+        self.cfg = cfg;
+    }
+
+    /// Проверяет и применяет обновлённый набор CIDR для `feed_id` с глобальной политикой.
     /// При нарушении `max_delta_percent` или глобального бюджета сохраняет `Last Known Good`.
     pub fn evaluate_and_commit_feed(
         &mut self,
         feed_id: &str,
         raw_cidrs: &[IpNet],
+    ) -> TiFeedApplyOutcome {
+        self.evaluate_and_commit_feed_with_policy(
+            feed_id,
+            raw_cidrs,
+            self.cfg.max_delta_percent,
+            self.cfg.cold_start_bypass_delta,
+        )
+    }
+
+    /// Проверяет и применяет обновлённый набор CIDR для `feed_id` с индивидуальной per-feed политикой
+    /// (`max_delta_percent`, `cold_start_bypass_delta`).
+    pub fn evaluate_and_commit_feed_with_policy(
+        &mut self,
+        feed_id: &str,
+        raw_cidrs: &[IpNet],
+        max_delta_percent: u8,
+        cold_start_bypass_delta: bool,
     ) -> TiFeedApplyOutcome {
         let sanitized = subtract_cidr_list(raw_cidrs, &self.cfg.never_block_allowlist);
         // Защита от скрытого покрытия всего Интернета малым числом широких префиксов (например, 32× /5 = 0.0.0.0/0):
@@ -112,24 +135,24 @@ impl TiGuardrailEngine {
             if prev_count > 0 {
                 let diff = candidate_count.abs_diff(prev_count);
                 let delta_pct = diff.saturating_mul(100) / prev_count;
-                if delta_pct > usize::from(self.cfg.max_delta_percent) {
+                if delta_pct > usize::from(max_delta_percent) {
                     return TiFeedApplyOutcome::RejectedPoisonedDelta {
                         feed_id: feed_id.to_owned(),
                         previous_count: prev_count,
                         candidate_count,
                         delta_percent: u16::try_from(delta_pct).unwrap_or(u16::MAX),
-                        max_delta_percent: self.cfg.max_delta_percent,
+                        max_delta_percent,
                         kept_lkg_count: prev_count,
                     };
                 }
             }
-        } else if !self.cfg.cold_start_bypass_delta && candidate_count > 0 {
+        } else if !cold_start_bypass_delta && candidate_count > 0 {
             return TiFeedApplyOutcome::RejectedPoisonedDelta {
                 feed_id: feed_id.to_owned(),
                 previous_count: 0,
                 candidate_count,
                 delta_percent: 100,
-                max_delta_percent: self.cfg.max_delta_percent,
+                max_delta_percent,
                 kept_lkg_count: 0,
             };
         }

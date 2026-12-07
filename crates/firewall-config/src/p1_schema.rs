@@ -287,6 +287,8 @@ pub struct GatewayGroupConfig {
 #[serde(deny_unknown_fields)]
 pub struct PbrRuleConfig {
     pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub family: AddressFamily,
     pub ingress_zone: String,
     #[serde(default)]
@@ -380,6 +382,12 @@ pub struct PrefixListEntryConfig {
     pub seq: u32,
     pub permit: bool,
     pub cidr: IpNet,
+    /// Нижняя граница длины префикса (`ge`); если не задана (и `le` не задан), применяются все подсети `cidr+`.
+    #[serde(default)]
+    pub ge: Option<u8>,
+    /// Верхняя граница длины префикса (`le`).
+    #[serde(default)]
+    pub le: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +458,8 @@ pub enum BgpHaStandbyMode {
 #[serde(deny_unknown_fields)]
 pub struct BgpNeighborConfig {
     pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub peer_ip: IpAddr,
     pub remote_as: u32,
     pub interface: String,
@@ -474,6 +484,9 @@ pub struct BgpNeighborConfig {
     /// P2: приёмник `BGP FlowSpec RX` (RFC 8955/8956) строго под `Policy Guard`.
     #[serde(default)]
     pub flowspec_rx: bool,
+    /// Необязательное человекочитаемое описание пира (безопасно усекается по границе UTF-8).
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 const fn default_gtsm_hops() -> u8 {
@@ -888,6 +901,8 @@ pub struct DnsProfileConfig {
     #[serde(default)]
     pub block_categories: Vec<String>,
     #[serde(default)]
+    pub blocked_answer_cidrs: Vec<IpNet>,
+    #[serde(default)]
     pub strip_ech_svcb: bool,
     #[serde(default)]
     pub enable_dns_snoop_ip: bool,
@@ -939,6 +954,10 @@ pub struct TiDnsConfig {
     pub never_block_allowlist: Vec<IpNet>,
     #[serde(default)]
     pub never_block_domains: Vec<String>,
+    #[serde(default)]
+    pub mmdb_path: Option<String>,
+    #[serde(default)]
+    pub blocked_countries: Vec<String>,
     #[serde(default = "default_max_cidr_budget")]
     pub max_total_cidr_elements: u32,
     #[serde(default = "default_max_redirects")]
@@ -961,6 +980,8 @@ impl Default for TiDnsConfig {
         Self {
             never_block_allowlist: Vec::new(),
             never_block_domains: Vec::new(),
+            mmdb_path: None,
+            blocked_countries: Vec::new(),
             max_total_cidr_elements: default_max_cidr_budget(),
             max_https_redirects: default_max_redirects(),
             feeds: Vec::new(),
@@ -1068,6 +1089,12 @@ pub struct XdrPostureConfig {
     pub ssf_stream_id_node_a: String,
     #[serde(default)]
     pub ssf_stream_id_node_b: String,
+    #[serde(default)]
+    pub ssf_poll_url: String,
+    #[serde(default)]
+    pub ssf_issuer: String,
+    #[serde(default)]
+    pub ssf_audience: String,
     #[serde(default = "default_posture_poll_sec")]
     pub poll_interval_sec: u16,
     #[serde(default = "default_posture_max_age_sec")]
@@ -1100,6 +1127,9 @@ impl Default for XdrPostureConfig {
             mldsa65_pubkey_b64: String::new(),
             ssf_stream_id_node_a: String::new(),
             ssf_stream_id_node_b: String::new(),
+            ssf_poll_url: String::new(),
+            ssf_issuer: String::new(),
+            ssf_audience: String::new(),
             poll_interval_sec: default_posture_poll_sec(),
             max_age_sec: default_posture_max_age_sec(),
             blast_radius_max_quarantine_percent: default_blast_radius_pct(),
@@ -1165,4 +1195,97 @@ impl Default for HaClusterConfig {
             max_sync_frame_bytes: default_ha_max_frame(),
         }
     }
+}
+
+/// Декларативная конфигурация одного туннеля `IPsec (strongSwan VICI + XFRM if_id)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpsecTunnelConfig {
+    pub id: String,
+    /// Имя `InterfaceKind::Xfrm` интерфейса с заданным `xfrm_if_id`.
+    pub xfrm_interface: String,
+    #[serde(default)]
+    pub local_addrs: Vec<IpAddr>,
+    #[serde(default)]
+    pub remote_addrs: Vec<IpAddr>,
+    #[serde(default)]
+    pub local_ts: Vec<IpNet>,
+    #[serde(default)]
+    pub remote_ts: Vec<IpNet>,
+    #[serde(default = "default_ike_proposals")]
+    pub ike_proposals: String,
+    #[serde(default = "default_esp_proposals")]
+    pub esp_proposals: String,
+    #[serde(default)]
+    pub psk_secret_ref: Option<String>,
+}
+
+fn default_ike_proposals() -> String {
+    "aes256gcm16-prfsha384-x25519".to_owned()
+}
+fn default_esp_proposals() -> String {
+    "aes256gcm16-x25519".to_owned()
+}
+
+/// Декларативная секция Site-to-Site `IPsec (strongSwan VICI)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpsecConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub tunnels: Vec<IpsecTunnelConfig>,
+}
+
+/// Сервер точного времени `Chrony` (`NTS` / `vrf-mgmt`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtpServerConfig {
+    pub address: String,
+    #[serde(default = "default_true_flag")]
+    pub nts: bool,
+    #[serde(default = "default_true_flag")]
+    pub iburst: bool,
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+/// Декларативная конфигурация `Chrony + NTS` (привязка к `vrf-mgmt` для `Secure Time Floor`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_vrf_mgmt_name")]
+    pub vrf: String,
+    #[serde(default)]
+    pub servers: Vec<NtpServerConfig>,
+}
+
+impl Default for NtpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            vrf: default_vrf_mgmt_name(),
+            servers: Vec::new(),
+        }
+    }
+}
+
+/// Декларативная конфигурация `DHCP Relay` (UDPv4 `67/68` + RFC 3046 Option 82 / UDPv6 `546/547`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpRelayConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub downstream_interfaces: Vec<String>,
+    #[serde(default)]
+    pub upstream_servers: Vec<IpAddr>,
+    #[serde(default)]
+    pub insert_option82: bool,
+    #[serde(default)]
+    pub circuit_id_prefix: String,
 }

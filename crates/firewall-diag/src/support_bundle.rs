@@ -54,13 +54,13 @@ pub fn build_sanitized_support_bundle(
     let mut manifest_entries = Vec::with_capacity(json_docs.len() + text_logs.len());
 
     for &(path, val) in json_docs {
-        let mut clean_val = redact_diagnostic_value(val);
+        // Сначала удаляем ANSI/BiDi/управляющие символы из ключей и строк JSON, чтобы обфускация
+        // вида `"password\u001b[0m"` или `"password\u001b[0m=secret"` не обошла редактирование секретов!
+        let ansi_clean = strip_ansi_in_json(val);
+        let mut clean_val = redact_diagnostic_value(&ansi_clean);
         if let Some(cpan) = crypto_pan {
             clean_val = anonymize_ips_in_json(&clean_val, cpan);
         }
-        // Для JSON-документов удаляем ANSI/BiDi/управляющие символы внутри строковых значений
-        // без HTML-экранирования `<`/`>`, чтобы сохранённый JSON оставался синтаксически точным!
-        clean_val = strip_ansi_in_json(&clean_val);
         let raw_json = serde_json::to_string_pretty(&clean_val).unwrap_or_else(|_| "{}".to_owned());
         push_bundle_file(path, raw_json, &mut files, &mut manifest_entries);
     }

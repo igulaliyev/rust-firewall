@@ -13,11 +13,12 @@ pub mod shadowing_diff;
 use std::collections::BTreeMap;
 
 use firewall_config::{
-    BridgeProfileConfig, DnatRuleConfig, DynamicRoutingConfig, EbpfAccelerationConfig,
-    FirewallConfig, FlowSpecRuleConfig, FlowtableConfig, HaClusterConfig, HardwareProfile,
-    InterVrfLeakRouteConfig, IpsConfig, ManagementAuthConfig, MirroringConfig,
-    MultiWanRoutingConfig, QosConfig, SnatRuleConfig, StormControlConfig, SysctlClassCTuning,
-    TelemetryAnalyticsConfig, TenantVrfConfig, TiDnsConfig, XdrPostureConfig, ZoneConfig,
+    BridgeProfileConfig, DhcpRelayConfig, DnatRuleConfig, DynamicRoutingConfig,
+    EbpfAccelerationConfig, FirewallConfig, FlowSpecRuleConfig, FlowtableConfig, HaClusterConfig,
+    HardwareProfile, InterVrfLeakRouteConfig, IpsConfig, IpsecConfig, ManagementAuthConfig,
+    MirroringConfig, MultiWanRoutingConfig, NtpConfig, QosConfig, SnatRuleConfig,
+    StormControlConfig, SysctlClassCTuning, TelemetryAnalyticsConfig, TenantVrfConfig, TiDnsConfig,
+    XdrPostureConfig, ZoneConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,11 +28,12 @@ pub use ct_label::{
 pub use error::{ValidationCode, ValidationError};
 pub use iface_dag::{
     CompiledInterface, CompiledNetwork, CompiledRoute, Ipv6AddrGenMode, compile_interface_dag,
+    normalize_mac_match, normalize_pci_match, normalize_pci_or_mac_match,
 };
 pub use nat_and_rules::{CompileContext, CompiledRule, validate_and_compile_policy_rules};
 pub use object_dag::{
-    CompiledAddressSet, CompiledObjects, CompiledService, MAX_OBJECT_GROUP_DEPTH, TagSelectorExpr,
-    compile_object_dag, eval_tag_selector, parse_tag_selector, short_stable_id8,
+    CompiledAddressSet, CompiledObjects, CompiledService, IpIntervalSet, MAX_OBJECT_GROUP_DEPTH,
+    TagSelectorExpr, compile_object_dag, eval_tag_selector, parse_tag_selector, short_stable_id8,
     validate_spiffe_id,
 };
 pub use p2_validation::{CompiledP2Validation, parse_mac_str, validate_p2_extensions};
@@ -80,6 +82,12 @@ pub struct PolicyIr {
     pub xdr_posture: XdrPostureConfig,
     #[serde(default)]
     pub ha: HaClusterConfig,
+    #[serde(default)]
+    pub ipsec: IpsecConfig,
+    #[serde(default)]
+    pub ntp: NtpConfig,
+    #[serde(default)]
+    pub dhcp_relay: DhcpRelayConfig,
     // ---- Скомпилированные секции P2 ----
     #[serde(default)]
     pub bridge_profiles: Vec<BridgeProfileConfig>,
@@ -126,6 +134,13 @@ pub fn compile_policy(
 
     let shadowed_warnings = detect_shadowed_rules(&rules, &objects);
 
+    let mut compiled_routing = cfg.cluster_shared.routing.clone();
+    compiled_routing.pbr_rules.retain(|r| r.enabled);
+    let mut compiled_dynamic_routing = cfg.cluster_shared.dynamic_routing.clone();
+    if let Some(dr) = &mut compiled_dynamic_routing {
+        dr.bgp.neighbors.retain(|n| n.enabled);
+    }
+
     Ok(PolicyIr {
         schema_version: cfg.version,
         node_id: cfg.node_local.node_id.clone(),
@@ -136,14 +151,21 @@ pub fn compile_policy(
         zones,
         objects,
         dnat_rules,
-        one_to_one_nat: cfg.cluster_shared.nat.one_to_one.clone(),
+        one_to_one_nat: cfg
+            .cluster_shared
+            .nat
+            .one_to_one
+            .iter()
+            .filter(|b| b.enabled)
+            .cloned()
+            .collect(),
         snat_rules,
         rules,
         management_auth: cfg.cluster_shared.management_auth.clone(),
         sysctl_tuning: cfg.cluster_shared.sysctl_tuning.clone(),
         shadowed_warnings,
-        routing: cfg.cluster_shared.routing.clone(),
-        dynamic_routing: cfg.cluster_shared.dynamic_routing.clone(),
+        routing: compiled_routing,
+        dynamic_routing: compiled_dynamic_routing,
         qos: cfg.cluster_shared.qos.clone(),
         mirroring: cfg.cluster_shared.mirroring.clone(),
         l2_storm_control: cfg.cluster_shared.l2_storm_control.clone(),
@@ -153,6 +175,9 @@ pub fn compile_policy(
         telemetry: cfg.cluster_shared.telemetry.clone(),
         xdr_posture: cfg.cluster_shared.xdr_posture.clone(),
         ha: cfg.cluster_shared.ha.clone(),
+        ipsec: cfg.cluster_shared.ipsec.clone(),
+        ntp: cfg.cluster_shared.ntp.clone(),
+        dhcp_relay: cfg.cluster_shared.dhcp_relay.clone(),
         bridge_profiles: cfg.cluster_shared.bridge_profiles.clone(),
         tenant_vrfs: cfg.cluster_shared.tenant_vrfs.clone(),
         vrf_iface_to_zone: p2_compiled.vrf_iface_to_zone,
@@ -239,6 +264,7 @@ mod tests {
         });
         cfg.cluster_shared.nat.dnat.push(DnatRuleConfig {
             id: "dnat-1".to_owned(),
+            enabled: true,
             ingress_zone: "wan".to_owned(),
             ingress_interface: None,
             family: AddressFamily::Ipv4,
@@ -251,6 +277,7 @@ mod tests {
         });
         cfg.cluster_shared.rules.push(RuleConfig {
             id: "r1".to_owned(),
+            enabled: true,
             uid: None,
             chain: RuleChain::Forward,
             family: AddressFamily::Ipv4,
@@ -348,6 +375,7 @@ mod tests {
         // SNAT на node_address в HA обязан отклоняться (ErrHaNodeAddressForbidden)
         cfg.cluster_shared.nat.snat.push(SnatRuleConfig {
             id: "snat-ha-bad".to_owned(),
+            enabled: true,
             ingress_zones: vec!["lan".to_owned()],
             egress_zone: "wan".to_owned(),
             egress_interface: Some("eth0".to_owned()),
@@ -432,6 +460,7 @@ mod tests {
         });
         cfg.cluster_shared.rules.push(RuleConfig {
             id: "allow-web".to_owned(),
+            enabled: true,
             uid: None,
             chain: RuleChain::Forward,
             family: AddressFamily::Ipv4,
@@ -880,6 +909,7 @@ mod tests {
         ];
         cfg.cluster_shared.rules.push(RuleConfig {
             id: "allow-a-to-b".to_owned(),
+            enabled: true,
             uid: None,
             chain: RuleChain::Forward,
             family: AddressFamily::Ipv4,
@@ -988,5 +1018,772 @@ mod tests {
         assert!(codes.contains(&ValidationCode::ErrBridgeSlaveHasL3OrZone));
         assert!(codes.contains(&ValidationCode::ErrInvalidSpiffeId));
         assert!(codes.contains(&ValidationCode::ErrInterVrfLeakInvalid));
+    }
+
+    #[test]
+    fn p1_deny_above_allow_invalidates_ct_label_and_nested_group_keeps_tag_selector() {
+        let mut cfg = empty_test_config("fw-p1", "cl-p1");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "lan".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+            ZoneConfig {
+                name: "wan".to_owned(),
+                role: ZoneRole::External,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::Strict,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "eth0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("lan".to_owned()),
+                mtu: 1500,
+                node_addresses: vec![net("10.10.0.1/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth1".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("wan".to_owned()),
+                mtu: 1500,
+                node_addresses: vec![net("198.51.100.2/24")],
+                ..Default::default()
+            },
+        ];
+        cfg.cluster_shared.rules.push(RuleConfig {
+            id: "allow-lan-to-wan".to_owned(),
+            enabled: true,
+            uid: None,
+            chain: RuleChain::Forward,
+            family: AddressFamily::Ipv4,
+            ingress_zone: "lan".to_owned(),
+            ingress_interface: None,
+            egress_zone: "wan".to_owned(),
+            egress_interface: None,
+            nat_mode: NatMode::Routed,
+            dnat_ref: None,
+            source: EndpointMatch::Cidr(net("10.10.0.0/24")),
+            destination: EndpointMatch::Any,
+            destination_ipv6_suffix: None,
+            prefix_from_interface: None,
+            service_ref: None,
+            protocol: Some(L4Proto::Tcp),
+            destination_ports: vec![PortRange {
+                start: 443,
+                end: 443,
+            }],
+            syn_protection: SynProtectionConfig::default(),
+            action: RuleAction::Allow,
+            ips_profile: None,
+            schedule_ref: None,
+            revoke_mode: RevokeMode::Immediate,
+            log_enabled: false,
+        });
+        // 1. Вложенная группа наследует `tag_selector` дочерней группы
+        cfg.cluster_shared
+            .objects
+            .addresses
+            .push(firewall_config::AddressObjectConfig {
+                id: "addr-tagged-web".to_owned(),
+                cidrs: vec![net("10.77.0.0/24")],
+                ranges: vec![],
+                dynamic_empty_ok: false,
+                tags: vec!["env:prod".to_owned(), "role:web".to_owned()],
+            });
+        cfg.cluster_shared.groups.push(ObjectGroupConfig {
+            id: "grp-child-tagged".to_owned(),
+            kind: ObjectKind::Address,
+            members: vec![],
+            tag_selector: Some("env:prod AND role:web".to_owned()),
+            max_entries: 64,
+        });
+        cfg.cluster_shared.groups.push(ObjectGroupConfig {
+            id: "grp-parent-nested".to_owned(),
+            kind: ObjectKind::Address,
+            members: vec!["grp-child-tagged".to_owned()],
+            tag_selector: None,
+            max_entries: 64,
+        });
+
+        let ir1 = compile_policy(&cfg, &CompileContext::default())
+            .unwrap_or_else(|e| panic!("ir1 compile failed: {e:?}"));
+        let parent_set = ir1
+            .objects
+            .address_sets
+            .get("grp-parent-nested")
+            .unwrap_or_else(|| panic!("missing grp-parent-nested"));
+        assert!(
+            parent_set
+                .v4_cidrs
+                .iter()
+                .any(|c| c.to_string() == "10.77.0.0/24"),
+            "вложенная группа потеряла tag_selector дочерней группы: {:?}",
+            parent_set.v4_cidrs
+        );
+
+        let allow_before = ir1
+            .rules
+            .iter()
+            .find(|r| r.id == "allow-lan-to-wan")
+            .unwrap_or_else(|| panic!("missing allow-lan-to-wan"))
+            .clone();
+
+        // 2. Вставляем новое правило `Drop` ПОВЕРХ неизменившегося `allow-lan-to-wan`
+        let mut cfg2 = cfg.clone();
+        cfg2.cluster_shared.rules.insert(
+            0,
+            RuleConfig {
+                id: "deny-bad-host".to_owned(),
+                enabled: true,
+                uid: None,
+                chain: RuleChain::Forward,
+                family: AddressFamily::Ipv4,
+                ingress_zone: "lan".to_owned(),
+                ingress_interface: None,
+                egress_zone: "wan".to_owned(),
+                egress_interface: None,
+                nat_mode: NatMode::Routed,
+                dnat_ref: None,
+                source: EndpointMatch::Cidr(net("10.10.0.99/32")),
+                destination: EndpointMatch::Any,
+                destination_ipv6_suffix: None,
+                prefix_from_interface: None,
+                service_ref: None,
+                protocol: Some(L4Proto::Tcp),
+                destination_ports: vec![PortRange {
+                    start: 443,
+                    end: 443,
+                }],
+                syn_protection: SynProtectionConfig::default(),
+                action: RuleAction::Drop,
+                ips_profile: None,
+                schedule_ref: None,
+                revoke_mode: RevokeMode::Immediate,
+                log_enabled: true,
+            },
+        );
+        let mut prev_gens = BTreeMap::new();
+        for r in &ir1.rules {
+            prev_gens.insert(
+                r.id.clone(),
+                (r.semantics_digest.clone(), r.ct_label.rule_gen),
+            );
+        }
+        let ctx2 = CompileContext {
+            previous_rule_gens: prev_gens,
+            ..CompileContext::default()
+        };
+        let ir2 =
+            compile_policy(&cfg2, &ctx2).unwrap_or_else(|e| panic!("ir2 compile failed: {e:?}"));
+        let allow_after = ir2
+            .rules
+            .iter()
+            .find(|r| r.id == "allow-lan-to-wan")
+            .unwrap_or_else(|| panic!("missing allow-lan-to-wan in ir2"));
+        assert_ne!(allow_before.semantics_digest, allow_after.semantics_digest);
+        assert_eq!(
+            allow_after.ct_label.rule_gen,
+            allow_before.ct_label.rule_gen + 1
+        );
+
+        let prev_snaps: Vec<_> = ir1
+            .rules
+            .iter()
+            .map(CompiledRule::to_gen_snapshot)
+            .collect();
+        let curr_snaps: Vec<_> = ir2
+            .rules
+            .iter()
+            .map(CompiledRule::to_gen_snapshot)
+            .collect();
+        let plan = compute_revocation_plan(&prev_snaps, &curr_snaps);
+        assert!(
+            plan.revoked_labels.contains(&allow_before.ct_label),
+            "старая метка Allow должна быть отозвана при вставке Deny выше: {:?}",
+            plan.revoked_labels
+        );
+    }
+
+    #[test]
+    fn p1_audit_graceful_allow_immediate_deny_group_cap_and_bgp_prefix_validation() {
+        // 1. Вставка `Drop (Immediate)` поверх `Allow (Graceful)` ОБЯЗАНА отозвать старую метку Allow!
+        let mut cfg = empty_test_config("fw-p1-ir", "cl-p1");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "lan".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+            ZoneConfig {
+                name: "wan".to_owned(),
+                role: ZoneRole::External,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::Strict,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "eth0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("lan".to_owned()),
+                mtu: 1500,
+                node_addresses: vec![net("10.10.0.1/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "eth1".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("wan".to_owned()),
+                mtu: 1500,
+                node_addresses: vec![net("198.51.100.2/24")],
+                ..Default::default()
+            },
+        ];
+        cfg.cluster_shared.rules.push(RuleConfig {
+            id: "allow-graceful".to_owned(),
+            enabled: true,
+            uid: None,
+            chain: RuleChain::Forward,
+            family: AddressFamily::Ipv4,
+            ingress_zone: "lan".to_owned(),
+            ingress_interface: None,
+            egress_zone: "wan".to_owned(),
+            egress_interface: None,
+            nat_mode: NatMode::Routed,
+            dnat_ref: None,
+            source: EndpointMatch::Cidr(net("10.10.0.0/24")),
+            destination: EndpointMatch::Any,
+            destination_ipv6_suffix: None,
+            prefix_from_interface: None,
+            service_ref: None,
+            protocol: Some(L4Proto::Tcp),
+            destination_ports: vec![PortRange::single(443)],
+            syn_protection: SynProtectionConfig::default(),
+            action: RuleAction::Allow,
+            ips_profile: None,
+            schedule_ref: None,
+            revoke_mode: RevokeMode::Graceful,
+            log_enabled: false,
+        });
+        let ir1 = compile_policy(&cfg, &CompileContext::default())
+            .unwrap_or_else(|e| panic!("ir1 failed: {e:?}"));
+        let allow_before = ir1
+            .rules
+            .iter()
+            .find(|r| r.id == "allow-graceful")
+            .unwrap_or_else(|| panic!("missing allow-graceful"))
+            .clone();
+
+        let mut cfg2 = cfg.clone();
+        cfg2.cluster_shared.rules.insert(
+            0,
+            RuleConfig {
+                id: "deny-immediate".to_owned(),
+                enabled: true,
+                uid: None,
+                chain: RuleChain::Forward,
+                family: AddressFamily::Ipv4,
+                ingress_zone: "lan".to_owned(),
+                ingress_interface: None,
+                egress_zone: "wan".to_owned(),
+                egress_interface: None,
+                nat_mode: NatMode::Routed,
+                dnat_ref: None,
+                source: EndpointMatch::Cidr(net("10.10.0.42/32")),
+                destination: EndpointMatch::Any,
+                destination_ipv6_suffix: None,
+                prefix_from_interface: None,
+                service_ref: None,
+                protocol: Some(L4Proto::Tcp),
+                destination_ports: vec![PortRange::single(443)],
+                syn_protection: SynProtectionConfig::default(),
+                action: RuleAction::Drop,
+                ips_profile: None,
+                schedule_ref: None,
+                revoke_mode: RevokeMode::Immediate,
+                log_enabled: true,
+            },
+        );
+        let mut prev_gens = BTreeMap::new();
+        for r in &ir1.rules {
+            prev_gens.insert(
+                r.id.clone(),
+                (r.semantics_digest.clone(), r.ct_label.rule_gen),
+            );
+        }
+        let ir2 = compile_policy(
+            &cfg2,
+            &CompileContext {
+                previous_rule_gens: prev_gens,
+                ..CompileContext::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("ir2 failed: {e:?}"));
+        let prev_snaps: Vec<_> = ir1
+            .rules
+            .iter()
+            .map(CompiledRule::to_gen_snapshot)
+            .collect();
+        let curr_snaps: Vec<_> = ir2
+            .rules
+            .iter()
+            .map(CompiledRule::to_gen_snapshot)
+            .collect();
+        let rev = compute_revocation_plan(&prev_snaps, &curr_snaps);
+        assert!(
+            rev.revoked_labels.contains(&allow_before.ct_label),
+            "Immediate Drop поверх Graceful Allow обязан отзывать старую метку Allow: {:?}",
+            rev.revoked_labels
+        );
+
+        // 2. Родительская группа (tag_selector: None, max_entries: 4) не может обойти лимит через дочернюю tag_selector группу
+        let mut cfg_cap = cfg.clone();
+        for i in 1u8..=5 {
+            cfg_cap
+                .cluster_shared
+                .objects
+                .addresses
+                .push(AddressObjectConfig {
+                    id: format!("srv-{i}"),
+                    cidrs: vec![net(&format!("10.88.0.{i}/32"))],
+                    ranges: vec![],
+                    dynamic_empty_ok: false,
+                    tags: vec!["tier:edge".to_owned()],
+                });
+        }
+        cfg_cap.cluster_shared.groups.push(ObjectGroupConfig {
+            id: "child-edge".to_owned(),
+            kind: ObjectKind::Address,
+            members: vec![],
+            tag_selector: Some("tier:edge".to_owned()),
+            max_entries: 16,
+        });
+        cfg_cap.cluster_shared.groups.push(ObjectGroupConfig {
+            id: "parent-capped".to_owned(),
+            kind: ObjectKind::Address,
+            members: vec!["child-edge".to_owned()],
+            tag_selector: None,
+            max_entries: 4,
+        });
+        let cap_errs = match compile_policy(&cfg_cap, &CompileContext::default()) {
+            Ok(_) => panic!("ожидалась ошибка превышения max_entries в родительской группе"),
+            Err(e) => e,
+        };
+        assert!(
+            cap_errs
+                .iter()
+                .any(|e| e.code == ValidationCode::ErrInvalidTagSelector
+                    && e.path == "groups.parent-capped.max_entries"),
+            "unexpected cap errors: {cap_errs:?}"
+        );
+
+        // 3. validate_dynamic_routing_bird2 отклоняет ge > le, несовпадение семейства и неканонические host bits
+        let mut cfg_bgp = cfg;
+        cfg_bgp.cluster_shared.dynamic_routing = Some(firewall_config::DynamicRoutingConfig {
+            router_id: "198.51.100.2".to_owned(),
+            prefix_lists: vec![firewall_config::PrefixListConfig {
+                name: "pl-bad".to_owned(),
+                family: AddressFamily::Ipv4,
+                entries: vec![
+                    firewall_config::PrefixListEntryConfig {
+                        seq: 10,
+                        permit: true,
+                        cidr: net("203.0.113.0/24"),
+                        ge: Some(28),
+                        le: Some(25), // ge > le
+                    },
+                    firewall_config::PrefixListEntryConfig {
+                        seq: 20,
+                        permit: true,
+                        cidr: net("2001:db8::/32"), // family mismatch (IPv6 в IPv4 prefix_list)
+                        ge: None,
+                        le: None,
+                    },
+                    firewall_config::PrefixListEntryConfig {
+                        seq: 30,
+                        permit: true,
+                        cidr: net("203.0.113.5/24"), // non-canonical host bits
+                        ge: None,
+                        le: None,
+                    },
+                ],
+            }],
+            bgp: firewall_config::BgpConfig {
+                enabled: true,
+                local_as: 65001,
+                rtbh_prefixes: vec![net("192.0.2.9/24")],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let bgp_errs = match compile_policy(&cfg_bgp, &CompileContext::default()) {
+            Ok(_) => panic!("ожидались ошибки валидации prefix_lists и rtbh_prefixes"),
+            Err(e) => e,
+        };
+        assert!(
+            bgp_errs
+                .iter()
+                .any(|e| e.path == "dynamic_routing.prefix_lists.pl-bad.seq_10")
+        );
+        assert!(
+            bgp_errs
+                .iter()
+                .any(|e| e.path == "dynamic_routing.prefix_lists.pl-bad.seq_20")
+        );
+        assert!(
+            bgp_errs
+                .iter()
+                .any(|e| e.path == "dynamic_routing.prefix_lists.pl-bad.seq_30")
+        );
+        assert!(
+            bgp_errs
+                .iter()
+                .any(|e| e.path == "dynamic_routing.bgp.rtbh_prefixes")
+        );
+    }
+
+    #[test]
+    fn validates_and_normalizes_pci_or_mac_match_bindings() {
+        assert_eq!(
+            normalize_mac_match(" 00-15-5D-01-46-08 "),
+            Some("00:15:5d:01:46:08".to_owned())
+        );
+        assert_eq!(normalize_mac_match("00:00:00:00:00:00"), None);
+        assert_eq!(normalize_mac_match("ff:ff:ff:ff:ff:ff"), None);
+        assert_eq!(normalize_mac_match("01:00:5e:00:00:01"), None);
+        assert_eq!(
+            normalize_pci_match("01:00.0"),
+            Some("0000:01:00.0".to_owned())
+        );
+        assert_eq!(
+            normalize_pci_match("0000:0A:1F.7"),
+            Some("0000:0a:1f.7".to_owned())
+        );
+        assert_eq!(normalize_pci_match("0000:0a:20.0"), None);
+        assert_eq!(normalize_pci_match("0000:0a:00.8"), None);
+
+        let mut cfg = empty_test_config("fw-hw", "cl-hw");
+        cfg.cluster_shared.zones = vec![ZoneConfig {
+            name: "wan".to_owned(),
+            role: ZoneRole::External,
+            default_intra_zone_deny: true,
+            bogons_filter: firewall_config::BogonsFilterMode::Strict,
+        }];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "wan0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("wan".to_owned()),
+                pci_or_mac_match: Some("00-15-5D-01-46-08".to_owned()),
+                node_addresses: vec![net("198.51.100.2/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "lan0".to_owned(),
+                kind: InterfaceKind::Physical,
+                pci_or_mac_match: Some("01:00.0".to_owned()),
+                ..Default::default()
+            },
+        ];
+        let ir = match compile_policy(&cfg, &CompileContext::default()) {
+            Ok(ir) => ir,
+            Err(e) => panic!("expected valid hardware bindings, got {e:?}"),
+        };
+        assert_eq!(
+            ir.network.by_name["wan0"].pci_or_mac_match.as_deref(),
+            Some("00:15:5d:01:46:08")
+        );
+        assert_eq!(
+            ir.network.by_name["lan0"].pci_or_mac_match.as_deref(),
+            Some("0000:01:00.0")
+        );
+
+        // Duplicate MAC + non-physical pci_or_mac_match + invalid format must fail
+        cfg.node_local.interfaces[1].pci_or_mac_match = Some("00:15:5d:01:46:08".to_owned());
+        cfg.node_local.interfaces.push(InterfaceConfig {
+            name: "br0".to_owned(),
+            kind: InterfaceKind::Bridge,
+            pci_or_mac_match: Some("00:15:5d:01:46:09".to_owned()),
+            ..Default::default()
+        });
+        cfg.node_local.interfaces.push(InterfaceConfig {
+            name: "bad0".to_owned(),
+            kind: InterfaceKind::Physical,
+            pci_or_mac_match: Some("ff:ff:ff:ff:ff:ff".to_owned()),
+            ..Default::default()
+        });
+        let errs = match compile_policy(&cfg, &CompileContext::default()) {
+            Ok(_) => panic!("expected pci_or_mac_match validation failures"),
+            Err(e) => e,
+        };
+        assert!(
+            errs.iter()
+                .any(|e| e.code == ValidationCode::ErrDuplicateObjectId
+                    && e.path == "interfaces.lan0")
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.code == ValidationCode::ErrInvalidRuleSpec && e.path == "interfaces.br0")
+        );
+        assert!(
+            errs.iter().any(
+                |e| e.code == ValidationCode::ErrInvalidRuleSpec && e.path == "interfaces.bad0"
+            )
+        );
+    }
+
+    #[test]
+    fn stage4_disabled_rules_nat_pbr_and_bgp_excluded_from_ir_but_checked_for_duplicates() {
+        let mut cfg = empty_test_config("fw-s4", "cl-s4");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "wan".to_owned(),
+                role: ZoneRole::External,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::Strict,
+            },
+            ZoneConfig {
+                name: "lan".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: firewall_config::BogonsFilterMode::None,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "wan0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("wan".to_owned()),
+                node_addresses: vec![net("198.51.100.2/24")],
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "lan0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("lan".to_owned()),
+                node_addresses: vec![net("10.0.10.1/24")],
+                ..Default::default()
+            },
+        ];
+        // Disabled DNAT + disabled paired ACL rule + disabled 1:1 NAT + disabled SNAT
+        cfg.cluster_shared.nat.dnat.push(DnatRuleConfig {
+            id: "dnat-off".to_owned(),
+            enabled: false,
+            ingress_zone: "wan".to_owned(),
+            ingress_interface: Some("wan0".to_owned()),
+            family: AddressFamily::Ipv4,
+            original_destination: ExternalDestSelector::InterfaceIp("wan0".to_owned()),
+            protocol: L4Proto::Tcp,
+            original_port: 443,
+            translate_to: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 10, 50)),
+            translate_port: 443,
+            hairpin: Default::default(),
+        });
+        cfg.cluster_shared
+            .nat
+            .one_to_one
+            .push(firewall_config::OneToOneNatConfig {
+                id: "nat11-off".to_owned(),
+                enabled: false,
+                external_interface: "wan0".to_owned(),
+                external_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 99)),
+                internal_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 10, 99)),
+                hairpin: Default::default(),
+            });
+        cfg.cluster_shared.nat.snat.push(SnatRuleConfig {
+            id: "snat-off".to_owned(),
+            enabled: false,
+            ingress_zones: vec!["lan".to_owned()],
+            egress_zone: "wan".to_owned(),
+            egress_interface: Some("wan0".to_owned()),
+            family: AddressFamily::Ipv4,
+            mode: firewall_config::SnatMode::InterfaceIp,
+            static_source: None,
+        });
+        cfg.cluster_shared.rules = vec![
+            RuleConfig {
+                id: "allow-dnat-off".to_owned(),
+                enabled: false,
+                uid: None,
+                chain: RuleChain::Forward,
+                family: AddressFamily::Ipv4,
+                ingress_zone: "wan".to_owned(),
+                ingress_interface: None,
+                egress_zone: "lan".to_owned(),
+                egress_interface: None,
+                nat_mode: NatMode::Dnat,
+                dnat_ref: Some("dnat-off".to_owned()),
+                source: EndpointMatch::Any,
+                destination: EndpointMatch::Any,
+                destination_ipv6_suffix: None,
+                prefix_from_interface: None,
+                service_ref: None,
+                protocol: Some(L4Proto::Tcp),
+                destination_ports: vec![PortRange::single(443)],
+                syn_protection: SynProtectionConfig::default(),
+                action: RuleAction::Allow,
+                ips_profile: None,
+                schedule_ref: None,
+                revoke_mode: RevokeMode::Immediate,
+                log_enabled: false,
+            },
+            RuleConfig {
+                id: "allow-lan-on".to_owned(),
+                enabled: true,
+                uid: None,
+                chain: RuleChain::Forward,
+                family: AddressFamily::Ipv4,
+                ingress_zone: "lan".to_owned(),
+                ingress_interface: None,
+                egress_zone: "wan".to_owned(),
+                egress_interface: None,
+                nat_mode: NatMode::Routed,
+                dnat_ref: None,
+                source: EndpointMatch::Cidr(net("10.0.10.0/24")),
+                destination: EndpointMatch::Any,
+                destination_ipv6_suffix: None,
+                prefix_from_interface: None,
+                service_ref: None,
+                protocol: Some(L4Proto::Tcp),
+                destination_ports: vec![PortRange::single(443)],
+                syn_protection: SynProtectionConfig::default(),
+                action: RuleAction::Allow,
+                ips_profile: None,
+                schedule_ref: None,
+                revoke_mode: RevokeMode::Immediate,
+                log_enabled: false,
+            },
+        ];
+        // Disabled catch-all PBR rule above a narrower active PBR rule must NOT shadow it!
+        cfg.cluster_shared
+            .routing
+            .gateways
+            .push(firewall_config::WanGatewayConfig {
+                id: "gw1".to_owned(),
+                interface: "wan0".to_owned(),
+                family: AddressFamily::Ipv4,
+                nexthop: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    198, 51, 100, 1,
+                ))),
+                table_id: 100,
+                mark_id: 1,
+                health_check: Default::default(),
+            });
+        cfg.cluster_shared
+            .routing
+            .gateway_groups
+            .push(firewall_config::GatewayGroupConfig {
+                id: "grp1".to_owned(),
+                mode: firewall_config::GatewayGroupMode::Failover,
+                failback: Default::default(),
+                sticky: Default::default(),
+                members: vec![firewall_config::GatewayGroupMemberConfig {
+                    gateway: "gw1".to_owned(),
+                    tier: 1,
+                    weight: 100,
+                }],
+                on_all_down: Default::default(),
+                allow_cross_zone_failover: false,
+            });
+        cfg.cluster_shared.routing.pbr_rules = vec![
+            firewall_config::PbrRuleConfig {
+                id: "pbr-broad-off".to_owned(),
+                enabled: false,
+                family: AddressFamily::Ipv4,
+                ingress_zone: "lan".to_owned(),
+                source_cidr: None,
+                destination_cidr: None,
+                protocol: None,
+                destination_ports: vec![],
+                bypass_local_routes: true,
+                target_group: "grp1".to_owned(),
+                qos_class_id: None,
+            },
+            firewall_config::PbrRuleConfig {
+                id: "pbr-narrow-on".to_owned(),
+                enabled: true,
+                family: AddressFamily::Ipv4,
+                ingress_zone: "lan".to_owned(),
+                source_cidr: Some(net("10.0.10.0/24")),
+                destination_cidr: None,
+                protocol: None,
+                destination_ports: vec![],
+                bypass_local_routes: true,
+                target_group: "grp1".to_owned(),
+                qos_class_id: None,
+            },
+        ];
+        // Disabled BGP neighbor without RFC 8212 policies must be excluded cleanly
+        cfg.cluster_shared.dynamic_routing = Some(firewall_config::DynamicRoutingConfig {
+            router_id: "10.0.10.1".to_owned(),
+            ecmp_l4_hash: true,
+            bfd_profiles: vec![],
+            rpki: Default::default(),
+            prefix_lists: vec![],
+            bgp: firewall_config::BgpConfig {
+                enabled: true,
+                local_as: 65000,
+                ebgp_requires_policy: true,
+                graceful_restart: true,
+                graceful_shutdown_drain_sec: 15,
+                ha_standby_mode: Default::default(),
+                neighbors: vec![firewall_config::BgpNeighborConfig {
+                    id: "bgp-off".to_owned(),
+                    enabled: false,
+                    peer_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1)),
+                    remote_as: 65001,
+                    interface: "wan0".to_owned(),
+                    bgp_role: None,
+                    gtsm_hops: 1,
+                    auth: None,
+                    bfd_profile: None,
+                    max_prefix: None,
+                    import_policy: None,
+                    export_policy: None,
+                    rtbh_community: None,
+                    flowspec_tx: false,
+                    flowspec_rx: false,
+                    description: None,
+                }],
+                rtbh_prefixes: vec![],
+            },
+            ospf: Default::default(),
+            allowed_tenant_vrfs: vec![],
+        });
+
+        let ir = compile_policy(&cfg, &CompileContext::default())
+            .unwrap_or_else(|e| panic!("expected disabled entries to compile cleanly: {e:?}"));
+        assert!(ir.dnat_rules.is_empty());
+        assert!(ir.one_to_one_nat.is_empty());
+        assert!(ir.snat_rules.is_empty());
+        assert_eq!(ir.rules.len(), 1);
+        assert_eq!(ir.rules[0].id, "allow-lan-on");
+        assert_eq!(ir.routing.pbr_rules.len(), 1);
+        assert_eq!(ir.routing.pbr_rules[0].id, "pbr-narrow-on");
+        assert!(
+            ir.dynamic_routing
+                .as_ref()
+                .is_some_and(|dr| dr.bgp.neighbors.is_empty())
+        );
+
+        // Duplicate rule ID must still be rejected even when one copy is disabled
+        let mut dup_cfg = cfg.clone();
+        let mut dup_rule = dup_cfg.cluster_shared.rules[0].clone();
+        dup_rule.id = "allow-lan-on".to_owned();
+        dup_cfg.cluster_shared.rules.push(dup_rule);
+        let errs = match compile_policy(&dup_cfg, &CompileContext::default()) {
+            Ok(_) => panic!("expected duplicate rule ID error"),
+            Err(e) => e,
+        };
+        assert!(
+            errs.iter()
+                .any(|e| e.code == ValidationCode::ErrDuplicateRuleId)
+        );
     }
 }

@@ -264,14 +264,40 @@ fn is_safe_sysctl_ifname(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+fn is_init_net_only_sysctl(rel: &str) -> bool {
+    rel == "net/netfilter/nf_conntrack_max"
+        || rel.starts_with("kernel/")
+        || rel.starts_with("net/core/")
+}
+
+fn is_running_in_non_init_netns(proc_sys_root: &Path) -> bool {
+    if proc_sys_root != Path::new("/proc/sys") {
+        return false;
+    }
+    match (
+        fs::read_link("/proc/1/ns/net"),
+        fs::read_link("/proc/self/ns/net"),
+    ) {
+        (Ok(init_ns), Ok(self_ns)) => init_ns != self_ns,
+        _ => false,
+    }
+}
+
 /// Применяет `SysctlPlan` строго в заданном порядке к корню `proc_sys_root` (`/proc/sys`).
 pub fn apply_sysctl_plan(
     proc_sys_root: &Path,
     plan: &SysctlPlan,
     strict: bool,
 ) -> Result<usize, PrivilegedError> {
+    let non_init_netns = !strict && is_running_in_non_init_netns(proc_sys_root);
     let mut written = 0usize;
     for (rel, val) in &plan.entries {
+        if non_init_netns && is_init_net_only_sysctl(rel) {
+            // В изолированном non-init network namespace ядро Linux 6.12 делает `init_net`-глобальные
+            // sysctl (например `nf_conntrack_max`) доступными только для чтения (`0444`), а запись
+            // в `kernel/*` затронула бы хост. В боевом `init_net` этот флаг всегда `false` (fail-closed!).
+            continue;
+        }
         let target = proc_sys_root.join(rel);
         if !target.exists() {
             if strict {
@@ -282,18 +308,21 @@ pub fn apply_sysctl_plan(
             }
             continue;
         }
+        if let Ok(existing) = fs::read_to_string(&target)
+            && existing.trim() == val
+        {
+            // Идемпотентная защита one-way latch sysctl (например kernel/unprivileged_bpf_disabled=1),
+            // запись в которые возвращает EPERM даже при CAP_SYS_ADMIN, если целевое значение уже установлено.
+            written += 1;
+            continue;
+        }
         match fs::write(&target, val.as_bytes()) {
             Ok(()) => written += 1,
             Err(e)
                 if !strict
                     && rel != "net/ipv4/ip_forward"
                     && rel != "net/ipv6/conf/all/forwarding"
-                    && matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::ReadOnlyFilesystem
-                            | std::io::ErrorKind::NotFound
-                    ) => {}
+                    && e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(PrivilegedError::Io(std::io::Error::new(
                     e.kind(),
@@ -308,8 +337,12 @@ pub fn apply_sysctl_plan(
 /// Сверяет фактические значения существующих узлов `/proc/sys` с целевым `SysctlPlan`.
 #[must_use]
 pub fn detect_sysctl_drift(proc_sys_root: &Path, expected: &SysctlPlan) -> Vec<SysctlDrift> {
+    let non_init_netns = is_running_in_non_init_netns(proc_sys_root);
     let mut drifts = Vec::new();
     for (key, want) in &expected.entries {
+        if non_init_netns && is_init_net_only_sysctl(key) {
+            continue;
+        }
         let target = proc_sys_root.join(key);
         if let Ok(raw) = fs::read_to_string(&target) {
             let actual = raw.trim();
