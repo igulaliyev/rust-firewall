@@ -518,10 +518,18 @@ export function renderDashboardView(root: HTMLElement, actions: DashboardActions
           : iface.kind === "physical"
             ? "missing"
             : "logical";
+      const liveDhcpV4 =
+        host?.dynamic_addresses?.find((a) => !a.includes(":")) ??
+        host?.addresses?.find((a) => !a.includes(":")) ??
+        null;
       const firstIp =
         iface.node_addresses[0] ??
         iface.floating_vips[0]?.address ??
-        (iface.dhcp4_client ? "DHCPv4" : "L2 / no IP");
+        (iface.dhcp4_client
+          ? liveDhcpV4
+            ? `DHCPv4 · ${liveDhcpV4}`
+            : "DHCPv4 (awaiting lease)"
+          : "L2 / no IP");
 
       grid.appendChild(
         el(

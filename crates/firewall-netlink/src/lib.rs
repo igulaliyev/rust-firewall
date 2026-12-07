@@ -54,7 +54,8 @@ pub use rt_reconciler::{
     KernelIfAddr, KernelLinkInfo, KernelRouteEntryDto, KernelRpdbRuleDto, MacFlapAlert,
     MacFlapTracker, NeighborEntryDto, ReconcilePlan, RpdbRuleSpec, RtNetlinkClient,
     TABLE_MULTI_WAN_BLACKHOLE, build_p2_vrf_rpdb, build_reconcile_plan, build_seven_tier_rpdb,
-    encode_bridge_vlan_setlink_msg, encode_dellink_msg, encode_link_rename_msg,
+    collect_live_dynamic_iface_ips, encode_bridge_vlan_setlink_msg, encode_dellink_msg,
+    encode_dhcp_ipv4_route_msg, encode_dynamic_ipv4_addr_msg, encode_link_rename_msg,
     encode_link_xdp_attach_msg, encode_rpdb_rule_msg, format_mac_bytes, parse_rtm_addr_payload,
     parse_rtm_link_payload, parse_rtm_neigh_payload, parse_rtm_route_payload,
     parse_rtm_rule_payload, read_sysfs_pci_slot,
@@ -68,6 +69,7 @@ pub use tc_netlink::{
     encode_htb_class_msg, encode_htb_root_qdisc_msg, encode_matchall_ctinfo_filter_msg,
     encode_matchall_gact_drop_msg, encode_matchall_mirred_filter_msg, encode_tc_bpf_filter_msg,
 };
+pub use uapi::RTPROT_DHCP;
 pub use xfrm_netlink::{XfrmNetlinkClient, XfrmPolicySpec, encode_xfrm_newpolicy_msg};
 
 #[cfg(test)]
@@ -1551,5 +1553,79 @@ mod tests {
         // Приватный ключ и сырой PSK отсутствуют в сериализованном DTO
         let serialized = serde_json::to_string(&wg).unwrap_or_default();
         assert!(!serialized.contains("private_key"));
+    }
+
+    #[test]
+    fn dhcp4_wan_emits_postrouting_bypass_and_lifts_fail_closed_guard_with_dynamic_ip() {
+        let mut cfg = empty_test_config("gw-dhcp", "cl-dhcp");
+        cfg.cluster_shared.zones = vec![
+            ZoneConfig {
+                name: "wan".to_owned(),
+                role: ZoneRole::External,
+                default_intra_zone_deny: true,
+                bogons_filter: BogonsFilterMode::Strict,
+            },
+            ZoneConfig {
+                name: "lan".to_owned(),
+                role: ZoneRole::Internal,
+                default_intra_zone_deny: true,
+                bogons_filter: BogonsFilterMode::None,
+            },
+        ];
+        cfg.node_local.interfaces = vec![
+            InterfaceConfig {
+                name: "wan0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("wan".to_owned()),
+                mtu: 1500,
+                dhcp4_client: true,
+                ..Default::default()
+            },
+            InterfaceConfig {
+                name: "lan0".to_owned(),
+                kind: InterfaceKind::Physical,
+                zone: Some("lan".to_owned()),
+                mtu: 1500,
+                node_addresses: vec![net("10.0.10.1/24")],
+                ..Default::default()
+            },
+        ];
+        let ir = compile_policy(&cfg, &CompileContext::default())
+            .unwrap_or_else(|e| panic!("compile_policy dhcp4 wan failed: {e:?}"));
+
+        let before = compile_policy_to_nft(&ir, &NftCompileEnv::default(), "firewall")
+            .unwrap_or_else(|e| panic!("compile nft before lease failed: {e}"));
+        assert!(
+            before
+                .rules
+                .iter()
+                .any(|r| r.chain == "nat_postrouting"
+                    && r.comment == "post-dhcp4-client-bypass-wan0"),
+            "nat_postrouting must exempt DHCPv4 client UDP 68->67 before masquerade"
+        );
+        assert!(
+            before
+                .rules
+                .iter()
+                .any(|r| r.chain == "filter_forward" && r.comment == "fwd-fail-closed-dynamic-wan0"),
+            "filter_forward must drop egress before dynamic IP is learned"
+        );
+
+        let mut env_leased = NftCompileEnv::default();
+        env_leased.dynamic_iface_ips.insert(
+            "wan0".to_owned(),
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                192, 168, 1, 70,
+            ))],
+        );
+        let after = compile_policy_to_nft(&ir, &env_leased, "firewall")
+            .unwrap_or_else(|e| panic!("compile nft after lease failed: {e}"));
+        assert!(
+            !after
+                .rules
+                .iter()
+                .any(|r| r.chain == "filter_forward" && r.comment == "fwd-fail-closed-dynamic-wan0"),
+            "fail-closed dynamic guard must lift once dynamic_iface_ips has a lease"
+        );
     }
 }

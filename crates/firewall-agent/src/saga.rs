@@ -1323,6 +1323,7 @@ impl PolicyOrchestrator {
         now_unix: u64,
     ) -> NftCompileEnv {
         NftCompileEnv {
+            dynamic_iface_ips: firewall_netlink::collect_live_dynamic_iface_ips(&ir.network),
             revocation_overlay: self.revocation_overlay.clone(),
             revoked_ct_labels,
             dual_bind_web_ports,
@@ -1618,6 +1619,9 @@ impl PolicyOrchestrator {
         // Проверяем Canary-потоки до любого касания Netlink
         if !canary_flows.is_empty() {
             let eval_env = RuntimeEvaluationEnv {
+                dynamic_iface_ips: firewall_netlink::collect_live_dynamic_iface_ips(
+                    &candidate_ir.network,
+                ),
                 revocation_overlay: self.revocation_overlay.clone(),
                 revoked_ct_labels: effective_revoked.clone(),
                 emergency_edl_deny: self.ti_edl_deny_cidrs.clone(),

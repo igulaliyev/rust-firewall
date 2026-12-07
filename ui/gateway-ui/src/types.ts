@@ -1462,6 +1462,10 @@ export interface HostInterfaceDto {
   pci_address?: string | null;
   master?: string | null;
   addresses?: string[];
+  dynamic_addresses?: string[];
+  permanent_addresses?: string[];
+  ipv4_gateway?: string | null;
+  ipv6_gateway?: string | null;
   rx_bytes: number;
   tx_bytes: number;
 }

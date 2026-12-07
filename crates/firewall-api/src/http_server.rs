@@ -55,7 +55,8 @@ use firewall_l7_guard::tls_quic_ja4::{
 use firewall_netlink::{
     ConntrackEntrySummary, ConntrackFilterSpec, KernelRouteEntryDto, KernelRpdbRuleDto,
     NeighborEntryDto, NftCompileEnv, NftraceFilter, RtNetlinkClient, RuleHitCounterDto,
-    uapi::RT_SCOPE_UNIVERSE,
+    collect_live_dynamic_iface_ips,
+    uapi::{IFA_F_PERMANENT, RT_SCOPE_UNIVERSE},
 };
 use firewall_privileged::{
     DiagTelemetryDto, Stage7PrivilegedData, VpnRuntimeStatusDto, plan_boot_lockdown,
@@ -2081,6 +2082,7 @@ where
         };
         let pkt = sim_spec_to_packet(spec);
         let env = RuntimeEvaluationEnv {
+            dynamic_iface_ips: collect_live_dynamic_iface_ips(&ir.network),
             revocation_overlay: guard.orchestrator.revocation_overlay.clone(),
             revoked_ct_labels: guard.orchestrator.revoked_ct_labels.clone(),
             now_unix: Some(now_unix),
@@ -3669,6 +3671,10 @@ struct HostInterfaceDto {
     pci_address: Option<String>,
     master: Option<String>,
     addresses: Vec<String>,
+    dynamic_addresses: Vec<String>,
+    permanent_addresses: Vec<String>,
+    ipv4_gateway: Option<String>,
+    ipv6_gateway: Option<String>,
     rx_bytes: u64,
     tx_bytes: u64,
 }
@@ -7617,6 +7623,7 @@ async fn route_http_request<B: ControlPlaneBackend>(
                     .ok();
                 let pkt = sim_spec_to_packet(spec);
                 let env = RuntimeEvaluationEnv {
+                    dynamic_iface_ips: collect_live_dynamic_iface_ips(&cand_ir.network),
                     revocation_overlay: view.revocation_overlay.clone(),
                     now_unix: Some(sim_eval_ts),
                     ..RuntimeEvaluationEnv::default()
@@ -10236,6 +10243,10 @@ fn collect_host_sysfs_interfaces() -> Vec<HostInterfaceDto> {
 
     let mut link_kinds: BTreeMap<String, String> = BTreeMap::new();
     let mut addrs_by_ifindex: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut dyn_addrs_by_ifindex: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut perm_addrs_by_ifindex: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut v4_gw_by_ifname: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    let mut v6_gw_by_ifname: BTreeMap<String, (u32, String)> = BTreeMap::new();
     if let Ok(mut rt) = RtNetlinkClient::open() {
         if let Ok(links) = rt.list_links() {
             for (name, info) in links {
@@ -10249,10 +10260,46 @@ fn collect_host_sysfs_interfaces() -> Vec<HostInterfaceDto> {
                 if a.scope != RT_SCOPE_UNIVERSE {
                     continue;
                 }
-                let entry = addrs_by_ifindex.entry(a.ifindex).or_default();
                 let s = a.address.to_string();
+                let entry = addrs_by_ifindex.entry(a.ifindex).or_default();
                 if !entry.contains(&s) {
-                    entry.push(s);
+                    entry.push(s.clone());
+                }
+                if (a.flags & IFA_F_PERMANENT) == 0 {
+                    let dyn_entry = dyn_addrs_by_ifindex.entry(a.ifindex).or_default();
+                    if !dyn_entry.contains(&s) {
+                        dyn_entry.push(s);
+                    }
+                } else {
+                    let perm_entry = perm_addrs_by_ifindex.entry(a.ifindex).or_default();
+                    if !perm_entry.contains(&s) {
+                        perm_entry.push(s);
+                    }
+                }
+            }
+        }
+        if let Ok(routes) = rt.dump_routes(None) {
+            for r in routes {
+                if r.route_type != "unicast" {
+                    continue;
+                }
+                let (Some(ifname), Some(gw)) = (r.interface, r.gateway) else {
+                    continue;
+                };
+                if r.family == "ipv4" && r.destination == "0.0.0.0/0" {
+                    let replace = v4_gw_by_ifname
+                        .get(&ifname)
+                        .is_none_or(|(best_m, _)| r.metric < *best_m);
+                    if replace {
+                        v4_gw_by_ifname.insert(ifname, (r.metric, gw.to_string()));
+                    }
+                } else if r.family == "ipv6" && r.destination == "::/0" {
+                    let replace = v6_gw_by_ifname
+                        .get(&ifname)
+                        .is_none_or(|(best_m, _)| r.metric < *best_m);
+                    if replace {
+                        v6_gw_by_ifname.insert(ifname, (r.metric, gw.to_string()));
+                    }
                 }
             }
         }
@@ -10307,6 +10354,14 @@ fn collect_host_sysfs_interfaces() -> Vec<HostInterfaceDto> {
         let addresses = ifindex
             .and_then(|idx| addrs_by_ifindex.get(&idx).cloned())
             .unwrap_or_default();
+        let dynamic_addresses = ifindex
+            .and_then(|idx| dyn_addrs_by_ifindex.get(&idx).cloned())
+            .unwrap_or_default();
+        let permanent_addresses = ifindex
+            .and_then(|idx| perm_addrs_by_ifindex.get(&idx).cloned())
+            .unwrap_or_default();
+        let ipv4_gateway = v4_gw_by_ifname.get(&name).map(|(_, gw)| gw.clone());
+        let ipv6_gateway = v6_gw_by_ifname.get(&name).map(|(_, gw)| gw.clone());
         out.push(HostInterfaceDto {
             name,
             ifindex,
@@ -10321,6 +10376,10 @@ fn collect_host_sysfs_interfaces() -> Vec<HostInterfaceDto> {
             pci_address,
             master,
             addresses,
+            dynamic_addresses,
+            permanent_addresses,
+            ipv4_gateway,
+            ipv6_gateway,
             rx_bytes,
             tx_bytes,
         });

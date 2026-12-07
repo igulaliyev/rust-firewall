@@ -13,8 +13,8 @@ use firewall_netlink::{
     BRIDGE_DHCP_SNOOP_NFLOG_GROUP, ConntrackEntrySummary, ConntrackFilterSpec, CtNetlinkClient,
     GenlClient, NflogSocket, NftCompileEnv, NftNetlinkClient, NftraceEvent, NftraceFilter,
     RtNetlinkClient, RuleHitCounterDto, SetElemSpec, WgDeviceNetlinkSpec,
-    build_bootstrap_lockdown_table, compile_arp_table, compile_bridge_table, compile_policy_to_nft,
-    truncate_ip_l3_l4,
+    build_bootstrap_lockdown_table, collect_live_dynamic_iface_ips, compile_arp_table,
+    compile_bridge_table, compile_policy_to_nft, truncate_ip_l3_l4,
     uapi::{
         AF_INET, AF_INET6, IPS_ASSURED, IPS_CONFIRMED, NFPROTO_INET, TCP_CONNTRACK_ESTABLISHED,
     },
@@ -38,6 +38,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore};
 
+use crate::dhcp4_runtime::spawn_dhcp4_client_loop;
 use crate::error::PrivilegedError;
 use crate::p1_ops::{
     exec_apply_tc_and_rpdb_ext, exec_configure_wireguard, exec_flush_conntrack_by_cidrs,
@@ -1429,6 +1430,9 @@ pub async fn run_broker_server(cfg: BrokerConfig) -> Result<(), PrivilegedError>
         });
     }
 
+    // Фоновый нативный safe-Rust DHCPv4-клиент (RFC 2131 / RFC 3442) и синхронизация dynamic_iface_ips
+    spawn_dhcp4_client_loop(Arc::downgrade(&dp_state));
+
     if let Some(ha_sock) = ha_listener {
         let ha_uids = Arc::new(cfg.ha_allowed_uids);
         let dp_ha = Arc::clone(&dp_state);
@@ -1803,6 +1807,26 @@ async fn process_request_inner(
             for &ip in st.dns_snoop_ips.keys() {
                 if !env.dns_snoop_ips.contains(&ip) {
                     env.dns_snoop_ips.push(ip);
+                }
+            }
+            // Подмешиваем актуальные живые динамические IPv4/IPv6 адреса ядра для `dhcp4_client` / `wan_slaac` / `pppoe`
+            if reconcile_routes
+                && ir.network.ordered_interfaces.iter().any(|i| {
+                    i.dhcp4_client || i.wan_slaac || i.kind == firewall_config::InterfaceKind::Pppoe
+                })
+            {
+                let net_probe = ir.network.clone();
+                let live_dyn =
+                    tokio::task::spawn_blocking(move || collect_live_dynamic_iface_ips(&net_probe))
+                        .await
+                        .unwrap_or_default();
+                for (ifname, ips) in live_dyn {
+                    let entry = env.dynamic_iface_ips.entry(ifname).or_default();
+                    for ip in ips {
+                        if !entry.contains(&ip) {
+                            entry.push(ip);
+                        }
+                    }
                 }
             }
             if env.enable_nftrace

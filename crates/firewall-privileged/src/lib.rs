@@ -1,5 +1,6 @@
 //! Привилегированный брокер системных границ (`firewall-privileged`).
 
+pub mod dhcp4_runtime;
 pub mod error;
 pub mod ipc;
 pub mod p1_ops;
@@ -7,6 +8,10 @@ pub mod p2_ops;
 pub mod sysctl;
 pub mod trace_watchdog;
 
+pub use dhcp4_runtime::{
+    exchange_dhcp4_handshake_on_socket, spawn_dhcp4_client_loop,
+    sync_and_recompile_dynamic_ips_if_changed,
+};
 pub use error::PrivilegedError;
 pub use ipc::{
     BrokerConfig, FLUSH_CONNTRACK_COOLDOWN_SECS, IPC_IO_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNS,

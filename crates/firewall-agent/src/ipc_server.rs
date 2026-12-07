@@ -1751,6 +1751,7 @@ fn process_agent_request_sync<E: DataplaneExecutor + Send + 'static>(
                 };
             };
             let env = RuntimeEvaluationEnv {
+                dynamic_iface_ips: firewall_netlink::collect_live_dynamic_iface_ips(&ir.network),
                 revocation_overlay: orchestrator.revocation_overlay.clone(),
                 revoked_ct_labels: orchestrator.revoked_ct_labels.clone(),
                 emergency_edl_deny: orchestrator.ti_edl_deny_cidrs.clone(),

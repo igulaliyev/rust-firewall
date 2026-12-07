@@ -9,6 +9,7 @@ use core::fmt;
 
 pub mod bird2;
 pub mod chrony;
+pub mod dhcp4_client;
 pub mod dhcp_relay;
 pub mod dhcp_snooper;
 pub mod ipv6_ra;
@@ -23,12 +24,20 @@ pub use bird2::{
     filter_rtbh_with_policy_guard, render_bird2_config,
 };
 pub use chrony::render_chrony_nts_config;
+pub use dhcp4_client::{
+    Dhcp4Lease, Dhcp4MsgType, ParsedDhcp4Reply, build_dhcp4_discover, build_dhcp4_release,
+    build_dhcp4_request_renewing, build_dhcp4_request_selecting, parse_dhcp4_reply,
+};
 pub use dhcp_relay::{
     extract_dhcpv4_giaddr, inject_dhcpv4_option82, is_valid_dhcpv4_packet, strip_dhcpv4_option82,
 };
 pub use dhcp_snooper::{
     BindingSource, BindingSyncDiff, BridgeBindingTable, BridgeDaiBinding, MAX_BRIDGE_DAI_BINDINGS,
     parse_dhcpv4_ack_frame, parse_dhcpv6_reply_frame,
+};
+pub use dhcp4_client::{
+    Dhcp4Lease, Dhcp4MsgType, ParsedDhcp4Reply, build_dhcp4_discover, build_dhcp4_release,
+    build_dhcp4_request_renewing, build_dhcp4_request_selecting, parse_dhcp4_reply,
 };
 pub use ipv6_ra::{build_icmpv6_ra_packet, render_radvd_config};
 pub use kea_ctrl::{

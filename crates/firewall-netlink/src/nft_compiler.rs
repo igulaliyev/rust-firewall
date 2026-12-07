@@ -1887,7 +1887,25 @@ pub fn compile_policy_to_nft(
         }
     }
 
-    // ==================== NAT POSTROUTING (Hairpin, 1:1 Outbound, SNAT) ====================
+    // ==================== NAT POSTROUTING (DHCPv4 Bypass, Hairpin, 1:1 Outbound, SNAT) ====================
+    // Исключаем исходящие пакеты DHCPv4-клиента (0.0.0.0:68 -> 255.255.255.255:67) из SNAT/Masquerade,
+    // чтобы `nf_nat_masquerade_ipv4` не сбрасывал DHCPDISCOVER до получения первого IP на WAN.
+    for iface in &ir.network.ordered_interfaces {
+        if iface.dhcp4_client {
+            let mut exprs = meta_eq_str(MetaKey::OifName, &iface.name);
+            exprs.extend(meta_u8_eq(MetaKey::NfProto, NFPROTO_IPV4));
+            exprs.extend(meta_u8_eq(MetaKey::L4Proto, PROTO_UDP));
+            exprs.extend(payload_eq(PayloadBase::Transport, 0, &68u16.to_be_bytes()));
+            exprs.extend(payload_eq(PayloadBase::Transport, 2, &67u16.to_be_bytes()));
+            exprs.push(NftExpr::ImmediateVerdict(VerdictCode::Accept));
+            rules.push(NftRuleSpec {
+                chain: "nat_postrouting".to_owned(),
+                comment: format!("post-dhcp4-client-bypass-{}", iface.name),
+                exprs,
+            });
+        }
+    }
+
     for dnat in ir.dnat_rules.values() {
         let mut same_subnet_iifs = Vec::new();
         let mut cross_vlan_iifs = Vec::new();

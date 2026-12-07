@@ -175,7 +175,10 @@ function netViewHostNicOptionLabel(h: HostInterfaceDto, claimedBy: string | null
   ];
   if (h.mac && h.mac !== "00:00:00:00:00:00") parts.push(h.mac);
   if (h.mtu) parts.push(`MTU ${h.mtu}`);
-  if (h.addresses && h.addresses.length > 0) parts.push(h.addresses.join(", "));
+  if (h.addresses && h.addresses.length > 0) {
+    const dynTag = (h.dynamic_addresses?.length ?? 0) > 0 ? " [DHCP]" : "";
+    parts.push(`${h.addresses.join(", ")}${dynTag}`);
+  }
   const kindTag = h.is_virtual
     ? `[virtual: ${h.link_kind ?? "virtual"}]`
     : h.driver
@@ -184,6 +187,188 @@ function netViewHostNicOptionLabel(h: HostInterfaceDto, claimedBy: string | null
   parts.push(kindTag);
   if (claimedBy) parts.push(`[used by ${claimedBy}]`);
   return parts.join(" · ");
+}
+
+type Ipv4AddressMode = "static" | "dhcp4" | "none";
+type Ipv6AddressMode = "disabled" | "static" | "slaac";
+
+function isIpv6String(raw: string): boolean {
+  return raw.includes(":");
+}
+
+function isIpv4String(raw: string): boolean {
+  const t = raw.trim();
+  return t.length > 0 && !t.includes(":");
+}
+
+function isValidIpv4Addr(raw: string): boolean {
+  const parts = raw.trim().split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+function isValidIpv4Cidr(raw: string): boolean {
+  const idx = raw.indexOf("/");
+  if (idx <= 0) return false;
+  const ip = raw.slice(0, idx).trim();
+  const pfxStr = raw.slice(idx + 1).trim();
+  if (!isValidIpv4Addr(ip) || !/^\d{1,2}$/.test(pfxStr)) return false;
+  const pfx = Number(pfxStr);
+  return Number.isInteger(pfx) && pfx >= 0 && pfx <= 32;
+}
+
+function isValidIpv6Addr(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || !s.includes(":") || s.includes("/") || s.includes(":::")) return false;
+  if (!/^[0-9a-fA-F:]+$/.test(s)) return false;
+  const halves = s.split("::");
+  if (halves.length > 2) return false;
+  const groups = s.split(":").filter((g) => g.length > 0);
+  if (halves.length === 1 && groups.length !== 8) return false;
+  if (halves.length === 2 && groups.length > 7) return false;
+  return groups.every((g) => g.length <= 4);
+}
+
+function isValidIpv6Cidr(raw: string): boolean {
+  const idx = raw.indexOf("/");
+  if (idx <= 0) return false;
+  const ip = raw.slice(0, idx).trim();
+  const pfxStr = raw.slice(idx + 1).trim();
+  if (!isValidIpv6Addr(ip) || !/^\d{1,3}$/.test(pfxStr)) return false;
+  const pfx = Number(pfxStr);
+  return Number.isInteger(pfx) && pfx >= 0 && pfx <= 128;
+}
+
+function resolveIfaceVrfTableId(masterVrf: string | null, allIfaces: InterfaceConfig[]): number | null {
+  if (!masterVrf) return null;
+  const vrf = allIfaces.find((i) => i.name === masterVrf);
+  if (!vrf) return null;
+  if (vrf.vrf_table_id !== null) return vrf.vrf_table_id;
+  if (vrf.kind === "vrf_mgmt") return 250;
+  if (vrf.kind === "vrf_telemetry") return 251;
+  return null;
+}
+
+function findIfaceDefaultStaticRoute(
+  routes: StaticRouteConfig[],
+  ifname: string,
+  family: "ipv4" | "ipv6",
+  vrfTableId: number | null,
+): { route: StaticRouteConfig; index: number } | null {
+  const dst = family === "ipv4" ? "0.0.0.0/0" : "::/0";
+  const wantTbl = vrfTableId ?? 254;
+  for (let i = 0; i < routes.length; i += 1) {
+    const r = routes[i];
+    if (r.interface === ifname && r.destination === dst && (r.table_id ?? 254) === wantTbl) {
+      return { route: r, index: i };
+    }
+  }
+  return null;
+}
+
+function hostHasDynamicIpv4Only(host: HostInterfaceDto | null | undefined): boolean {
+  if (!host) return false;
+  const dynV4 = (host.dynamic_addresses ?? []).filter(isIpv4String);
+  const permV4 = (host.permanent_addresses ?? []).filter(isIpv4String);
+  return dynV4.length > 0 && permV4.length === 0;
+}
+
+function hostPermanentAddresses(host: HostInterfaceDto | null | undefined): string[] {
+  if (!host) return [];
+  if (host.permanent_addresses !== undefined || host.dynamic_addresses !== undefined) {
+    return [...(host.permanent_addresses ?? [])];
+  }
+  return [...(host.addresses ?? [])];
+}
+
+function detectLiveHostIpv4Lease(
+  host: HostInterfaceDto | null | undefined,
+  configuredStaticAddrs: string[],
+): { cidr: string | null; gateway: string | null; isDynamic: boolean } {
+  if (!host) return { cidr: null, gateway: null, isDynamic: false };
+  const dynV4 = (host.dynamic_addresses ?? []).find(isIpv4String);
+  if (dynV4) {
+    return { cidr: dynV4, gateway: host.ipv4_gateway ?? null, isDynamic: true };
+  }
+  const fallbackV4 = (host.addresses ?? []).find(
+    (a) => isIpv4String(a) && !configuredStaticAddrs.includes(a),
+  );
+  if (fallbackV4) {
+    return { cidr: fallbackV4, gateway: host.ipv4_gateway ?? null, isDynamic: false };
+  }
+  const anyV4 = (host.addresses ?? []).find(isIpv4String) ?? null;
+  return { cidr: anyV4, gateway: host.ipv4_gateway ?? null, isDynamic: false };
+}
+
+function pinInterfaceDhcp4LeaseAsStatic(ifaceIdx: number): void {
+  const cfg = appState.workingConfig;
+  const iface = cfg.node_local.interfaces[ifaceIdx];
+  if (!iface) return;
+  const host = resolveHostNicForInterface(iface, appState.hostInterfaces);
+  const lease = detectLiveHostIpv4Lease(host, iface.node_addresses);
+  if (!lease.cidr) {
+    showToast(
+      "No active DHCPv4 lease detected",
+      `Wait for "${iface.name}" to obtain an IPv4 lease, or open Edit Interface to enter a static IPv4 CIDR manually.`,
+      "warn",
+    );
+    return;
+  }
+  const pinnedCidr = lease.cidr;
+  const pinnedGw = lease.gateway;
+  const vrfTbl = resolveIfaceVrfTableId(iface.master_vrf, cfg.node_local.interfaces);
+  const gwSummary = pinnedGw
+    ? ` and configure default gateway ${pinnedGw} (0.0.0.0/0${vrfTbl !== null ? `, table ${vrfTbl}` : ""})`
+    : "";
+
+  openConfirmModal(
+    `Pin DHCPv4 Lease as Static IP on "${iface.name}"?`,
+    `This converts "${iface.name}" from DHCPv4 Client to Static IPv4 using ${pinnedCidr}${gwSummary}. Once applied, the address is stamped permanently (IFA_F_PERMANENT) and will not expire or disappear if the ISP DHCP server is unreachable.`,
+    "Pin as Static IP",
+    () => {
+      mutateConfig((nextCfg) => {
+        const target = nextCfg.node_local.interfaces[ifaceIdx];
+        if (!target) return;
+        const keptV6 = target.node_addresses.filter(isIpv6String);
+        target.node_addresses = [pinnedCidr, ...keptV6];
+        target.dhcp4_client = false;
+
+        if (pinnedGw && isValidIpv4Addr(pinnedGw)) {
+          const tbl = resolveIfaceVrfTableId(target.master_vrf, nextCfg.node_local.interfaces);
+          const existingDef = findIfaceDefaultStaticRoute(
+            nextCfg.node_local.static_routes,
+            target.name,
+            "ipv4",
+            tbl,
+          );
+          const routeObj: StaticRouteConfig = {
+            destination: "0.0.0.0/0",
+            gateway: pinnedGw,
+            interface: target.name,
+            table_id: tbl,
+            metric: existingDef?.route.metric ?? 100,
+          };
+          if (existingDef) {
+            nextCfg.node_local.static_routes[existingDef.index] = routeObj;
+          } else {
+            nextCfg.node_local.static_routes.push(routeObj);
+          }
+        }
+      });
+      showToast(
+        `Pinned ${pinnedCidr} as Static IPv4 on ${iface.name}`,
+        pinnedGw
+          ? `Default gateway ${pinnedGw} saved. Click Review & Apply to commit permanently.`
+          : "Click Review & Apply to commit permanently.",
+        "success",
+      );
+    },
+  );
 }
 
 function netViewOpenBindHostNicModal(ifaceIdx: number): void {
@@ -222,11 +407,17 @@ function netViewOpenBindHostNicModal(ifaceIdx: number): void {
     "rename",
   );
 
-  const preserveIpsSw = toggleSwitch(
-    "Preserve live host IPv4/IPv6 addresses from selected NIC",
-    (defaultHost.addresses?.length ?? 0) > 0,
-    undefined,
-    "Recommended for active management interfaces so you do not lose access.",
+  const ipStrategySel = selectInput(
+    [
+      { value: "dhcp4", label: "Enable DHCPv4 Client (obtain IP & gateway automatically)" },
+      { value: "static", label: "Import live host IP as Static IPv4 (+ Default Gateway)" },
+      { value: "keep", label: "Keep existing interface IP configuration unchanged" },
+    ],
+    hostHasDynamicIpv4Only(defaultHost)
+      ? "dhcp4"
+      : (defaultHost.addresses?.length ?? 0) > 0
+        ? "static"
+        : "keep",
   );
 
   const liveInfoEl = el("div", { className: "alert-row alert-row-info" });
@@ -235,15 +426,21 @@ function netViewOpenBindHostNicModal(ifaceIdx: number): void {
     const chosen = hostNics.find((h) => h.name === hostSel.value);
     if (!chosen) return;
     const liveIps = chosen.addresses?.join(", ") || "none";
+    const leaseTag = hostHasDynamicIpv4Only(chosen) ? " (DHCP/dynamic)" : "";
+    const gwTag = chosen.ipv4_gateway ? `, GW=${chosen.ipv4_gateway}` : "";
     const hw = netViewPreferredHwMatch(chosen) ?? "none";
     liveInfoEl.appendChild(
       el(
         "span",
         null,
-        `Selected ${chosen.name}: state=${chosen.operstate}, MTU=${chosen.mtu ?? 1500}, hardware match=${hw}, live IPs=${liveIps}`,
+        `Selected ${chosen.name}: state=${chosen.operstate}, MTU=${chosen.mtu ?? 1500}, hardware match=${hw}, live IPs=${liveIps}${leaseTag}${gwTag}`,
       ),
     );
-    preserveIpsSw.input.checked = (chosen.addresses?.length ?? 0) > 0;
+    ipStrategySel.value = hostHasDynamicIpv4Only(chosen)
+      ? "dhcp4"
+      : (chosen.addresses?.length ?? 0) > 0
+        ? "static"
+        : "keep";
   };
   hostSel.addEventListener("change", refreshSelectedSummary);
   refreshSelectedSummary();
@@ -260,7 +457,11 @@ function netViewOpenBindHostNicModal(ifaceIdx: number): void {
           { className: "form-stack" },
           fieldWrap("Target Host NIC (/sys/class/net) *", hostSel),
           fieldWrap("Binding Strategy", modeSel),
-          preserveIpsSw.root,
+          fieldWrap(
+            "IPv4 Addressing on Bound NIC",
+            ipStrategySel,
+            "Choose DHCPv4 Client for ISP-assigned dynamic leases or import the current IP statically for management links.",
+          ),
           liveInfoEl,
         ),
       );
@@ -288,6 +489,7 @@ function netViewOpenBindHostNicModal(ifaceIdx: number): void {
       }
 
       const oldName = target.name;
+      const ipStrategy = ipStrategySel.value;
       mutateConfig((cfg) => {
         if (mode === "rename" && oldName !== chosen.name) {
           renameInterfaceAcrossConfig(cfg, oldName, chosen.name);
@@ -299,8 +501,39 @@ function netViewOpenBindHostNicModal(ifaceIdx: number): void {
           updated.mtu = chosen.mtu;
         }
         updated.pci_or_mac_match = hwMatch;
-        if (preserveIpsSw.input.checked && chosen.addresses && chosen.addresses.length > 0) {
+        const vrfTbl = resolveIfaceVrfTableId(updated.master_vrf, cfg.node_local.interfaces);
+        if (ipStrategy === "dhcp4") {
+          updated.dhcp4_client = true;
+          updated.node_addresses = updated.node_addresses.filter(isIpv6String);
+          const existingDef = findIfaceDefaultStaticRoute(
+            cfg.node_local.static_routes,
+            updated.name,
+            "ipv4",
+            vrfTbl,
+          );
+          if (existingDef) {
+            cfg.node_local.static_routes.splice(existingDef.index, 1);
+          }
+        } else if (ipStrategy === "static" && chosen.addresses && chosen.addresses.length > 0) {
+          updated.dhcp4_client = false;
           updated.node_addresses = [...chosen.addresses];
+          if (chosen.ipv4_gateway && isValidIpv4Addr(chosen.ipv4_gateway)) {
+            const existingDef = findIfaceDefaultStaticRoute(
+              cfg.node_local.static_routes,
+              updated.name,
+              "ipv4",
+              vrfTbl,
+            );
+            const routeObj: StaticRouteConfig = {
+              destination: "0.0.0.0/0",
+              gateway: chosen.ipv4_gateway,
+              interface: updated.name,
+              table_id: vrfTbl,
+              metric: existingDef?.route.metric ?? 100,
+            };
+            if (existingDef) cfg.node_local.static_routes[existingDef.index] = routeObj;
+            else cfg.node_local.static_routes.push(routeObj);
+          }
         }
       });
       showToast(
@@ -336,8 +569,14 @@ export function openInterfaceModal(
         if (initialHostNic) {
           base.mtu = initialHostNic.mtu ?? 1500;
           base.pci_or_mac_match = netViewPreferredHwMatch(initialHostNic);
-          if (initialHostNic.addresses && initialHostNic.addresses.length > 0) {
-            base.node_addresses = [...initialHostNic.addresses];
+          if (hostHasDynamicIpv4Only(initialHostNic)) {
+            base.dhcp4_client = true;
+            base.node_addresses = hostPermanentAddresses(initialHostNic).filter(isIpv6String);
+          } else {
+            const permAddrs = hostPermanentAddresses(initialHostNic);
+            if (permAddrs.length > 0) {
+              base.node_addresses = permAddrs;
+            }
           }
         }
         return base;
@@ -416,7 +655,82 @@ export function openInterfaceModal(
   const masterBridgeSel = selectInput(bridgeOptions, draft.master_bridge ?? "");
 
   const pciIn = textInput(draft.pci_or_mac_match ?? "", "aa:bb:cc:dd:ee:ff or 0000:01:00.0");
-  const nodeAddrsIn = textInput(draft.node_addresses.join(", "), "10.0.10.1/24, fd00::1/64");
+
+  const initialVrfTbl = resolveIfaceVrfTableId(draft.master_vrf, ifaces);
+  const existingV4DefRoute = existing
+    ? findIfaceDefaultStaticRoute(
+        appState.workingConfig.node_local.static_routes,
+        existing.name,
+        "ipv4",
+        initialVrfTbl,
+      )
+    : null;
+  const existingV6DefRoute = existing
+    ? findIfaceDefaultStaticRoute(
+        appState.workingConfig.node_local.static_routes,
+        existing.name,
+        "ipv6",
+        initialVrfTbl,
+      )
+    : null;
+  const hadInitialV4DefaultRoute = existingV4DefRoute !== null;
+  const hadInitialV6DefaultRoute = existingV6DefRoute !== null;
+
+  const initialStaticV4 = draft.node_addresses.filter(isIpv4String);
+  const initialStaticV6 = draft.node_addresses.filter(isIpv6String);
+
+  const initialIpv4Mode: Ipv4AddressMode = draft.dhcp4_client
+    ? "dhcp4"
+    : initialStaticV4.length > 0 || existing === null
+      ? "static"
+      : "none";
+  const initialIpv6Mode: Ipv6AddressMode = draft.wan_slaac
+    ? "slaac"
+    : initialStaticV6.length > 0
+      ? "static"
+      : "disabled";
+
+  const ipv4ModeSel = selectInput(
+    [
+      { value: "static", label: "Static IPv4 (Manual IP/CIDR & Gateway)" },
+      { value: "dhcp4", label: "DHCPv4 Client (Obtain Automatically from ISP)" },
+      { value: "none", label: "None / Unnumbered (No IPv4)" },
+    ],
+    initialIpv4Mode,
+  );
+  const staticV4In = textInput(
+    initialIpv4Mode === "static" ? initialStaticV4.join(", ") : "",
+    "e.g. 203.0.113.2/24 or 10.0.10.1/24",
+  );
+  const dhcpV4AliasIn = textInput(
+    initialIpv4Mode === "dhcp4" ? initialStaticV4.join(", ") : "",
+    "Optional secondary static IPv4 CIDRs alongside DHCPv4",
+  );
+  const hasInitialHybridV4Alias = initialIpv4Mode === "dhcp4" && initialStaticV4.length > 0;
+
+  const initialV4Gw =
+    existingV4DefRoute?.route.gateway ??
+    (!existing && initialIpv4Mode === "static" && initialHostNic?.ipv4_gateway
+      ? initialHostNic.ipv4_gateway
+      : "");
+  const v4GatewayIn = textInput(initialV4Gw, "e.g. 203.0.113.1 (optional — creates 0.0.0.0/0 route)");
+
+  const ipv6ModeSel = selectInput(
+    [
+      { value: "disabled", label: "Link-Local Only / No Global IPv6" },
+      { value: "static", label: "Static IPv6 (Manual CIDR & Gateway)" },
+      { value: "slaac", label: "WAN IPv6 SLAAC / DHCPv6 Client" },
+    ],
+    initialIpv6Mode,
+  );
+  const staticV6In = textInput(initialStaticV6.join(", "), "e.g. 2001:db8::1/64");
+  const initialV6Gw =
+    existingV6DefRoute?.route.gateway ??
+    (!existing && initialIpv6Mode === "static" && initialHostNic?.ipv6_gateway
+      ? initialHostNic.ipv6_gateway
+      : "");
+  const v6GatewayIn = textInput(initialV6Gw, "e.g. 2001:db8::fe (optional — creates ::/0 route)");
+
   const vipsEditor = buildStructuredRowsEditor<FloatingVipConfig>({
     items: draft.floating_vips,
     addLabel: "Add Floating VIP",
@@ -465,12 +779,40 @@ export function openInterfaceModal(
     },
   });
 
-  // Sync host NIC dropdown selection -> Name / MTU / MAC-PCI / Live IPs
+  const resolveCurrentModalHostNic = (): HostInterfaceDto | null => {
+    const k = kindSel.value as InterfaceKind;
+    if (k === "physical" && hostNicSel.value !== NET_VIEW_CUSTOM_OPT) {
+      return hostNics.find((item) => item.name === hostNicSel.value) ?? null;
+    }
+    const nm = nameIn.value.trim();
+    if (nm) {
+      return hostNics.find((item) => item.name === nm) ?? initialHostNic;
+    }
+    return initialHostNic;
+  };
+
+  const dhcpLeaseBanner = el("div", { className: "alert-row alert-row-info" });
+  const dhcpHaWarnBanner = el(
+    "div",
+    { className: "alert-row alert-row-warn" },
+    el(
+      "span",
+      null,
+      "Note: Floating HA VIPs normally require a static ISP subnet rather than DHCPv4.",
+    ),
+  );
+
+  // Sync host NIC dropdown selection -> Name / MTU / MAC-PCI / Addressing Mode
   let lastAutoName = draft.name;
-  let lastAutoAddrs = draft.node_addresses.join(", ");
+  let lastAutoV4 = staticV4In.value;
+  let lastAutoV4Gw = v4GatewayIn.value;
+  let lastAutoV6 = staticV6In.value;
   hostNicSel.addEventListener("change", () => {
     const selectedName = hostNicSel.value;
-    if (selectedName === NET_VIEW_CUSTOM_OPT) return;
+    if (selectedName === NET_VIEW_CUSTOM_OPT) {
+      refreshDhcpLeaseBanner();
+      return;
+    }
     const h = hostNics.find((item) => item.name === selectedName);
     if (!h) return;
     if (!nameIn.value.trim() || nameIn.value.trim() === lastAutoName || hostNics.some((x) => x.name === nameIn.value.trim())) {
@@ -482,11 +824,38 @@ export function openInterfaceModal(
     }
     const hw = netViewPreferredHwMatch(h);
     if (hw) pciIn.value = hw;
-    const liveJoined = (h.addresses ?? []).join(", ");
-    if (!existing && (!nodeAddrsIn.value.trim() || nodeAddrsIn.value.trim() === lastAutoAddrs)) {
-      nodeAddrsIn.value = liveJoined;
-      lastAutoAddrs = liveJoined;
+    if (!existing) {
+      const untouchedV4 = !staticV4In.value.trim() || staticV4In.value.trim() === lastAutoV4;
+      const untouchedGw = !v4GatewayIn.value.trim() || v4GatewayIn.value.trim() === lastAutoV4Gw;
+      const untouchedV6 = !staticV6In.value.trim() || staticV6In.value.trim() === lastAutoV6;
+      if (hostHasDynamicIpv4Only(h) && untouchedV4) {
+        ipv4ModeSel.value = "dhcp4";
+        staticV4In.value = "";
+        lastAutoV4 = "";
+        if (untouchedGw) {
+          v4GatewayIn.value = "";
+          lastAutoV4Gw = "";
+        }
+      } else {
+        const permV4 = hostPermanentAddresses(h).filter(isIpv4String).join(", ");
+        if (permV4 && untouchedV4) {
+          ipv4ModeSel.value = "static";
+          staticV4In.value = permV4;
+          lastAutoV4 = permV4;
+          if (untouchedGw && h.ipv4_gateway) {
+            v4GatewayIn.value = h.ipv4_gateway;
+            lastAutoV4Gw = h.ipv4_gateway;
+          }
+        }
+      }
+      const permV6 = hostPermanentAddresses(h).filter(isIpv6String).join(", ");
+      if (permV6 && untouchedV6) {
+        ipv6ModeSel.value = "static";
+        staticV6In.value = permV6;
+        lastAutoV6 = permV6;
+      }
     }
+    syncVisibility();
   });
 
   // Bond fields + interactive physical NIC slave picker
@@ -585,9 +954,7 @@ export function openInterfaceModal(
   const wgRpSw = toggleSwitch("Enable post-quantum Rosenpass PSK rotation", draft.wireguard?.rosenpass_enabled ?? false);
 
   const trunkSw = toggleSwitch("Untagged Trunk (forbids L3 IP, zone, and IPv6 link-local)", draft.untagged_trunk);
-  const dhcpSw = toggleSwitch("DHCPv4 Client", draft.dhcp4_client);
-  const slaacSw = toggleSwitch("WAN IPv6 SLAAC", draft.wan_slaac);
-  const raSw = toggleSwitch("IPv6 RA Server (radvd for LAN/VLAN)", draft.ipv6_ra_server);
+  const raSw = toggleSwitch("IPv6 RA Server (advertise LAN/VLAN prefixes)", draft.ipv6_ra_server);
 
   const hostNicField = fieldWrap(
     "Physical Host Port (/sys/class/net)",
@@ -671,20 +1038,112 @@ export function openInterfaceModal(
     el("p", { className: "cell-sub" }, "Manage WireGuard peers under VPN & HA -> WireGuard."),
   );
 
-  const l3Section = el(
-    "div",
-    { className: "form-stack" },
-    fieldWrap("Node Addresses (comma-separated CIDR)", nodeAddrsIn, "e.g.: 10.0.10.1/24, 2001:db8::1/64"),
-    fieldWrap("Floating HA VIPs (Used for NAT / VPN in HA Clusters)", vipsEditor.root),
-  );
-  const toggleSection = el(
+  const staticV4Fields = el(
     "div",
     { className: "form-grid-2" },
-    trunkSw.root,
-    dhcpSw.root,
-    slaacSw.root,
-    raSw.root,
+    fieldWrap(
+      "Static IPv4 Address(es) (CIDR)",
+      staticV4In,
+      "Comma-separated CIDR(s), e.g. 203.0.113.2/24",
+    ),
+    fieldWrap(
+      "IPv4 Default Gateway (optional — WAN / Mgmt)",
+      v4GatewayIn,
+      "Automatically creates/updates the 0.0.0.0/0 static route for this interface.",
+    ),
   );
+  const dhcpV4AliasField = fieldWrap(
+    "Secondary Static IPv4 Aliases (CIDR, optional)",
+    dhcpV4AliasIn,
+    "Retained for hybrid interfaces that combine DHCPv4 with extra static IPv4 aliases.",
+  );
+  const staticV6Fields = el(
+    "div",
+    { className: "form-grid-2" },
+    fieldWrap(
+      "Static IPv6 Address(es) (CIDR)",
+      staticV6In,
+      "Comma-separated CIDR(s), e.g. 2001:db8::1/64",
+    ),
+    fieldWrap(
+      "IPv6 Default Gateway (optional — ::/0)",
+      v6GatewayIn,
+      "Automatically creates/updates the ::/0 static route for this interface.",
+    ),
+  );
+  const slaacInfoBanner = el(
+    "div",
+    { className: "alert-row alert-row-info" },
+    el(
+      "span",
+      null,
+      "WAN IPv6 SLAAC / DHCPv6 enabled: accepts ISP Router Advertisements (ICMPv6 134) and DHCPv6 (UDP 546/547).",
+    ),
+  );
+
+  const l3Section = el(
+    "div",
+    { className: "card form-stack" },
+    el("div", { className: "card-title" }, "Layer-3 IPv4 & IPv6 Addressing"),
+    el(
+      "div",
+      { className: "form-grid-2" },
+      fieldWrap("IPv4 Addressing Mode", ipv4ModeSel),
+      fieldWrap("IPv6 Addressing Mode", ipv6ModeSel),
+    ),
+    staticV4Fields,
+    dhcpLeaseBanner,
+    dhcpHaWarnBanner,
+    dhcpV4AliasField,
+    staticV6Fields,
+    slaacInfoBanner,
+    raSw.root,
+    fieldWrap("Floating HA VIPs (Used for NAT / VPN in HA Clusters)", vipsEditor.root),
+  );
+  const toggleSection = el("div", { className: "form-stack" }, trunkSw.root);
+
+  const refreshDhcpLeaseBanner = () => {
+    clearEl(dhcpLeaseBanner);
+    const host = resolveCurrentModalHostNic();
+    const lease = detectLiveHostIpv4Lease(host, []);
+    if (host && lease.cidr) {
+      const text = `Active IPv4 lease on ${host.name}: ${lease.cidr}${lease.gateway ? ` · Default Gateway: ${lease.gateway}` : ""}`;
+      const pinBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-xs btn-secondary",
+          title: "Convert current DHCPv4 lease and gateway into permanent Static IPv4 fields",
+          onClick: () => {
+            ipv4ModeSel.value = "static";
+            staticV4In.value = lease.cidr ?? "";
+            if (lease.gateway) {
+              v4GatewayIn.value = lease.gateway;
+            }
+            syncVisibility();
+            staticV4In.focus();
+            showToast(
+              "Lease copied into Static IPv4 fields",
+              "Review the IPv4 CIDR and Default Gateway below, then save to pin permanently.",
+              "info",
+            );
+          },
+        },
+        svgIcon("lock"),
+        "Pin Lease as Static IPv4",
+      );
+      dhcpLeaseBanner.appendChild(el("span", { className: "mono" }, text));
+      dhcpLeaseBanner.appendChild(el("div", { className: "alert-row-actions" }, pinBtn));
+    } else {
+      dhcpLeaseBanner.appendChild(
+        el(
+          "span",
+          null,
+          "DHCPv4 Client enabled: the gateway will automatically request an IPv4 lease and default route from your ISP on apply.",
+        ),
+      );
+    }
+  };
 
   const syncVisibility = () => {
     const k = kindSel.value as InterfaceKind;
@@ -696,6 +1155,8 @@ export function openInterfaceModal(
     const isBridgeSlave = canJoinBridge && masterBridgeSel.value !== "";
     const isTrunk = !(isVrf || k === "bridge" || k === "erspan") && trunkSw.input.checked;
     const hideL3 = isVrf || k === "bridge" || k === "erspan" || k === "vlan8021ad" || isBridgeSlave || isTrunk;
+    const ipv4Mode = ipv4ModeSel.value as Ipv4AddressMode;
+    const ipv6Mode = ipv6ModeSel.value as Ipv6AddressMode;
 
     hostNicField.classList.toggle("hidden", !isPhys);
     pciField.classList.toggle("hidden", !isPhys);
@@ -708,10 +1169,30 @@ export function openInterfaceModal(
     masterBridgeField.classList.toggle("hidden", !canJoinBridge);
     proxyNeighField.classList.toggle("hidden", hideL3);
     l3Section.classList.toggle("hidden", hideL3);
+    staticV4Fields.classList.toggle("hidden", ipv4Mode !== "static");
+    dhcpLeaseBanner.classList.toggle("hidden", ipv4Mode !== "dhcp4");
+    dhcpHaWarnBanner.classList.toggle(
+      "hidden",
+      ipv4Mode !== "dhcp4" || vipsEditor.getItems().every((v) => !v.address.trim()),
+    );
+    dhcpV4AliasField.classList.toggle(
+      "hidden",
+      ipv4Mode !== "dhcp4" || (!hasInitialHybridV4Alias && !dhcpV4AliasIn.value.trim()),
+    );
+    staticV6Fields.classList.toggle(
+      "hidden",
+      ipv6Mode !== "static" && !(ipv6Mode === "slaac" && staticV6In.value.trim().length > 0),
+    );
+    slaacInfoBanner.classList.toggle("hidden", ipv6Mode !== "slaac");
+    raSw.root.classList.toggle("hidden", ipv6Mode === "disabled" && !raSw.input.checked);
     toggleSection.classList.toggle("hidden", isVrf || k === "bridge" || k === "erspan");
     bondSection.classList.toggle("hidden", k !== "bond");
     erspanSection.classList.toggle("hidden", k !== "erspan");
     wireguardSection.classList.toggle("hidden", k !== "wireguard");
+
+    if (!hideL3 && ipv4Mode === "dhcp4") {
+      refreshDhcpLeaseBanner();
+    }
 
     if (needsParent) {
       const prevParent = parentSel.value;
@@ -740,8 +1221,13 @@ export function openInterfaceModal(
     }
   };
   kindSel.addEventListener("change", syncVisibility);
+  ipv4ModeSel.addEventListener("change", syncVisibility);
+  ipv6ModeSel.addEventListener("change", syncVisibility);
   trunkSw.input.addEventListener("change", syncVisibility);
   masterBridgeSel.addEventListener("change", syncVisibility);
+  nameIn.addEventListener("input", () => {
+    if (ipv4ModeSel.value === "dhcp4") refreshDhcpLeaseBanner();
+  });
   syncVisibility();
 
   const basicTab = el(
@@ -875,6 +1361,56 @@ export function openInterfaceModal(
         }
       }
 
+      const ipv4Mode = ipv4ModeSel.value as Ipv4AddressMode;
+      const ipv6Mode = ipv6ModeSel.value as Ipv6AddressMode;
+      const v4Cidrs: string[] = [];
+      const v6Cidrs: string[] = [];
+      const v4Gw = v4GatewayIn.value.trim();
+      const v6Gw = v6GatewayIn.value.trim();
+
+      if (!hideL3) {
+        if (ipv4Mode === "static") {
+          for (const raw of parseCsvList(staticV4In.value)) {
+            if (!isValidIpv4Cidr(raw)) {
+              showModalError(
+                `Invalid Static IPv4 CIDR "${raw}". Include prefix length, e.g. 203.0.113.2/24.`,
+              );
+              return false;
+            }
+            v4Cidrs.push(raw);
+          }
+          if (v4Gw && !isValidIpv4Addr(v4Gw)) {
+            showModalError(`Invalid IPv4 Default Gateway "${v4Gw}". Enter an IPv4 address without /prefix, e.g. 203.0.113.1.`);
+            return false;
+          }
+        } else if (ipv4Mode === "dhcp4") {
+          for (const raw of parseCsvList(dhcpV4AliasIn.value)) {
+            if (!isValidIpv4Cidr(raw)) {
+              showModalError(
+                `Invalid secondary Static IPv4 CIDR "${raw}". Include prefix length, e.g. 192.0.2.2/24.`,
+              );
+              return false;
+            }
+            v4Cidrs.push(raw);
+          }
+        }
+        if (ipv6Mode === "static" || (ipv6Mode === "slaac" && staticV6In.value.trim().length > 0)) {
+          for (const raw of parseCsvList(staticV6In.value)) {
+            if (!isValidIpv6Cidr(raw)) {
+              showModalError(
+                `Invalid Static IPv6 CIDR "${raw}". Include prefix length, e.g. 2001:db8::1/64.`,
+              );
+              return false;
+            }
+            v6Cidrs.push(raw);
+          }
+          if (ipv6Mode === "static" && v6Gw && !isValidIpv6Addr(v6Gw)) {
+            showModalError(`Invalid IPv6 Default Gateway "${v6Gw}". Enter an IPv6 address without /prefix.`);
+            return false;
+          }
+        }
+      }
+
       const next: InterfaceConfig = {
         ...draft,
         name,
@@ -887,12 +1423,12 @@ export function openInterfaceModal(
         master_vrf: !isVrf && kind !== "bridge" && kind !== "erspan" ? masterVrfSel.value || null : null,
         master_bridge: canJoinBridge ? masterBridgeSel.value || null : null,
         pci_or_mac_match: kind === "physical" ? pciIn.value.trim() || null : null,
-        node_addresses: hideL3 ? [] : parseCsvList(nodeAddrsIn.value),
+        node_addresses: hideL3 ? [] : [...v4Cidrs, ...v6Cidrs],
         floating_vips: hideL3 ? [] : floating_vips,
         untagged_trunk: isTrunk,
-        dhcp4_client: !(isVrf || kind === "bridge" || kind === "erspan") && dhcpSw.input.checked,
-        wan_slaac: !(isVrf || kind === "bridge" || kind === "erspan") && slaacSw.input.checked,
-        ipv6_ra_server: !(isVrf || kind === "bridge" || kind === "erspan") && raSw.input.checked,
+        dhcp4_client: !hideL3 && ipv4Mode === "dhcp4",
+        wan_slaac: !hideL3 && ipv6Mode === "slaac",
+        ipv6_ra_server: !hideL3 && raSw.input.checked,
         xfrm_if_id: kind === "xfrm" && xfrmIdIn.value.trim() ? parseIntOr(xfrmIdIn.value, 1) : null,
         proxy_neighbors: hideL3
           ? []
@@ -937,8 +1473,13 @@ export function openInterfaceModal(
           const phys = makeDefaultInterface(host.name);
           phys.mtu = Math.max(host.mtu ?? 1500, next.mtu);
           phys.pci_or_mac_match = netViewPreferredHwMatch(host);
-          if (!clearL3 && host.addresses && host.addresses.length > 0) {
-            phys.node_addresses = [...host.addresses];
+          if (!clearL3) {
+            if (hostHasDynamicIpv4Only(host)) {
+              phys.dhcp4_client = true;
+            } else {
+              const perm = hostPermanentAddresses(host);
+              if (perm.length > 0) phys.node_addresses = perm;
+            }
           }
           cfg.node_local.interfaces.push(phys);
         };
@@ -951,6 +1492,48 @@ export function openInterfaceModal(
 
         if (index !== null) cfg.node_local.interfaces[index] = next;
         else cfg.node_local.interfaces.push(next);
+
+        // Sync inline IPv4 / IPv6 Default Gateway with node_local.static_routes
+        const targetVrfTbl = resolveIfaceVrfTableId(next.master_vrf, cfg.node_local.interfaces);
+        const curV4Def = findIfaceDefaultStaticRoute(
+          cfg.node_local.static_routes,
+          name,
+          "ipv4",
+          targetVrfTbl,
+        );
+        if (!hideL3 && ipv4Mode === "static" && v4Gw) {
+          const r: StaticRouteConfig = {
+            destination: "0.0.0.0/0",
+            gateway: v4Gw,
+            interface: name,
+            table_id: targetVrfTbl,
+            metric: curV4Def?.route.metric ?? 100,
+          };
+          if (curV4Def) cfg.node_local.static_routes[curV4Def.index] = r;
+          else cfg.node_local.static_routes.push(r);
+        } else if (curV4Def && (hadInitialV4DefaultRoute || ipv4Mode === "dhcp4" || hideL3)) {
+          cfg.node_local.static_routes.splice(curV4Def.index, 1);
+        }
+
+        const curV6Def = findIfaceDefaultStaticRoute(
+          cfg.node_local.static_routes,
+          name,
+          "ipv6",
+          targetVrfTbl,
+        );
+        if (!hideL3 && ipv6Mode === "static" && v6Gw) {
+          const r: StaticRouteConfig = {
+            destination: "::/0",
+            gateway: v6Gw,
+            interface: name,
+            table_id: targetVrfTbl,
+            metric: curV6Def?.route.metric ?? 100,
+          };
+          if (curV6Def) cfg.node_local.static_routes[curV6Def.index] = r;
+          else cfg.node_local.static_routes.push(r);
+        } else if (curV6Def && (hadInitialV6DefaultRoute || ipv6Mode === "slaac" || hideL3)) {
+          cfg.node_local.static_routes.splice(curV6Def.index, 1);
+        }
       });
       showToast(`Interface ${name} saved to candidate`, "", "success");
     },
@@ -1788,6 +2371,17 @@ export function renderNetworkView(root: HTMLElement, actions?: NetworkViewAction
           );
         })();
 
+        const liveLease = iface.dhcp4_client
+          ? detectLiveHostIpv4Lease(host, iface.node_addresses)
+          : { cidr: null, gateway: null, isDynamic: false };
+        const ifaceVrfTbl = resolveIfaceVrfTableId(iface.master_vrf, cfg.node_local.interfaces);
+        const staticDefGw = findIfaceDefaultStaticRoute(
+          cfg.node_local.static_routes,
+          iface.name,
+          "ipv4",
+          ifaceVrfTbl,
+        )?.route.gateway;
+
         tbody.appendChild(
           el(
             "tr",
@@ -1804,7 +2398,24 @@ export function renderNetworkView(root: HTMLElement, actions?: NetworkViewAction
               el(
                 "div",
                 { className: "cell-stack" },
-                el("span", null, iface.node_addresses.join(", ") || "—"),
+                iface.dhcp4_client
+                  ? el(
+                      "div",
+                      { className: "inline-status-row" },
+                      badge("DHCPv4", liveLease.cidr ? "success" : "primary"),
+                      el("span", null, liveLease.cidr ?? "awaiting lease"),
+                    )
+                  : null,
+                iface.node_addresses.length > 0
+                  ? el("span", null, iface.node_addresses.join(", "))
+                  : !iface.dhcp4_client
+                    ? el("span", null, "—")
+                    : null,
+                staticDefGw
+                  ? el("span", { className: "cell-sub" }, `GW: ${staticDefGw} (static)`)
+                  : iface.dhcp4_client && liveLease.gateway
+                    ? el("span", { className: "cell-sub" }, `GW: ${liveLease.gateway} (DHCP)`)
+                    : null,
                 iface.floating_vips.length > 0
                   ? el("span", { className: "cell-sub" }, `VIP: ${iface.floating_vips.map((v) => v.address).join(", ")}`)
                   : null,
@@ -1817,6 +2428,19 @@ export function renderNetworkView(root: HTMLElement, actions?: NetworkViewAction
               el(
                 "div",
                 { className: "row-actions" },
+                iface.dhcp4_client && liveLease.cidr
+                  ? el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "btn btn-xs btn-secondary mutating-btn",
+                        title: `Pin current DHCPv4 lease (${liveLease.cidr}) as permanent Static IPv4`,
+                        onClick: () => pinInterfaceDhcp4LeaseAsStatic(idx),
+                      },
+                      svgIcon("lock"),
+                      "Pin Static",
+                    )
+                  : null,
                 el(
                   "button",
                   {
@@ -1981,7 +2605,25 @@ export function renderNetworkView(root: HTMLElement, actions?: NetworkViewAction
                 el("span", { className: "cell-sub mono" }, `MTU ${h.mtu ?? "—"}`),
               ),
             ),
-            el("td", { className: "mono" }, h.addresses && h.addresses.length > 0 ? h.addresses.join(", ") : "—"),
+            el(
+              "td",
+              { className: "mono" },
+              el(
+                "div",
+                { className: "cell-stack" },
+                h.addresses && h.addresses.length > 0
+                  ? el(
+                      "div",
+                      { className: "inline-status-row" },
+                      el("span", null, h.addresses.join(", ")),
+                      (h.dynamic_addresses?.length ?? 0) > 0 ? badge("DHCP", "primary") : null,
+                    )
+                  : el("span", null, "—"),
+                h.ipv4_gateway
+                  ? el("span", { className: "cell-sub" }, `GW: ${h.ipv4_gateway}`)
+                  : null,
+              ),
+            ),
             el("td", { className: "mono" }, `${netViewFormatBytes(h.rx_bytes)} / ${netViewFormatBytes(h.tx_bytes)}`),
             el("td", null, bindingCell),
             el(

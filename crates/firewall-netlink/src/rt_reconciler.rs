@@ -25,13 +25,13 @@ use crate::uapi::{
     BRIDGE_VLAN_INFO_PVID, BRIDGE_VLAN_INFO_RANGE_BEGIN, BRIDGE_VLAN_INFO_RANGE_END,
     BRIDGE_VLAN_INFO_UNTAGGED, ETH_P_8021AD, ETH_P_8021Q, FR_ACT_TO_TBL, FRA_FWMARK, FRA_FWMASK,
     FRA_IIFNAME, FRA_L3MDEV, FRA_OIFNAME, FRA_PRIORITY, FRA_SUPPRESS_PREFIXLEN, FRA_TABLE,
-    IFA_ADDRESS, IFA_F_NODAD, IFA_F_PERMANENT, IFA_FLAGS, IFA_LOCAL, IFF_UP, IFLA_ADDRESS,
-    IFLA_AF_SPEC, IFLA_BOND_AD_LACP_RATE, IFLA_BOND_MIIMON, IFLA_BOND_MIN_LINKS, IFLA_BOND_MODE,
-    IFLA_BOND_XMIT_HASH_POLICY, IFLA_BR_FDB_MAX_LEARNED, IFLA_BR_MCAST_HASH_MAX,
-    IFLA_BR_MCAST_IGMP_VERSION, IFLA_BR_MCAST_MLD_VERSION, IFLA_BR_MCAST_SNOOPING,
-    IFLA_BR_STP_STATE, IFLA_BR_VLAN_FILTERING, IFLA_BRIDGE_FLAGS, IFLA_BRIDGE_VLAN_INFO,
-    IFLA_BRPORT_BCAST_FLOOD, IFLA_BRPORT_FAST_LEAVE, IFLA_BRPORT_GUARD, IFLA_BRPORT_ISOLATED,
-    IFLA_BRPORT_LEARNING, IFLA_BRPORT_LOCKED, IFLA_BRPORT_MCAST_FLOOD,
+    IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_F_NODAD, IFA_F_PERMANENT, IFA_FLAGS, IFA_LOCAL,
+    IFF_UP, IFLA_ADDRESS, IFLA_AF_SPEC, IFLA_BOND_AD_LACP_RATE, IFLA_BOND_MIIMON,
+    IFLA_BOND_MIN_LINKS, IFLA_BOND_MODE, IFLA_BOND_XMIT_HASH_POLICY, IFLA_BR_FDB_MAX_LEARNED,
+    IFLA_BR_MCAST_HASH_MAX, IFLA_BR_MCAST_IGMP_VERSION, IFLA_BR_MCAST_MLD_VERSION,
+    IFLA_BR_MCAST_SNOOPING, IFLA_BR_STP_STATE, IFLA_BR_VLAN_FILTERING, IFLA_BRIDGE_FLAGS,
+    IFLA_BRIDGE_VLAN_INFO, IFLA_BRPORT_BCAST_FLOOD, IFLA_BRPORT_FAST_LEAVE, IFLA_BRPORT_GUARD,
+    IFLA_BRPORT_ISOLATED, IFLA_BRPORT_LEARNING, IFLA_BRPORT_LOCKED, IFLA_BRPORT_MCAST_FLOOD,
     IFLA_BRPORT_MULTICAST_ROUTER, IFLA_BRPORT_PROTECT, IFLA_BRPORT_UNICAST_FLOOD, IFLA_IFNAME,
     IFLA_INET6_ADDR_GEN_MODE, IFLA_INFO_DATA, IFLA_INFO_KIND, IFLA_INFO_SLAVE_DATA,
     IFLA_INFO_SLAVE_KIND, IFLA_LINK, IFLA_LINKINFO, IFLA_MASTER, IFLA_MTU, IFLA_VLAN_ID,
@@ -46,7 +46,7 @@ use crate::uapi::{
     RTA_TABLE, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_DELRULE, RTM_GETADDR, RTM_GETLINK,
     RTM_GETNEIGH, RTM_GETROUTE, RTM_GETRULE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH, RTM_NEWROUTE,
     RTM_NEWRULE, RTM_SETLINK, RTN_BLACKHOLE, RTN_BROADCAST, RTN_LOCAL, RTN_UNICAST,
-    RTN_UNREACHABLE, RTPROT_FIREWALL, XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE,
+    RTN_UNREACHABLE, RTPROT_DHCP, RTPROT_FIREWALL, XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE,
 };
 
 pub const TABLE_MULTI_WAN_BLACKHOLE: u32 = 249;
@@ -896,7 +896,8 @@ impl RtNetlinkClient {
             }
         }
 
-        // 1b. Очистка устаревших постоянных глобальных IP-адресов на управляемых интерфейсах
+        // 1b. Очистка устаревших глобальных IP-адресов на управляемых интерфейсах
+        // Динамические адреса (`!IFA_F_PERMANENT`) сохраняются только если для данного семейства включён DHCPv4/PPPoE или SLAAC.
         if let Ok(existing_addrs) = self.list_addresses() {
             for iface in &net.ordered_interfaces {
                 if iface.kind == InterfaceKind::Loopback || iface.name == "lo" {
@@ -916,10 +917,14 @@ impl RtNetlinkClient {
                     }
                 }
                 for ka in &existing_addrs {
+                    let allow_dynamic = match ka.address {
+                        IpNet::V4(_) => iface.dhcp4_client || iface.kind == InterfaceKind::Pppoe,
+                        IpNet::V6(_) => iface.wan_slaac,
+                    };
                     if ka.ifindex != u_idx
                         || ka.scope != RT_SCOPE_UNIVERSE
-                        || (ka.flags & IFA_F_PERMANENT) == 0
                         || ka.address.addr().is_loopback()
+                        || ((ka.flags & IFA_F_PERMANENT) == 0 && allow_dynamic)
                     {
                         continue;
                     }
@@ -940,6 +945,19 @@ impl RtNetlinkClient {
             self.ensure_route(route, oif)?;
         }
         self.prune_stale_firewall_routes(&net.routes)?;
+
+        // 2b. Снимаем устаревшие `RTPROT_DHCP` маршруты с интерфейсов, где DHCPv4 выключен (или в HA Standby)
+        for iface in &net.ordered_interfaces {
+            if iface.kind == InterfaceKind::Loopback || iface.name == "lo" {
+                continue;
+            }
+            if (!iface.dhcp4_client || ha_standby)
+                && let Some(&ifindex) = ifindexes.get(&iface.name)
+                && let Ok(u_idx) = u32::try_from(ifindex)
+            {
+                let _ = self.flush_dhcp_ipv4_routes_for_oif(u_idx);
+            }
+        }
 
         Ok(())
     }
@@ -1656,6 +1674,207 @@ impl RtNetlinkClient {
             Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Устанавливает или обновляет динамический IPv4-адрес аренды DHCP (`IFA_CACHEINFO`, без `IFA_F_PERMANENT`).
+    pub fn ensure_dynamic_ipv4_address(
+        &mut self,
+        ifindex: u32,
+        net: Ipv4Net,
+        valid_lft_sec: u32,
+        preferred_lft_sec: u32,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_dynamic_ipv4_addr_msg(ifindex, net, valid_lft_sec, preferred_lft_sec, seq);
+        match self.sock.transact_ack(&msg, &[seq]) {
+            Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Удаляет IPv4-адрес с интерфейса (`RTM_DELADDR`).
+    pub fn delete_ipv4_address(&mut self, ifindex: u32, net: Ipv4Net) -> Result<(), NetlinkError> {
+        self.delete_address(ifindex, IpNet::V4(net))
+    }
+
+    /// Устанавливает IPv4-маршрут, полученный от DHCP-сервера (`RTPROT_DHCP = 16`).
+    pub fn ensure_dhcp_ipv4_route(
+        &mut self,
+        destination: Ipv4Net,
+        gateway: Option<Ipv4Addr>,
+        oif: u32,
+        table_id: u32,
+        metric: u32,
+    ) -> Result<(), NetlinkError> {
+        let seq = self.sock.next_seq();
+        let msg = encode_dhcp_ipv4_route_msg(destination, gateway, oif, table_id, metric, seq);
+        match self.sock.transact_ack(&msg, &[seq]) {
+            Ok(()) | Err(NetlinkError::KernelAck { code: -17, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Удаляет все IPv4-маршруты протокола `RTPROT_DHCP` (`16`) для указанного `oif`.
+    pub fn flush_dhcp_ipv4_routes_for_oif(&mut self, oif: u32) -> Result<(), NetlinkError> {
+        let mut dump_buf = NlBuf::new();
+        let seq = self.sock.next_seq();
+        let m = dump_buf.begin_nlmsg(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, seq);
+        dump_buf.push_rtmsg(AF_INET, 0, 0, 0, 0, 0, 0, 0);
+        dump_buf.end_nlmsg(m);
+        let replies = self.sock.dump(dump_buf.as_slice(), seq)?;
+        for (_t, payload) in replies {
+            if payload.len() < 12 {
+                continue;
+            }
+            let rtm_family = payload[0];
+            let dst_len = payload[1];
+            let rtm_table_u8 = payload[4];
+            let rtm_proto = payload[5];
+            let rtm_scope = payload[6];
+            let rtm_type = payload[7];
+            if rtm_family != AF_INET || rtm_proto != RTPROT_DHCP {
+                continue;
+            }
+            let mut table_id = u32::from(rtm_table_u8);
+            let mut dst_bytes: Option<[u8; 4]> = None;
+            let mut gw_bytes: Option<[u8; 4]> = None;
+            let mut route_oif: Option<u32> = None;
+            let mut metric: u32 = 0;
+            if let Ok(nlas) = iter_nlas(&payload[12..]) {
+                for a in nlas {
+                    match a.attr_type {
+                        RTA_TABLE if a.payload.len() == 4 => {
+                            table_id = u32::from_ne_bytes([
+                                a.payload[0],
+                                a.payload[1],
+                                a.payload[2],
+                                a.payload[3],
+                            ]);
+                        }
+                        RTA_DST if a.payload.len() == 4 => {
+                            dst_bytes =
+                                Some([a.payload[0], a.payload[1], a.payload[2], a.payload[3]]);
+                        }
+                        RTA_GATEWAY if a.payload.len() == 4 => {
+                            gw_bytes =
+                                Some([a.payload[0], a.payload[1], a.payload[2], a.payload[3]]);
+                        }
+                        RTA_OIF if a.payload.len() == 4 => {
+                            route_oif = Some(u32::from_ne_bytes([
+                                a.payload[0],
+                                a.payload[1],
+                                a.payload[2],
+                                a.payload[3],
+                            ]));
+                        }
+                        RTA_PRIORITY if a.payload.len() == 4 => {
+                            metric = u32::from_ne_bytes([
+                                a.payload[0],
+                                a.payload[1],
+                                a.payload[2],
+                                a.payload[3],
+                            ]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if route_oif != Some(oif) {
+                continue;
+            }
+            let mut del = NlBuf::new();
+            let dseq = self.sock.next_seq();
+            let dm = del.begin_nlmsg(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, dseq);
+            let tbl_hdr = u8::try_from(table_id).unwrap_or(0);
+            del.push_rtmsg(
+                AF_INET,
+                dst_len,
+                0,
+                tbl_hdr,
+                RTPROT_DHCP,
+                rtm_scope,
+                rtm_type,
+                0,
+            );
+            if table_id >= 256 {
+                del.attr_ne32(RTA_TABLE, table_id);
+            }
+            if dst_len > 0
+                && let Some(dst) = dst_bytes
+            {
+                del.attr(RTA_DST, &dst);
+            }
+            if let Some(gw) = gw_bytes {
+                del.attr(RTA_GATEWAY, &gw);
+            }
+            del.attr_ne32(RTA_OIF, oif);
+            if metric > 0 {
+                del.attr_ne32(RTA_PRIORITY, metric);
+            }
+            del.end_nlmsg(dm);
+            match self.sock.transact_ack(del.as_slice(), &[dseq]) {
+                Ok(()) | Err(NetlinkError::KernelAck { code: -3 | -2, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Собирает актуальные динамические глобальные адреса ядра для `dhcp4_client` / `wan_slaac` / `pppoe` интерфейсов.
+    pub fn collect_dynamic_iface_ips(
+        &mut self,
+        net: &CompiledNetwork,
+    ) -> Result<BTreeMap<String, Vec<IpAddr>>, NetlinkError> {
+        let mut result: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+        let has_dynamic_ifaces = net
+            .ordered_interfaces
+            .iter()
+            .any(|i| i.dhcp4_client || i.wan_slaac || i.kind == InterfaceKind::Pppoe);
+        if !has_dynamic_ifaces {
+            return Ok(result);
+        }
+        let links = self.list_links()?;
+        let ifindex_by_name: BTreeMap<String, u32> = links
+            .into_iter()
+            .filter_map(|(name, info)| u32::try_from(info.ifindex).ok().map(|idx| (name, idx)))
+            .collect();
+        let addrs = self.list_addresses()?;
+        for iface in &net.ordered_interfaces {
+            let allow_v4 = iface.dhcp4_client || iface.kind == InterfaceKind::Pppoe;
+            let allow_v6 = iface.wan_slaac;
+            if !allow_v4 && !allow_v6 {
+                continue;
+            }
+            let Some(&u_idx) = ifindex_by_name.get(&iface.name) else {
+                continue;
+            };
+            let mut configured_static: BTreeSet<IpAddr> =
+                iface.node_addresses.iter().map(IpNet::addr).collect();
+            for vip in &iface.floating_vips {
+                configured_static.insert(vip.address.addr());
+            }
+            let mut dyn_list: Vec<IpAddr> = Vec::new();
+            for ka in &addrs {
+                if ka.ifindex != u_idx
+                    || ka.scope != RT_SCOPE_UNIVERSE
+                    || ka.address.addr().is_loopback()
+                    || configured_static.contains(&ka.address.addr())
+                {
+                    continue;
+                }
+                let take = match ka.address {
+                    IpNet::V4(_) => allow_v4,
+                    IpNet::V6(_) => allow_v6 && (ka.flags & IFA_F_PERMANENT) == 0,
+                };
+                if take && !dyn_list.contains(&ka.address.addr()) {
+                    dyn_list.push(ka.address.addr());
+                }
+            }
+            if !dyn_list.is_empty() {
+                result.insert(iface.name.clone(), dyn_list);
+            }
+        }
+        Ok(result)
     }
 
     fn delete_address(&mut self, ifindex: u32, net: IpNet) -> Result<(), NetlinkError> {
@@ -2775,6 +2994,104 @@ pub fn parse_rtm_rule_payload(payload: &[u8]) -> Option<KernelRpdbRuleDto> {
     })
 }
 
+/// Собирает живые динамические IPv4/IPv6 адреса интерфейсов ядра для `dhcp4_client` / `wan_slaac` / `pppoe`.
+/// Безопасно возвращает пустую карту, если в политике нет динамических интерфейсов или `rtnetlink` недоступен.
+#[must_use]
+pub fn collect_live_dynamic_iface_ips(net: &CompiledNetwork) -> BTreeMap<String, Vec<IpAddr>> {
+    if !net
+        .ordered_interfaces
+        .iter()
+        .any(|i| i.dhcp4_client || i.wan_slaac || i.kind == InterfaceKind::Pppoe)
+    {
+        return BTreeMap::new();
+    }
+    RtNetlinkClient::open()
+        .and_then(|mut rt| rt.collect_dynamic_iface_ips(net))
+        .unwrap_or_default()
+}
+
+/// Сериализует `RTM_NEWADDR` для динамического IPv4-адреса DHCP с `IFA_CACHEINFO` (без `IFA_F_PERMANENT`).
+#[must_use]
+pub fn encode_dynamic_ipv4_addr_msg(
+    ifindex: u32,
+    net: Ipv4Net,
+    valid_lft_sec: u32,
+    preferred_lft_sec: u32,
+    seq: u32,
+) -> Vec<u8> {
+    let valid = valid_lft_sec.max(60);
+    let preferred = preferred_lft_sec.clamp(60, valid);
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWADDR,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    buf.push_ifaddrmsg(AF_INET, net.prefix_len(), 0, RT_SCOPE_UNIVERSE, ifindex);
+    buf.attr(IFA_LOCAL, &net.addr().octets());
+    buf.attr(IFA_ADDRESS, &net.addr().octets());
+    if net.prefix_len() <= 30 {
+        buf.attr(IFA_BROADCAST, &net.broadcast().octets());
+    }
+    buf.attr_ne32(IFA_FLAGS, 0);
+    let mut cacheinfo = [0u8; 16];
+    cacheinfo[0..4].copy_from_slice(&preferred.to_ne_bytes());
+    cacheinfo[4..8].copy_from_slice(&valid.to_ne_bytes());
+    buf.attr(IFA_CACHEINFO, &cacheinfo);
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
+/// Сериализует `RTM_NEWROUTE` для IPv4-маршрута, полученного от DHCP-сервера (`RTPROT_DHCP = 16`).
+#[must_use]
+pub fn encode_dhcp_ipv4_route_msg(
+    destination: Ipv4Net,
+    gateway: Option<Ipv4Addr>,
+    oif: u32,
+    table_id: u32,
+    metric: u32,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = NlBuf::new();
+    let m = buf.begin_nlmsg(
+        RTM_NEWROUTE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_ACK_TLVS | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+    );
+    let prefix_len = destination.prefix_len();
+    let table_u8 = u8::try_from(table_id).unwrap_or(0);
+    let scope = if gateway.is_some() {
+        RT_SCOPE_UNIVERSE
+    } else {
+        RT_SCOPE_LINK
+    };
+    buf.push_rtmsg(
+        AF_INET,
+        prefix_len,
+        0,
+        table_u8,
+        RTPROT_DHCP,
+        scope,
+        RTN_UNICAST,
+        0,
+    );
+    if table_id >= 256 {
+        buf.attr_ne32(RTA_TABLE, table_id);
+    }
+    if prefix_len > 0 {
+        buf.attr(RTA_DST, &destination.network().octets());
+    }
+    if let Some(gw) = gateway {
+        buf.attr(RTA_GATEWAY, &gw.octets());
+    }
+    buf.attr_ne32(RTA_OIF, oif);
+    if metric > 0 {
+        buf.attr_ne32(RTA_PRIORITY, metric);
+    }
+    buf.end_nlmsg(m);
+    buf.into_vec()
+}
+
 /// Сериализует `RTM_SETLINK` с `IFLA_IFNAME` для переименования сетевого интерфейса.
 #[must_use]
 pub fn encode_link_rename_msg(ifindex: i32, new_name: &str, seq: u32) -> Vec<u8> {
@@ -2973,5 +3290,61 @@ mod tests {
         assert_eq!(rule.table_id, 250);
         assert_eq!(rule.fwmark.as_deref(), Some("0x201/0x2ff"));
         assert_eq!(rule.iifname.as_deref(), Some("vrf-mgmt"));
+    }
+
+    #[test]
+    fn encodes_dynamic_dhcp_addr_with_cacheinfo_and_rtprot_dhcp_route() {
+        let lease_net = Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 70), 24)
+            .unwrap_or_else(|e| panic!("valid ipv4net: {e}"));
+        let addr_msg = encode_dynamic_ipv4_addr_msg(2, lease_net, 3600, 1800, 77);
+        let msgs = iter_nlmsgs(&addr_msg).unwrap_or_else(|e| panic!("addr nlmsg: {e}"));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].nlmsg_type, RTM_NEWADDR);
+        let parsed_addr = parse_rtm_addr_payload(msgs[0].payload)
+            .unwrap_or_else(|| panic!("parse dynamic addr payload"));
+        assert_eq!(parsed_addr.ifindex, 2);
+        assert_eq!(parsed_addr.address.to_string(), "192.168.1.70/24");
+        assert_eq!(parsed_addr.flags & IFA_F_PERMANENT, 0);
+        let nlas = iter_nlas(&msgs[0].payload[8..]).unwrap_or_else(|e| panic!("addr nlas: {e}"));
+        let ci = nlas
+            .iter()
+            .find(|a| a.attr_type == IFA_CACHEINFO)
+            .unwrap_or_else(|| panic!("IFA_CACHEINFO missing"));
+        assert_eq!(ci.payload.len(), 16);
+        assert_eq!(
+            u32::from_ne_bytes([ci.payload[0], ci.payload[1], ci.payload[2], ci.payload[3]]),
+            1800
+        );
+        assert_eq!(
+            u32::from_ne_bytes([ci.payload[4], ci.payload[5], ci.payload[6], ci.payload[7]]),
+            3600
+        );
+
+        let default_dst = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0)
+            .unwrap_or_else(|e| panic!("valid default net: {e}"));
+        let rt_msg = encode_dhcp_ipv4_route_msg(
+            default_dst,
+            Some(Ipv4Addr::new(192, 168, 1, 254)),
+            2,
+            254,
+            200,
+            78,
+        );
+        let rt_msgs = iter_nlmsgs(&rt_msg).unwrap_or_else(|e| panic!("route nlmsg: {e}"));
+        assert_eq!(rt_msgs.len(), 1);
+        assert_eq!(rt_msgs[0].nlmsg_type, RTM_NEWROUTE);
+        let mut ifnames = BTreeMap::new();
+        ifnames.insert(2, "wan0".to_owned());
+        let parsed_rt = parse_rtm_route_payload(rt_msgs[0].payload, &ifnames)
+            .unwrap_or_else(|| panic!("parse dhcp route payload"));
+        assert_eq!(parsed_rt.destination, "0.0.0.0/0");
+        assert_eq!(
+            parsed_rt.gateway,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 254)))
+        );
+        assert_eq!(parsed_rt.interface.as_deref(), Some("wan0"));
+        assert_eq!(parsed_rt.protocol, "dhcp");
+        assert_eq!(parsed_rt.table_id, 254);
+        assert_eq!(parsed_rt.metric, 200);
     }
 }
